@@ -22,8 +22,8 @@ async function createProject(page: Page, name: string): Promise<string> {
   await page.getByRole('button', { name: 'New project' }).first().click();
 
   const dialog = page.getByRole('dialog');
-  await dialog.getByRole('textbox', { name: 'Project name' }).fill(name);
-  await dialog.getByRole('button', { name: 'Create project' }).click();
+  await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(name);
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click();
 
   await expect(page.getByRole('heading', { name })).toBeVisible();
   const projectId = new URL(page.url()).pathname.split('/projects/')[1];
@@ -62,7 +62,10 @@ test.afterEach(async ({ page }) => {
     await projectRow.hover();
     await projectRow.getByRole('button', { name: 'More options', exact: true }).click();
     await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
+    await page
+      .getByRole('alertdialog')
+      .getByRole('button', { name: 'Delete', exact: true })
+      .click();
     await expect(projectButton).toBeHidden();
     createdProject = undefined;
   }
@@ -98,8 +101,10 @@ test('project row actions hold their fill while their menu is open @scenario:pro
   const newChatBox = await boxOf(newChatButton);
   const optionsBox = await boxOf(optionsButton);
   const rowBox = await boxOf(projectRow);
-  expect(Math.abs(optionsBox.left - newChatBox.right - 4)).toBeLessThanOrEqual(0.5);
-  expect(Math.abs(rowBox.right - optionsBox.right - 4)).toBeLessThanOrEqual(0.5);
+  /** The two actions sit side by side, 4px apart, the last 4px in from the row's end. */
+  const [first, last] = [newChatBox, optionsBox].sort((a, b) => a.left - b.left);
+  expect(Math.abs(last.left - first.right - 4)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(rowBox.right - last.right - 4)).toBeLessThanOrEqual(0.5);
 
   await newChatButton.hover();
   await assertPainted(newChatButton);
@@ -129,14 +134,14 @@ test('renaming a chat fills its save and cancel under the pointer @scenario:rena
   const row = chatsListRow(page, originalTitle);
   await expect(row).toBeVisible();
   await row.hover();
-  await row.getByRole('button', { name: 'Conversation Menu Options', exact: true }).click();
+  await row.getByRole('button', { name: 'Conversation menu options', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Rename', exact: true }).click();
 
   /** The row's own locator matches on its title text, which the rename replaces
    *  with an input value, so the open form is addressed from the page: only one
    *  row renames at a time. */
-  const form = page.getByRole('form', { name: 'Rename Conversation', exact: true });
-  const input = form.getByRole('textbox', { name: 'New Conversation Title', exact: true });
+  const form = page.getByRole('form', { name: 'Rename conversation', exact: true });
+  const input = form.getByRole('textbox', { name: 'New conversation title', exact: true });
   const cancelButton = form.getByRole('button', { name: 'Cancel', exact: true });
   const saveButton = form.getByRole('button', { name: 'Save', exact: true });
   await expect(input).toBeFocused();

@@ -1,4 +1,3 @@
-import { expect, test } from '@playwright/test';
 import type { Route } from '@playwright/test';
 import {
   MOCK_ENDPOINTS,
@@ -10,6 +9,7 @@ import {
   selectMockEndpoint,
   sendMessageAndWaitForCompletion,
 } from '../helpers';
+import { expect, test } from '../fixtures';
 
 /**
  * An existing chat refuses a send until its history has loaded, so a
@@ -49,6 +49,20 @@ test('a submit link on a slow-loading chat sends its prompt once @scenario:a-sub
       sends.push(request.postData() ?? '');
     }
   });
+
+  // Opt in for the URL under test, after the normal startup and seed turn settle.
+  await page.route(
+    (url) => url.pathname === '/api/config',
+    async (route) => {
+      const response = await route.fetch();
+      if (!response.ok()) {
+        await route.fulfill({ response });
+        return;
+      }
+      const config = await response.json();
+      await route.fulfill({ response, json: { ...config, autoSubmitFromUrlOptIn: true } });
+    },
+  );
 
   const [admission] = await Promise.all([
     page.waitForResponse(isAgentsStream, { timeout: 30000 }),

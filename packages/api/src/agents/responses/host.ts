@@ -1,68 +1,126 @@
-import { createChatExpirationDate, createFallbackRetentionDate } from '@librechat/data-schemas';
+import { performance } from 'node:perf_hooks';
+import {
+  logger,
+  runAsSystem,
+  tenantStorage,
+  createChatExpirationDate,
+  createFallbackRetentionDate,
+} from '@librechat/data-schemas';
 import type {
   IUser,
+  AppConfig,
   ResponseOwner,
   ResponseStorage,
   StoredResponseRecord,
   ConversationMethods,
+  AgentKeyRunMethods,
 } from '@librechat/data-schemas';
 import type { ResponseReviewView } from 'librechat-data-provider';
-import type { Request, RequestHandler } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
+import type {
+  BackgroundResponseWorkerAdmission,
+  BackgroundResponseWorkerAuthDependencies,
+  BackgroundResponseWorkerDependencies,
+} from './worker';
 import type { ResponseDecisionDependencies, ResponseDecisionSubmission } from './decision';
 import type { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
 import type { BackgroundResponseAuthorityDependencies } from './authority';
 import type { BackgroundResponseTransportDependencies } from './transport';
-import type { BackgroundResponseWorkerDependencies } from './worker';
+import type { ResponseFileCipherFactory } from '../remote/fileCipher';
 import type { AgentTriggerService } from '../triggers/service';
 import type { BackgroundResponseResult } from './background';
+import type { AgentRunConcurrency } from '../limits/runs';
+import type { GetAppConfigOptions } from '~/app/service';
 import type { BackgroundResponseQueue } from './queue';
+import type { cancelPausedA2ATasks } from '../a2a/run';
+import type { ProcessPresence } from '../presence';
 import type { ServerRequest } from '~/types/http';
+import type { AgentRunBalance } from '../balance';
 import type { BoundAddress } from '~/app/origin';
+import {
+  createBackgroundResponseWorkerAdmission,
+  createBackgroundResponseWorkerAuth,
+  getBackgroundResponseWorkerRecord,
+} from './worker';
 import {
   createResponseCompletion,
   createResponseExecutionRelease,
   createResponseExecutionConfirmation,
 } from './completion';
-import { createBackgroundResponseWorkerAuth, getBackgroundResponseWorkerRecord } from './worker';
 import { createBackgroundResponseTransport, createResponseResumeTransport } from './transport';
 import { resolveImportRetentionFields, isTemporaryRecord } from '~/conversations/retention';
 import { createBackgroundResponseQueue, createResponseResumeQueue } from './queue';
-import { createBackgroundResponseAuthority } from './authority';
+import { createBackgroundResponseHttpHandlers, publicResponse } from './http';
+import { createBackgroundResponseAuthorityResolver } from './authority';
+import { createResponseRetirement, RUN_LOST } from './retirement';
+import { storedToolContinuationReference } from './continuation';
 import { createBackgroundResponseService } from './background';
-import { createBackgroundResponseHttpHandlers } from './http';
 import { createResponseDecisionSubmission } from './decision';
 import { resolveResponseContinuation } from './persistence';
+import { unsupportedResponsesOutput } from './admission';
 import { cleanupResponseCheckpoint } from './checkpoint';
-import { createResponseRetirement } from './retirement';
 import { createResponseDispatchOutbox } from './outbox';
+import { getSafeErrorMetadata } from '~/utils/errors';
+import { getLimitedKeyId } from '~/apiKeys/chats';
+import { createResponseRefusal } from './refusal';
 import { createResponseReview } from './review';
+import { isTriggered } from '../chat/origin';
 import { responseTenantId } from './scope';
+import { REVIEW_EXPIRED } from './expiry';
+
+const LOST_PAGE = 100;
 
 export interface BackgroundResponsesHostDependencies
   extends BackgroundResponseAuthorityDependencies {
+  getFileCipher?: ResponseFileCipherFactory;
   storage: ResponseStorage;
   enqueue: AgentTriggerService['enqueue'];
   /** Reuse the queue owner’s live producer capability; listener binding alone is insufficient. */
   isQueueReady: AgentTriggerService['isReady'];
   jobs: Pick<
     GenerationJobManagerClass,
-    'getJob' | 'abortJob' | 'getResumeState' | 'finishProviderTerminalPersistence'
+    | 'getJob'
+    | 'getCleanupJob'
+    | 'isRedis'
+    | 'abortJob'
+    | 'getResumeState'
+    | 'finishProviderTerminalPersistence'
   >;
+  /** Read base operator policy, not a tenant or principal override. */
+  getDeploymentConfig?: (
+    options: Pick<GetAppConfigOptions, 'baseOnly' | 'failClosed'>,
+  ) => Promise<AppConfig>;
   publicBaseURL?: string;
   getMessage: Parameters<typeof resolveResponseContinuation>[2]['getMessage'];
   getConvoRetention: ConversationMethods['getConvoRetention'];
   signingSecret: () => string;
   onError: (error: unknown) => void;
+  /** Where queued responses execute when that is not this process. */
+  handOver?: BackgroundResponseWorkerAuthDependencies['handOver'];
   fetch?: BackgroundResponseTransportDependencies['fetch'];
+  /** Run concurrency: a queued response holds its admitting request's slot until a worker takes it. */
+  runs?: Pick<AgentRunConcurrency, 'transfer' | 'release'>;
+  /** Holds the cost of a decision before it is saved, or refuses it. */
+  balance: Pick<AgentRunBalance, 'holdDecision' | 'releaseDecision'>;
   decisions?: Pick<ResponseDecisionDependencies, 'validate' | 'enqueue'>;
   /** Install together: owner validation, durable dispatch, and same-checkpoint worker admission. */
   interactive?: {
     validate: ResponseDecisionDependencies['validate'];
     admitResume: NonNullable<BackgroundResponseWorkerDependencies['admitResume']>;
   };
+  /** Tells paused remote A2A agents to cancel their task when a review stops or expires. */
+  cancelPausedA2A?: typeof cancelPausedA2ATasks;
+  /** Without Redis, how the runs of a process that is gone are ended. */
+  presence?: Pick<ProcessPresence, 'id' | 'isGone' | 'onGone' | 'start'>;
+  claimKeyRun?: AgentKeyRunMethods['claimPausedKeyRun'];
 }
 
 export interface BackgroundResponsesHost {
+  /** For another protocol whose runs are background responses, behind the same checks. */
+  responses: {
+    isReady: () => boolean;
+    service: (req?: Request) => ReturnType<typeof createBackgroundResponseService>;
+  };
   /** Trusted transports must derive this owner from current actor/source authority. Never expose directly as service-token authority. */
   readInteractiveReview: (
     owner: ResponseOwner,
@@ -73,11 +131,16 @@ export interface BackgroundResponsesHost {
   submitReview: RequestHandler;
   cancelReview: RequestHandler;
   retireResponse: (owner: ResponseOwner, responseId: string) => Promise<'stopped' | 'pending'>;
+  /** Ends the response of a run whose process is gone as failed. */
+  failResponse: (owner: ResponseOwner, responseId: string) => Promise<void>;
   readResponse: (owner: ResponseOwner, responseId: string) => Promise<BackgroundResponseResult>;
+  /** Only the trusted channel projection may call this for a bound run with a member Stop. */
   cancelResponse: (owner: ResponseOwner, responseId: string) => Promise<BackgroundResponseResult>;
   sourceDispatchers: BackgroundResponseQueue['sourceDispatchers'];
   initialize: (address: BoundAddress | string | null) => void;
   authenticate: (ordinary: RequestHandler) => RequestHandler;
+  /** Admits a queued response whose worker token another process has checked. */
+  admitWorker: BackgroundResponseWorkerAdmission;
   handlers: (ordinary: { create: RequestHandler; retrieve: RequestHandler }) => {
     create: RequestHandler;
     retrieve: RequestHandler;
@@ -89,7 +152,7 @@ export interface BackgroundResponsesHost {
 function ownerReviewUser(req: Request): IUser | undefined {
   if (
     getBackgroundResponseWorkerRecord(req) ||
-    ('_isAgentTrigger' in req && req._isAgentTrigger === true) ||
+    isTriggered(req) ||
     ('apiKeyId' in req && req.apiKeyId != null)
   )
     return;
@@ -103,13 +166,33 @@ export function createBackgroundResponsesHost(
     throw new Error('Response decision transport must have one owner');
   let listener: BoundAddress | undefined;
   const isAdmissionReady = () => listener != null && deps.isQueueReady();
-  const authorize = createBackgroundResponseAuthority(deps);
+  const resolveAuthority = createBackgroundResponseAuthorityResolver(deps);
+  const authorize = async (...args: Parameters<typeof resolveAuthority>) =>
+    Boolean(await resolveAuthority(...args));
+  const worker: BackgroundResponseWorkerDependencies = {
+    getFileCipher: deps.getFileCipher,
+    storage: deps.storage,
+    findUser: deps.findUser,
+    onError: deps.onError,
+    admitResume: deps.interactive?.admitResume,
+    authorize: (record: StoredResponseRecord, user: IUser) =>
+      resolveAuthority(record, record.agentId, record.sourceKeyId, user),
+    processId: deps.presence?.id,
+  };
   const review = createResponseReview(deps);
+  /* With Redis, the jobs of a lost run outlive its process and end it. */
+  const isProcessGone = async (processId: string) =>
+    !deps.jobs.isRedis && deps.presence != null && (await deps.presence.isGone(processId));
+  const confirmExecution = createResponseExecutionConfirmation(deps.jobs);
   const completion = createResponseCompletion({
+    getFileCipher: deps.getFileCipher,
     storage: deps.storage,
     cleanupCheckpoint: cleanupResponseCheckpoint,
     releaseExecution: createResponseExecutionRelease(deps.jobs),
-    confirmExecution: createResponseExecutionConfirmation(deps.jobs),
+    // A gone process runs nothing any more, so what it had prepared is final.
+    confirmExecution: async (record, receipt) =>
+      (await confirmExecution(record, receipt)) ??
+      (record.processId != null && (await isProcessGone(record.processId)) ? 'complete' : null),
   });
   const retire = createResponseRetirement({
     storage: deps.storage,
@@ -117,6 +200,39 @@ export function createBackgroundResponsesHost(
     now: deps.now,
     cleanupCheckpoint: cleanupResponseCheckpoint,
     recoverTerminal: completion.finish,
+    isProcessGone,
+    claimKeyRun: deps.claimKeyRun,
+    releaseDecision: (record) =>
+      tenantStorage.run(
+        { userId: record.userId, tenantId: responseTenantId(record.tenantId) },
+        () => deps.balance.releaseDecision(record),
+      ),
+    cancelPausedA2A: (tasks, record) => {
+      const cancel = deps.cancelPausedA2A;
+      if (!cancel) return;
+      const resolveConfig = async () => {
+        const user = await deps.findUser(record.userId);
+        if (user && responseTenantId(user.tenantId) === responseTenantId(record.tenantId)) {
+          return deps.getConfig(user);
+        }
+        return deps.getDeploymentConfig?.({ baseOnly: true, failClosed: true });
+      };
+      void tenantStorage
+        .run({ userId: record.userId, tenantId: responseTenantId(record.tenantId) }, resolveConfig)
+        .then(
+          (config) => cancel(tasks, config),
+          (error) =>
+            logger.debug(
+              '[Responses background] Could not load config to cancel paused remote task',
+              getSafeErrorMetadata(error),
+            ),
+        );
+    },
+  });
+  const refuse = createResponseRefusal({
+    retire,
+    release: deps.runs?.release,
+    onError: deps.onError,
   });
   const transportDependencies: BackgroundResponseTransportDependencies = {
     storage: deps.storage,
@@ -143,6 +259,7 @@ export function createBackgroundResponsesHost(
     enqueue: deps.enqueue,
     authorize: (record) => authorize(record, record.agentId, record.sourceKeyId),
     execute: transport,
+    refuse,
   });
   const resumeQueue = deps.interactive
     ? createResponseResumeQueue({
@@ -150,6 +267,7 @@ export function createBackgroundResponsesHost(
         enqueue: deps.enqueue,
         authorize: (record) => authorize(record, record.agentId, record.sourceKeyId),
         resume: createResponseResumeTransport({ ...transportDependencies, jobs: deps.jobs }),
+        refuse,
       })
     : undefined;
   const decisions =
@@ -164,35 +282,123 @@ export function createBackgroundResponsesHost(
     resume: resumeQueue ?? (decisions ? { enqueue: decisions.enqueue } : undefined),
     authorize: (record) => authorize(record, record.agentId, record.sourceKeyId),
     retire: (record) => retire(record, record.responseId),
+    finish: completion.finish,
+    expire: (record) =>
+      retire(record, record.responseId, undefined, { record, error: REVIEW_EXPIRED }),
     onError: deps.onError,
   });
+
+  /** Ends the responses a gone process was executing, which nobody cancels. */
+  async function endLostResponses(processId: string): Promise<boolean> {
+    // The Redis lost-run sweep ends these from their jobs.
+    if (deps.jobs.isRedis) return false;
+    let left = false;
+    let cursor: string | undefined;
+    do {
+      const page = await runAsSystem(() =>
+        deps.storage.listProcessResponses(processId, cursor, LOST_PAGE),
+      );
+      cursor = page.next;
+      for (const owner of page.responses) {
+        const scope = { tenantId: owner.tenantId || undefined, userId: owner.userId };
+        await tenantStorage.run(scope, async () => {
+          try {
+            const record = await deps.storage.read(owner, owner.responseId);
+            if (record?.processId !== processId) return;
+            /* Ending the earlier ones may have taken long, and a lost run's hold is released. */
+            if (!(await isProcessGone(processId))) {
+              left = true;
+              return;
+            }
+            const refusal = { record, error: RUN_LOST, lost: true };
+            if ((await retire(record, record.responseId, undefined, refusal)) !== 'stopped') {
+              left = true;
+              return;
+            }
+            await deps.runs?.release(record.userId, record.responseId);
+          } catch (error) {
+            left = true;
+            deps.onError(error);
+          }
+        });
+      }
+    } while (cursor);
+    return left;
+  }
+  deps.presence?.onGone(endLostResponses);
+
+  /** `request` is the browser's; a trusted transport has none to log a refusal against. */
+  const hold =
+    (request?: { req: Request; res: Response }): ResponseDecisionDependencies['hold'] =>
+    async (record, intentId, appConfig) => {
+      const { userId } = record;
+      const scope = { userId, tenantId: responseTenantId(record.tenantId) };
+      const held = await tenantStorage.run(scope, () =>
+        deps.balance.holdDecision({
+          ...(request ?? {
+            req: { user: { id: userId, tenantId: scope.tenantId }, config: appConfig },
+            res: undefined,
+          }),
+          user: userId,
+          appConfig,
+          record,
+          intentId,
+        }),
+      );
+      return held.ok ? { ok: true, release: () => tenantStorage.run(scope, held.release) } : held;
+    };
 
   const submitInteractiveReview: ResponseDecisionSubmission = async (owner, responseId, input) => {
     if (!decisions) return { ok: false, status: 409, code: 'response_decision_unavailable' };
     if (!isAdmissionReady())
       return { ok: false, status: 503, code: 'response_decision_unavailable' };
+    // Trusted transports have no HTTP config middleware; output protection is deployment-only.
+    const config = await deps.getDeploymentConfig?.({ baseOnly: true, failClosed: true });
+    const code = unsupportedResponsesOutput(config);
+    if (code) return { ok: false, status: 400, code };
     return createResponseDecisionSubmission({
       storage: deps.storage,
       jobs: deps.jobs,
       now: deps.now,
       onDispatchError: deps.onError,
+      processId: deps.presence?.id,
       ...decisions,
-      authorize: (record) => authorize(record, record.agentId, record.sourceKeyId),
+      hold: hold(),
+      authorize: (record) => resolveAuthority(record, record.agentId, record.sourceKeyId),
     })(owner, responseId, input);
   };
 
-  function service(req?: Request) {
+  async function isRestartOrphan(record: StoredResponseRecord): Promise<boolean> {
+    // A live generation may lose its local store entry to eviction. Only a generation
+    // predating this process can have died in the asserted non-overlapping restart.
+    return (
+      record.generationCreatedAt != null &&
+      record.generationCreatedAt < performance.timeOrigin &&
+      !deps.jobs.isRedis &&
+      (await deps.getDeploymentConfig?.({ baseOnly: true, failClosed: true }))?.endpoints?.agents
+        ?.channels?.singleProcess === true &&
+      !(await deps.jobs.getCleanupJob(record.responseId))
+    );
+  }
+
+  function service(req?: Request, channelStop = false) {
     const user = (req as ServerRequest | undefined)?.user;
+    const limited = req && getLimitedKeyId(req);
+    const runs = deps.runs;
     return createBackgroundResponseService({
+      getFileCipher: deps.getFileCipher,
       storage: deps.storage,
       enqueue: queue.enqueue,
       onDispatchError: deps.onError,
       deliveryKey: queue.deliveryKey,
       authorize: (owner, agentId, keyId) => authorize(owner, agentId, keyId, user),
+      ...(limited && { reaches: (record) => record.sourceKeyId === limited }),
       resolveContinuation: async (owner, previous) => {
-        const continuation = await resolveResponseContinuation(previous, owner.userId, {
-          getMessage: deps.getMessage,
-        });
+        const continuation =
+          storedToolContinuationReference(req, owner, previous) ??
+          (await resolveResponseContinuation(previous, owner.userId, {
+            getMessage: deps.getMessage,
+          }));
         const stored = previous
           ? await deps.getConvoRetention(owner.userId, continuation.conversationId)
           : null;
@@ -223,12 +429,15 @@ export function createBackgroundResponsesHost(
       observe: review.observe,
       recoverTerminal: completion.finish,
       cancel: async (record) => {
-        await retire(record, record.responseId);
+        await retire(record, record.responseId, channelStop ? isRestartOrphan : undefined);
       },
+      ...(runs && req ? { queued: (record) => runs.transfer(req, record.responseId) } : {}),
+      ...(runs ? { cancelled: (owner, responseId) => runs.release(owner.userId, responseId) } : {}),
     });
   }
 
   return {
+    responses: { isReady: isAdmissionReady, service: (req) => service(req) },
     submitInteractiveReview,
     readInteractiveReview: async (owner, responseId) => {
       const record = await deps.storage.read(owner, responseId);
@@ -270,6 +479,8 @@ export function createBackgroundResponsesHost(
       res.set('Referrer-Policy', 'no-referrer');
       const user = ownerReviewUser(req);
       if (!user?.id) return void res.status(401).json({ error: 'unauthorized' });
+      const code = unsupportedResponsesOutput((req as ServerRequest).config);
+      if (code) return void res.status(400).json({ error: code });
       if (!decisions || !isAdmissionReady())
         return void res.status(503).json({ error: 'response_decision_unavailable' });
       const submit = createResponseDecisionSubmission({
@@ -277,8 +488,10 @@ export function createBackgroundResponsesHost(
         jobs: deps.jobs,
         now: deps.now,
         onDispatchError: deps.onError,
+        processId: deps.presence?.id,
         ...decisions,
-        authorize: (record) => authorize(record, record.agentId, record.sourceKeyId, user),
+        hold: hold({ req, res }),
+        authorize: (record) => resolveAuthority(record, record.agentId, record.sourceKeyId, user),
       });
       try {
         const result = await submit(
@@ -304,15 +517,22 @@ export function createBackgroundResponsesHost(
           req.params.id,
         );
         if (!result.ok) return void res.status(result.status).json({ error: result.code });
-        res.json(result.response);
+        res.json(publicResponse(result.response));
       } catch (error) {
         deps.onError(error);
         res.status(503).json({ error: 'response_service_unavailable' });
       }
     },
     retireResponse: retire,
+    failResponse: async (owner, responseId) => {
+      const record = await deps.storage.read(owner, responseId);
+      const refusal = record ? { record, error: RUN_LOST, lost: true } : undefined;
+      const ended = await retire(owner, responseId, undefined, refusal);
+      await deps.runs?.release(owner.userId, responseId);
+      if (ended === 'pending') throw new Error('The response of a lost run could not be ended');
+    },
     readResponse: (owner, responseId) => service().retrieve(owner, responseId),
-    cancelResponse: (owner, responseId) => service().cancel(owner, responseId),
+    cancelResponse: (owner, responseId) => service(undefined, true).cancel(owner, responseId),
     sourceDispatchers: new Map([
       ...[...queue.sourceDispatchers].map(
         ([name, source]) => [name, { ...source, recoverPending: outbox.recoverPending }] as const,
@@ -321,21 +541,15 @@ export function createBackgroundResponsesHost(
     ]),
     initialize: (address: BoundAddress | string | null) => {
       listener = address != null && typeof address !== 'string' ? { ...address } : undefined;
+      if (listener) deps.presence?.start();
     },
     authenticate: (ordinary: RequestHandler) =>
       createBackgroundResponseWorkerAuth(
-        {
-          storage: deps.storage,
-          signingSecret: deps.signingSecret,
-          findUser: deps.findUser,
-          onError: deps.onError,
-          admitResume: deps.interactive?.admitResume,
-          authorize: (record: StoredResponseRecord, user: IUser) =>
-            authorize(record, record.agentId, record.sourceKeyId, user),
-        },
+        { ...worker, signingSecret: deps.signingSecret, handOver: deps.handOver },
         ordinary,
       ),
-    handlers: (ordinary: { create: RequestHandler; retrieve: RequestHandler }) =>
+    admitWorker: createBackgroundResponseWorkerAdmission(worker),
+    handlers: (ordinary) =>
       createBackgroundResponseHttpHandlers({
         isAdmissionReady,
         service,

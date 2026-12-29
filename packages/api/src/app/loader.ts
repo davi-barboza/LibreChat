@@ -1,7 +1,7 @@
 import axios from 'axios';
 import yaml from 'js-yaml';
 import { createHash } from 'node:crypto';
-import { logger } from '@librechat/data-schemas';
+import { logger, normalizeLoadedConfig } from '@librechat/data-schemas';
 import {
   configSchema,
   persistenceConfigSchema,
@@ -38,7 +38,8 @@ export interface CustomConfigLoaderOptions {
   defaultConfigPath: string;
   loadLocal: (configPath: string) => unknown;
   fetchRemote?: (configPath: string) => Promise<unknown>;
-  redactConfig: (config: TCustomConfig) => TCustomConfig;
+  /** @deprecated Configuration values are no longer logged. */
+  redactConfig?: (config: TCustomConfig) => TCustomConfig;
   /** Runs after each successful load, at startup and on reload, before the config is returned. */
   onLoad?: (loaded: LoadedCustomConfig) => void;
 }
@@ -129,6 +130,33 @@ function isRemoteConfigPath(configPath: string): boolean {
   return /^https?:\/\//.test(configPath);
 }
 
+/** From the root of a disk, which `//host/...` is not. */
+const ABSOLUTE_FILE_PATH = /^(?:\/(?!\/)|[a-z]:[\\/])/i;
+
+/**
+ * The config path as messages may name it. An address can carry a credential in its user info,
+ * query or fragment, however it is spelled and whether or not the loader fetches it. So a value is
+ * shown as written only when it has no `?` or `#`, and is an absolute path or has no `@` or `:`.
+ * Anything else is named by its scheme, host and path, or not at all.
+ */
+function describeConfigPath(configPath: string): string {
+  if (
+    !/[?#]/.test(configPath) &&
+    (ABSOLUTE_FILE_PATH.test(configPath) || !/[@:]/.test(configPath))
+  ) {
+    return configPath;
+  }
+  try {
+    const { protocol, host, pathname } = new URL(configPath);
+    if (host) {
+      return `${protocol}//${host}${pathname}`;
+    }
+  } catch {
+    /* a value that cannot be parsed is not named */
+  }
+  return 'the CONFIG_PATH value';
+}
+
 function reportPolicyLinkCheck(configPath: string, dropped: string[]): void {
   if (dropped.length === 0) {
     return;
@@ -136,6 +164,73 @@ function reportPolicyLinkCheck(configPath: string, dropped: string[]): void {
   logger.warn(
     `Ignoring policy links in ${configPath} that are not http(s), mailto:, tel: or relative URLs; no link is published for them:\n` +
       dropped.map((path) => `- ${path}`).join('\n'),
+  );
+}
+
+/**
+ * `interface.schedules.mcpConsent.readOnlyPolicy` used to decide which MCP tools a scheduled
+ * chat could call. The schedule's owner chooses now, and the schema drops the key without a
+ * word, so an operator who still relies on it is told.
+ */
+function reportRetiredScheduleToolPolicy(configPath: string, config: unknown): void {
+  const schedules = (config as { interface?: { schedules?: unknown } } | null)?.interface
+    ?.schedules;
+  const consent = (schedules as { mcpConsent?: unknown } | null | undefined)?.mcpConsent;
+  if (consent == null || typeof consent !== 'object' || !('readOnlyPolicy' in consent)) {
+    return;
+  }
+  logger.warn(
+    `Ignoring interface.schedules.mcpConsent.readOnlyPolicy in ${configPath}: it no longer limits ` +
+      'which MCP tools a scheduled chat may call. Each schedule owner now chooses the allowed ' +
+      'tools when granting consent. Remove the key.',
+  );
+}
+
+/**
+ * Under `delegated`, an API key run may use only the MCP tools the key's owner granted, and an
+ * owner can grant only servers the operator declared. An operator who chooses that mode and
+ * declares none has every key run's MCP tools refused with nothing to grant, so they are told.
+ */
+function reportUngrantableKeyRuns(configPath: string, config: unknown): void {
+  const root = config as {
+    endpoints?: { agents?: { remoteApi?: { integrations?: unknown } } };
+  } | null;
+  const integrations = root?.endpoints?.agents?.remoteApi?.integrations as
+    | { mode?: unknown; resources?: unknown }
+    | null
+    | undefined;
+  const declared =
+    integrations?.resources != null &&
+    typeof integrations.resources === 'object' &&
+    Object.keys(integrations.resources).length > 0;
+  if (integrations?.mode !== 'delegated' || declared) {
+    return;
+  }
+  logger.warn(
+    `Agent API key runs cannot use MCP tools with the configuration in ${configPath}: ` +
+      'endpoints.agents.remoteApi.integrations.mode is "delegated", so a key may use only the ' +
+      'servers and tools its owner granted it, and no server is declared under ' +
+      'endpoints.agents.remoteApi.integrations.resources. Declare the servers keys may be ' +
+      'granted, or set the mode to owner to let a key use every server its owner can.',
+  );
+}
+
+/** Every A2A task is a background response, so A2A alone answers 404 to everybody. */
+function reportUnservedA2A(configPath: string, config: unknown): void {
+  const root = config as {
+    endpoints?: {
+      agents?: {
+        remoteApi?: { a2a?: { enabled?: unknown }; background?: { enabled?: unknown } } | null;
+      } | null;
+    };
+  } | null;
+  const remote = root?.endpoints?.agents?.remoteApi;
+  if (remote?.a2a?.enabled !== true || remote.background?.enabled === true) {
+    return;
+  }
+  logger.warn(
+    `A2A is turned on in ${configPath} but not offered: it also needs ` +
+      'endpoints.agents.remoteApi.background.enabled.',
   );
 }
 
@@ -169,11 +264,37 @@ function isFetchTimeout(error: unknown): boolean {
   );
 }
 
+/**
+ * Where and why reading, parsing or fetching librechat.yaml failed, without its content. Never log
+ * the error itself: a parser error quotes the file and keeps all of it on `mark.buffer`, and an
+ * HTTP error carries the response body.
+ */
+function describeSourceError(error: unknown): string | undefined {
+  if (!(error instanceof Error)) {
+    return undefined;
+  }
+  const { name, reason, mark, code, response } = error as Error & {
+    reason?: unknown;
+    mark?: { line: number; column: number };
+    code?: unknown;
+    response?: { status?: number };
+  };
+  if (name === 'YAMLException') {
+    /* A reason can name a tag or alias from the file: in quotes, in `!<>` or after `: `. A tag
+       is URL-decoded first, so that part may span lines. */
+    const why = String(reason).replace(/ ?(?:!<[\s\S]*>|"[\s\S]*")|: [\s\S]*/, '');
+    return mark ? `line ${mark.line + 1}, column ${mark.column + 1}: ${why}` : why;
+  }
+  if (response?.status != null) {
+    return `HTTP ${response.status}`;
+  }
+  return typeof code === 'string' ? code : undefined;
+}
+
 /** Creates one process-local custom-config reader. */
 export function createCustomConfigLoader({
   defaultConfigPath,
   loadLocal,
-  redactConfig,
   onLoad,
   fetchRemote = async (configPath: string): Promise<unknown> =>
     (await axios.get(configPath, serviceRequestBudget())).data,
@@ -189,6 +310,7 @@ export function createCustomConfigLoader({
   ): Promise<TCustomConfig | null> {
     const mode = options.mode ?? 'startup';
     const configPath = process.env.CONFIG_PATH || defaultConfigPath;
+    const address = describeConfigPath(configPath);
     const previousMaxSubagents = getMaxSubagents();
     let loadedSuccessfully = false;
 
@@ -197,6 +319,8 @@ export function createCustomConfigLoader({
       cause?: unknown,
       startupLogLevel: 'error' | 'info' = 'error',
     ): null => {
+      const detail = describeSourceError(cause);
+      const summary = detail == null ? message : `${message}, ${detail}`;
       if (
         options.storageSelection &&
         !(
@@ -206,24 +330,15 @@ export function createCustomConfigLoader({
           !process.env.CONFIG_PATH
         )
       ) {
-        throw new ConfigReloadError('Deployment config unavailable for storage selection');
+        const unavailable = 'Deployment config unavailable for storage selection';
+        throw new ConfigReloadError(detail == null ? unavailable : `${unavailable}. ${summary}`);
       }
       if (mode === 'reload') {
-        if (cause == null) {
-          logger.error(message);
-        } else {
-          logger.error(message, cause);
-        }
-        throw new ConfigReloadError(message, cause);
+        logger.error(summary);
+        throw new ConfigReloadError(summary);
       }
       if (!hasLoggedSourceFailure) {
-        if (startupLogLevel === 'error') {
-          logger.error(message, cause);
-        } else if (cause == null) {
-          logger.info(message);
-        } else {
-          logger.info(message, cause);
-        }
+        logger[startupLogLevel](summary);
         hasLoggedSourceFailure = true;
       }
       return null;
@@ -237,11 +352,9 @@ export function createCustomConfigLoader({
         } catch (error) {
           if (isFetchTimeout(error)) {
             /** Booting on defaults would drop policy such as `registration.allowedDomains`. */
-            throw new Error(`Timed out fetching the remote config file from ${configPath}`, {
-              cause: error,
-            });
+            throw new Error(`Timed out fetching the remote config file from ${address}`);
           }
-          return failSourceLoad(`Failed to fetch the remote config file from ${configPath}`, error);
+          return failSourceLoad(`Failed to fetch the remote config file from ${address}`, error);
         }
       } else {
         loadedConfig = loadLocal(configPath);
@@ -260,7 +373,7 @@ export function createCustomConfigLoader({
             loadedConfig != null &&
             ('reason' in loadedConfig || 'stack' in loadedConfig))
         ) {
-          return failSourceLoad('Config file YAML format is invalid:', loadedConfig);
+          return failSourceLoad(`Config file YAML format is invalid: ${address}`, loadedConfig);
         }
       }
 
@@ -268,11 +381,7 @@ export function createCustomConfigLoader({
         try {
           loadedConfig = yaml.load(loadedConfig);
         } catch (error) {
-          return failSourceLoad(
-            `Failed to parse the YAML config from ${configPath}`,
-            error,
-            'info',
-          );
+          return failSourceLoad(`Failed to parse the YAML config from ${address}`, error, 'info');
         }
       }
 
@@ -290,10 +399,13 @@ export function createCustomConfigLoader({
       const parsedConfig = loadedConfig;
       const themeCheck = checkConfigTheme(loadedConfig);
       loadedConfig = themeCheck.config;
-      reportThemeCheck(configPath, themeCheck.errors, themeCheck.warnings);
+      reportThemeCheck(address, themeCheck.errors, themeCheck.warnings);
       const linkCheck = checkConfigPolicyLinks(loadedConfig);
       loadedConfig = linkCheck.config;
-      reportPolicyLinkCheck(configPath, linkCheck.dropped);
+      reportPolicyLinkCheck(address, linkCheck.dropped);
+      reportRetiredScheduleToolPolicy(address, loadedConfig);
+      reportUngrantableKeyRuns(address, loadedConfig);
+      reportUnservedA2A(address, loadedConfig);
 
       setMaxSubagents(getConfiguredMaxSubagents(loadedConfig));
       /* `filters` PII patterns are sized by RE2, which the shared schema cannot carry. Every
@@ -315,8 +427,16 @@ export function createCustomConfigLoader({
             'https://www.librechat.ai/docs/configuration/librechat_yaml',
         );
       }
+      if (
+        !result.success &&
+        loadedConfig != null &&
+        typeof loadedConfig === 'object' &&
+        'outputProtection' in loadedConfig
+      ) {
+        throw new ConfigReloadError('Invalid configuration containing output protection');
+      }
       if (!result.success) {
-        const message = `Invalid custom config file at ${configPath}:\n${JSON.stringify(result.error, null, 2)}`;
+        const message = `Invalid custom config file at ${address}:\n${JSON.stringify(result.error, null, 2)}`;
         logger.error(message);
         const speechError = result.error.issues.find(
           (error) =>
@@ -358,20 +478,18 @@ export function createCustomConfigLoader({
       }
 
       const digest = hashCustomConfig(parsedConfig);
-      const customConfig = loadedConfig as TCustomConfig;
+      const input = loadedConfig as TCustomConfig;
       /** Expanded copies are discarded: AppService serves them, and the config stays as written. */
-      for (const endpoint of (customConfig.endpoints?.custom ?? []) as TEndpoint[]) {
+      for (const endpoint of (input.endpoints?.custom ?? []) as TEndpoint[]) {
         expandCustomEndpoint(endpoint);
       }
+      const customConfig = normalizeLoadedConfig(input, result.data);
       if (result.data.modelSpecs) {
         customConfig.modelSpecs = result.data.modelSpecs;
       }
 
       if (printConfig) {
-        const loggableConfig = redactConfig(customConfig);
-        logger.info('Custom config file loaded:');
-        logger.info(JSON.stringify(loggableConfig, null, 2));
-        logger.debug('Custom config:', loggableConfig);
+        logger.info(`Custom config file loaded (digest: ${digest})`);
       }
 
       onLoad?.({ config: customConfig, digest });
@@ -379,7 +497,7 @@ export function createCustomConfigLoader({
       return customConfig;
     } catch (error) {
       if (mode === 'reload' && !(error instanceof ConfigReloadError)) {
-        throw new ConfigReloadError(`Failed to reload custom config from ${configPath}`, error);
+        throw new ConfigReloadError(`Failed to reload custom config from ${address}`, error);
       }
       throw error;
     } finally {

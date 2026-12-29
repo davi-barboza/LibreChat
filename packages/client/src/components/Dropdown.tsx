@@ -6,8 +6,12 @@ import * as Combobox from '@ariakit/react/combobox';
 import type { Option } from '~/common';
 import { useDialogDepth, usePopoverZIndex } from './OriginalDialog';
 import { fieldControl, fieldInvalid } from './Field';
+import useHeldEscape from '~/hooks/useHeldEscape';
 import { cn, disabledFillClasses } from '~/utils';
+import useTopLayer from '~/hooks/useTopLayer';
 import { focusOutlineRole } from './Focus';
+import { INPUT_VARIANTS } from './Input';
+import EmptyState from './EmptyState';
 import './Dropdown.css';
 
 type DropdownShape = 'default' | 'theme' | 'round';
@@ -35,8 +39,9 @@ interface DropdownProps {
   /** Portals the list out of the trigger's parent. Defaults to `true`, and to `false` inside a
    *  dialog, whose focus trap and `aria-hidden` pass would cut a portaled list off. */
   portal?: boolean;
-  /** `field` matches Input; `compact` supplies the small toolbar-control recipe. */
-  variant?: 'default' | 'field' | 'compact';
+  /** `field` matches Input, and `tray` its variant of that name; `compact` supplies the small
+   *  toolbar-control recipe. */
+  variant?: 'default' | 'field' | 'tray' | 'compact';
   /**
    * The trigger's corner, in `Button`'s vocabulary: `default` is `Button`'s own
    * `rounded-lg`, `theme` the theme's control radius, `round` its pill. Omitted,
@@ -104,6 +109,7 @@ const Dropdown: React.FC<DropdownProps> = ({
   minWidth,
   gutter,
 }) => {
+  const field = variant === 'field' || variant === 'tray';
   const valueId = `${useId()}value`;
   const inDialog = useDialogDepth() > 0;
   const popoverZIndex = usePopoverZIndex();
@@ -124,6 +130,10 @@ const Dropdown: React.FC<DropdownProps> = ({
     value: selectedValue,
     setValue: handleChange,
   });
+  /** Inside an `OGDialog`, the first Escape closes the list and the dialog stays open. */
+  useHeldEscape(selectProps);
+  /** In a dialog the list is shown above it, not cut to the box it sits in. */
+  useTopLayer(selectProps, inDialog);
 
   const getOptionObject = (val: string | undefined): Option | undefined => {
     if (val == null || val === '') {
@@ -169,10 +179,7 @@ const Dropdown: React.FC<DropdownProps> = ({
             fill="none"
             xmlns="http://www.w3.org/2000/svg"
             /* A field list's check follows the theme's icon size role, as the form select did. */
-            className={cn(
-              'block group-hover:hidden',
-              variant === 'field' ? 'size-theme-icon' : 'icon-md',
-            )}
+            className={cn('block group-hover:hidden', field ? 'size-theme-icon' : 'icon-md')}
             aria-hidden="true"
           >
             <path
@@ -188,12 +195,15 @@ const Dropdown: React.FC<DropdownProps> = ({
   );
 
   const isOpen = selectProps.useState('open');
+  /* The list's positioning box, styled in Dropdown.css. */
+  const fieldWrapper = field ? 'popover-field-wrapper' : '';
+  const raisedWrapper = inDialog ? 'popover-raised' : '';
 
   return (
     <div
       className={cn(
         'relative max-w-full min-w-0',
-        variant === 'field' && 'w-full',
+        field && 'w-full',
         className,
         /* A caller's `z-50` makes every dropdown its own stacking context at one level, where a
            later sibling's trigger paints over an earlier one's open list. The open one lifts above. */
@@ -204,20 +214,21 @@ const Dropdown: React.FC<DropdownProps> = ({
         store={selectProps}
         disabled={disabled}
         className={cn(
-          'border-border-control text-text-primary hover:bg-surface-hover relative inline-flex items-center justify-between border bg-transparent py-2 text-sm transition-all duration-200 ease-in-out',
+          'border-border-control text-text-primary hover:bg-surface-hover popup-open:bg-surface-hover min-h-theme-target min-w-theme-target duration-theme-fast relative inline-flex items-center justify-between border bg-transparent py-2 text-sm transition-colors ease-out motion-reduce:transition-none',
           /** A field-variant trigger keeps the field ink from `fieldControl` in every state. */
-          variant !== 'field' && [
+          !field && [
             shapeClasses[shape],
-            'hover:text-text-primary disabled:hover:text-text-primary',
+            'hover:text-text-primary popup-open:text-text-primary disabled:hover:text-text-primary',
             focusOutlineRole,
           ],
           'disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent',
           disabledFillClasses,
           /** Horizontal padding would squeeze the icon, which flex-shrinks to fit */
-          iconOnly
-            ? 'size-theme-button min-h-theme-target min-w-theme-target justify-center px-0'
-            : 'w-fit max-w-full gap-2 px-3',
-          variant === 'field' && [fieldControl, fieldInvalid],
+          iconOnly ? 'size-theme-button justify-center px-0' : 'w-fit max-w-full gap-2 px-3',
+          /** A default trigger is as tall as the default Button, so a row's controls line up */
+          variant === 'default' && !iconOnly && 'h-theme-button py-0',
+          field && [fieldControl, fieldInvalid],
+          variant === 'tray' && INPUT_VARIANTS.tray,
           variant === 'compact' && 'h-theme-button-compact px-2.5 py-0 text-xs transition-none',
           triggerClassName,
         )}
@@ -262,6 +273,7 @@ const Dropdown: React.FC<DropdownProps> = ({
            place, as Ariakit menus already do, unless the caller asks otherwise. */
         portal={portal ?? (portalElement != null || !inDialog)}
         portalElement={portalElement}
+        fixed={inDialog}
         store={selectProps}
         /* Escape belongs to the list while it is open. Marking it handled is how a container
            that also closes on Escape, such as a Headless UI dialog, knows to stay open. A list
@@ -285,8 +297,8 @@ const Dropdown: React.FC<DropdownProps> = ({
         }}
         sameWidth={sameWidth}
         gutter={gutter}
-        data-variant={variant}
-        wrapperProps={variant === 'field' ? { className: 'popover-field-wrapper' } : undefined}
+        data-variant={field ? 'field' : variant}
+        wrapperProps={{ className: `${fieldWrapper} ${raisedWrapper}`.trim() }}
         className={cn(
           // `className` sizes the TRIGGER only (applied above on Select.Select).
           // Forwarding it here too meant a caller's trigger height (a fixed height utility)
@@ -335,9 +347,9 @@ const Dropdown: React.FC<DropdownProps> = ({
                 </Combobox.ComboboxItem>
               ))}
             </Combobox.ComboboxList>
-            {matches.length === 0 && (
-              <div className="text-text-secondary px-2 py-6 text-center text-sm" aria-hidden="true">
-                {searchEmptyText}
+            {matches.length === 0 && searchEmptyText && (
+              <div aria-hidden="true">
+                <EmptyState icon={Search} title={searchEmptyText} />
               </div>
             )}
             <div role="status" aria-live="polite" className="sr-only">

@@ -1,6 +1,6 @@
-import { Tools, ContentTypes } from 'librechat-data-provider';
-import type { TMessageContentParts } from 'librechat-data-provider';
-import { getOutcomeStatus, summarizeSpan } from '../outcome';
+import { Tools, ContentTypes, ToolCallTypes } from 'librechat-data-provider';
+import type { Agents, PartMetadata, TMessageContentParts } from 'librechat-data-provider';
+import { getToolMeta, getOutcomeStatus, isNotRun, summarizeSpan } from '../outcome';
 
 const bashPart = (
   id: string,
@@ -22,6 +22,22 @@ const bashPart = (
   }) as unknown as TMessageContentParts;
 
 describe('getOutcomeStatus', () => {
+  it('does not count a client handoff as executed agent activity', () => {
+    const part: TMessageContentParts = {
+      type: ContentTypes.TOOL_CALL,
+      tool_call: {
+        type: 'tool_call',
+        id: 'client',
+        name: 'web_search',
+        args: '{}',
+        clientToolCall: true,
+      },
+    };
+    expect(getToolMeta(part)).toBeNull();
+    expect(
+      getToolMeta({ ...part, tool_call: { ...part.tool_call, runStepStatus: 'cancelled' } }),
+    ).toMatchObject({ cancelled: true });
+  });
   it('keeps identity glyphs for a span that contains both successful and failed calls', () => {
     expect(getOutcomeStatus({ failed: 1, cancelled: 0, total: 3 })).toBeUndefined();
   });
@@ -57,5 +73,88 @@ describe('summarizeSpan command exit status', () => {
   it('does not read exit trailers on tools other than bash', () => {
     const summary = summarizeSpan([bashPart('a', 'stdout:\nx\n\n[exit code: 1]', 'fetch_image')]);
     expect(summary.failed).toBe(0);
+  });
+});
+
+describe('a call the reviewer kept from running', () => {
+  const decided = (
+    decision: Agents.ToolApprovalDecisionType | undefined,
+    call: Partial<Agents.ToolCall & PartMetadata> = {},
+  ): TMessageContentParts => ({
+    type: ContentTypes.TOOL_CALL,
+    tool_call: {
+      type: ToolCallTypes.TOOL_CALL,
+      id: 'call-1',
+      name: 'lookup',
+      args: '{}',
+      output: 'Blocked: no',
+      runStepStatus: 'completed',
+      approval: { actionId: 'a', allowed_decisions: ['approve', 'reject'], decision },
+      ...call,
+    },
+  });
+
+  it.each([
+    ['reject', true],
+    ['respond', true],
+    ['approve', undefined],
+    ['edit', undefined],
+    [undefined, undefined],
+  ] as const)('reads the decision %s as notRun %s', (decision, notRun) => {
+    expect(getToolMeta(decided(decision))?.notRun).toBe(notRun);
+  });
+
+  it('counts it apart from the failed calls, whatever its output reads like', () => {
+    const summary = summarizeSpan([
+      decided('respond', { output: 'Error: use the other tool' }),
+      decided('reject', { name: Tools.bash_tool, cause: 'unstarted' }),
+      decided('approve', { output: 'rows' }),
+    ]);
+    expect(summary).toMatchObject({ total: 3, notRun: 2, failed: 0, cancelled: 0 });
+  });
+
+  it('waits for the call to end, and leaves a stopped or failed one to its status', () => {
+    const approval = { actionId: 'a', allowed_decisions: [], decision: 'reject' as const };
+    expect(isNotRun({ approval, output: '' })).toBe(false);
+    expect(isNotRun({ approval, output: 'Blocked: no' })).toBe(true);
+    expect(isNotRun({ approval, output: '', runStepStatus: 'completed' })).toBe(true);
+    expect(isNotRun({ approval, output: '', runStepStatus: 'cancelled' })).toBe(false);
+    expect(isNotRun({ approval, output: 'x', runStepStatus: 'failed' })).toBe(false);
+  });
+});
+
+describe('the step of a remote agent', () => {
+  const step = (args: string): TMessageContentParts => ({
+    type: ContentTypes.TOOL_CALL,
+    tool_call: { type: ToolCallTypes.TOOL_CALL, id: 'a1', name: 'a2a_step', args, output: 'ok' },
+  });
+
+  it('is labeled with the name that the remote agent gave, also from a cut preview', () => {
+    const args = '{"tool":"get_weather","host":"agents.example.com","input":"';
+    expect(getToolMeta(step(args))).toMatchObject({ name: 'a2a_step', label: 'get_weather' });
+  });
+
+  it('has no label of its own without one', () => {
+    expect(getToolMeta(step('{"tool":"","input":""}'))).not.toHaveProperty('label');
+  });
+
+  it.each([
+    ['completed', undefined, true],
+    ['completed', '', undefined],
+    ['cancelled', undefined, undefined],
+    [undefined, undefined, undefined],
+  ] as const)('that is %s with the output %j is unreported: %s', (status, output, unreported) => {
+    const meta = getToolMeta({
+      type: ContentTypes.TOOL_CALL,
+      tool_call: {
+        type: ToolCallTypes.TOOL_CALL,
+        id: 'a1',
+        name: 'a2a_step',
+        args: '{"tool":"look"}',
+        output,
+        runStepStatus: status,
+      },
+    });
+    expect(meta?.unreported).toBe(unreported);
   });
 });

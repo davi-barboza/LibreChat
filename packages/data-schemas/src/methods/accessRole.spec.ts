@@ -152,6 +152,14 @@ describe('AccessRole Model Tests', () => {
       await AccessRole.deleteMany({});
     });
 
+    test('should offer the right to comment for artifacts only', async () => {
+      const roles = Object.values(await methods.seedDefaultRoles());
+      const commenting = roles.filter(({ permBits }) => (permBits & PermissionBits.COMMENT) !== 0);
+      expect(commenting.map(({ accessRoleId }) => accessRoleId)).toEqual([
+        AccessRoleIds.ARTIFACT_COMMENTER,
+      ]);
+    });
+
     test('should seed default roles', async () => {
       const result = await methods.seedDefaultRoles();
 
@@ -164,6 +172,19 @@ describe('AccessRole Model Tests', () => {
           AccessRoleIds.CODE_ENVIRONMENT_EDITOR,
           AccessRoleIds.CODE_ENVIRONMENT_OWNER,
           AccessRoleIds.CODE_ENVIRONMENT_VIEWER,
+          AccessRoleIds.ARTIFACT_COMMENTER,
+          AccessRoleIds.ARTIFACT_EDITOR,
+          AccessRoleIds.ARTIFACT_OWNER,
+          AccessRoleIds.ARTIFACT_VIEWER,
+          AccessRoleIds.EVENT_CONNECTION_EDITOR,
+          AccessRoleIds.EVENT_CONNECTION_OWNER,
+          AccessRoleIds.EVENT_CONNECTION_VIEWER,
+          AccessRoleIds.PROJECT_EDITOR,
+          AccessRoleIds.PROJECT_OWNER,
+          AccessRoleIds.PROJECT_VIEWER,
+          AccessRoleIds.LISTING_EDITOR,
+          AccessRoleIds.LISTING_OWNER,
+          AccessRoleIds.LISTING_VIEWER,
           AccessRoleIds.PROMPTGROUP_EDITOR,
           AccessRoleIds.PROMPTGROUP_OWNER,
           AccessRoleIds.PROMPTGROUP_VIEWER,
@@ -178,6 +199,7 @@ describe('AccessRole Model Tests', () => {
           AccessRoleIds.SKILL_EDITOR,
           AccessRoleIds.SKILL_OWNER,
           AccessRoleIds.SKILL_VIEWER,
+          AccessRoleIds.SLACK_BOT_MANAGER,
         ].sort(),
       );
 
@@ -193,6 +215,9 @@ describe('AccessRole Model Tests', () => {
       const agentOwnerRole = await methods.findRoleByIdentifier(AccessRoleIds.AGENT_OWNER);
       expect(agentOwnerRole).toBeDefined();
       expect(agentOwnerRole?.permBits).toBe(RoleBits.OWNER);
+
+      const commenter = await methods.findRoleByIdentifier(AccessRoleIds.ARTIFACT_COMMENTER);
+      expect(commenter?.permBits).toBe(RoleBits.COMMENTER);
     });
 
     test('should not modify existing roles when seeding', async () => {

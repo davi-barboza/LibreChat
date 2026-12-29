@@ -21,10 +21,9 @@ export default function useDuringRunActions({
   composerDisabledRef,
   filesLoading,
   canSteer,
+  stopping,
   canControlGeneration,
-  hasRealConvoId,
   duringRunActive,
-  pausedOnApproval,
   effectiveAction,
   pendingReasoningOverride,
   enqueue,
@@ -37,10 +36,9 @@ export default function useDuringRunActions({
   composerDisabledRef: MutableRefObject<boolean>;
   filesLoading: boolean;
   canSteer: boolean;
+  stopping: boolean;
   canControlGeneration: boolean;
-  hasRealConvoId: boolean;
   duringRunActive: boolean;
-  pausedOnApproval: boolean;
   effectiveAction: DuringRunAction;
   pendingReasoningOverride: TMessage['reasoningOverride'];
   enqueue: QueueEnqueue['enqueue'];
@@ -92,14 +90,19 @@ export default function useDuringRunActions({
   );
 
   /** Composer-originated queue: carries the composer's attachments, quote
-   *  chips, and manual skill picks as one unit. */
+   *  chips, and manual skill picks as one unit. Sent while a stopped run winds
+   *  down, it is marked so that stop does not hold it. */
   const queueFromComposer = useCallback(
     (text: string): boolean => {
       if (composerDisabledRef.current || filesLoading) {
         return false;
       }
       return takeComposerFiles(text.trim(), (mergedText, files) => {
-        enqueue(mergedText, { files, ...takeComposerContext() });
+        enqueue(mergedText, {
+          files,
+          ...(stopping && { afterStop: true }),
+          ...takeComposerContext(),
+        });
         takeComposerDraft();
         return true;
       });
@@ -107,6 +110,7 @@ export default function useDuringRunActions({
     [
       composerDisabledRef,
       filesLoading,
+      stopping,
       enqueue,
       takeComposerFiles,
       takeComposerContext,
@@ -144,13 +148,7 @@ export default function useDuringRunActions({
   /** Preempt the active step and continue the same response with the message. */
   const interruptSteer = useCallback(
     (text: string): boolean => {
-      if (
-        composerDisabledRef.current ||
-        filesLoading ||
-        pausedOnApproval ||
-        !canControlGeneration ||
-        !hasRealConvoId
-      ) {
+      if (composerDisabledRef.current || filesLoading || !canSteer) {
         return false;
       }
       /* A staged reasoning choice belongs to a new generation, which a steer
@@ -173,9 +171,7 @@ export default function useDuringRunActions({
     [
       composerDisabledRef,
       filesLoading,
-      pausedOnApproval,
-      canControlGeneration,
-      hasRealConvoId,
+      canSteer,
       pendingReasoningOverride,
       takeComposerFiles,
       takeComposerQuotes,

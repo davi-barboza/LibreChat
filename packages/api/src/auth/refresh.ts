@@ -2,7 +2,7 @@ import { Types } from 'mongoose';
 import { logger } from '@librechat/data-schemas';
 
 import type { IUser } from '@librechat/data-schemas';
-import type { FilterQuery } from 'mongoose';
+import type { QueryFilter } from 'mongoose';
 import type { AdminExchangeResponse } from '~/auth/exchange';
 
 import {
@@ -11,8 +11,8 @@ import {
   getIssuerBoundConditions,
 } from '~/auth/openid';
 import { serializeUserForExchange } from '~/auth/exchange';
-
-const SAFE_USER_PROJECTION = '-password -__v -totpSecret -backupCodes';
+import { isAuthUserDeletionFenced } from './userDocCache';
+import { JWT_USER_PROJECTION } from './jwt';
 
 interface AdminRefreshClaims {
   sub?: string;
@@ -43,7 +43,7 @@ export interface MintedToken {
 
 export interface AdminRefreshDeps {
   findUsers: (
-    filter: FilterQuery<IUser>,
+    filter: QueryFilter<IUser>,
     projection: string,
     options: { sort: Record<string, 1 | -1>; limit: number },
   ) => Promise<IUser[]>;
@@ -141,15 +141,15 @@ export function buildOpenIDRefreshParams(): OpenIDRefreshParams {
 }
 
 function applyTenantFilter(
-  filter: FilterQuery<IUser>,
+  filter: QueryFilter<IUser>,
   tenantId: string | undefined,
-): FilterQuery<IUser> {
-  return tenantId ? ({ ...filter, tenantId } as FilterQuery<IUser>) : filter;
+): QueryFilter<IUser> {
+  return tenantId ? { ...filter, tenantId } : filter;
 }
 
 async function findLatestAdminUser(
   deps: AdminRefreshDeps,
-  filters: FilterQuery<IUser>[],
+  filters: QueryFilter<IUser>[],
   tenantId: string | undefined,
 ): Promise<IUser | undefined> {
   let latestUser: IUser | undefined;
@@ -157,7 +157,7 @@ async function findLatestAdminUser(
   for (const baseFilter of filters) {
     const [user] = await deps.findUsers(
       applyTenantFilter(baseFilter, tenantId),
-      SAFE_USER_PROJECTION,
+      JWT_USER_PROJECTION,
       {
         sort: { updatedAt: -1 },
         limit: 1,
@@ -181,7 +181,7 @@ async function resolveAdminUser(
   const expectedTenantId = options.tenantId;
 
   if (options.userId && Types.ObjectId.isValid(options.userId)) {
-    const direct = await deps.getUserById(options.userId as string, SAFE_USER_PROJECTION);
+    const direct = await deps.getUserById(options.userId as string, JWT_USER_PROJECTION);
     if (direct) {
       if (direct.openidId !== openidId) {
         throw new AdminRefreshError(
@@ -212,8 +212,7 @@ async function resolveAdminUser(
   }
 
   const issuerBound = getIssuerBoundConditions('openidId', openidId, normalizedIssuer);
-  const filters =
-    issuerBound.length > 0 ? issuerBound : ([{ openidId }] as Array<FilterQuery<IUser>>);
+  const filters = issuerBound.length > 0 ? issuerBound : [{ openidId }];
 
   return findLatestAdminUser(deps, filters, expectedTenantId);
 }
@@ -278,7 +277,7 @@ export async function applyAdminRefresh(
   }
 
   const user = await resolveAdminUser(deps, openidId, expected, options);
-  if (!user) {
+  if (!user || isAuthUserDeletionFenced(user)) {
     throw new AdminRefreshError('USER_NOT_FOUND', 401, 'No user found for the refreshed identity');
   }
 

@@ -32,6 +32,7 @@ import {
   reloadOpenIDSessionIfPersisted,
   toOpenIDLogArgument,
 } from './errors';
+import { readUpstreamTokens } from './upstream';
 
 const PUBLICATION_WAIT_TIMEOUT_MS = 10_000;
 const PUBLICATION_WAIT_INTERVAL_MS = 250;
@@ -2109,6 +2110,7 @@ export function createOpenIDSessionRefreshService(
    * would let an expired access token reach the IdP under a still-fresh id_token.
    *
    * Closure contract (matches `UpstreamTokenProvider` in obo.ts):
+   *   - a source bound to the request for this user (`bindUpstreamTokens`) answers first.
    *   - resolves to non-null OIDCTokens when fresh tokens are available.
    *   - resolves to null when refresh is not applicable or the request itself carries the
    *     verified upstream bearer (the remote-agent flow).
@@ -2145,16 +2147,22 @@ export function createOpenIDSessionRefreshService(
     }
     return async function upstreamTokenProvider(options = {}) {
       options.signal?.throwIfAborted();
-      if (!isOIDCRefreshApplicable(user)) {
+      /** A run for an absent user brings its own source; there is no session to read. */
+      const bound = readUpstreamTokens(req, user);
+      if (bound) {
+        return bound(options);
+      }
+      /** Nothing to renew: such a request carries its own bearer, if any, whatever is configured. */
+      if (!req?.session || !isOIDCRefreshApplicable(user)) {
         return null;
       }
-      if (!req?.session?.openidTokens) {
-        const authorization = req?.headers?.authorization;
+      if (!req.session.openidTokens) {
+        const authorization = req.headers?.authorization;
         const bearerToken = authorization?.match(/^Bearer\s+(.+)$/i)?.[1];
         const carriesCurrentUpstreamBearer = Boolean(
           bearerToken && bearerToken === user?.federatedTokens?.access_token,
         );
-        if (req?.session && !carriesCurrentUpstreamBearer) {
+        if (!carriesCurrentUpstreamBearer) {
           throw createOpenIDRefreshOwnershipError('OpenID session tokens are no longer available');
         }
         logger.debug(
@@ -2166,7 +2174,7 @@ export function createOpenIDSessionRefreshService(
         identityContext ??
         createAuthIdentityContext({
           user,
-          requestUser: req?.user,
+          requestUser: req.user,
         });
       return refreshOpenIDSession(req, res, user, tokenPreference, resolvedIdentityContext, {
         forceRefresh: options.forceRefresh,

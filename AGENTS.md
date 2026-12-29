@@ -25,8 +25,22 @@ Still link related issues in the PR (for example, `Related to #N`) so the work r
 traceable. `Fixes #N` does not close an issue on a `dev` or `canary` merge — GitHub honors closing
 keywords only on the default branch. Close resolved issues by hand after merging. Worktrees share
 one stash stack, so never use a bare `git stash pop`. Prefer a WIP commit; if a stash is necessary,
-apply the specific tagged entry. The `target: main` label and release-bound upstream branches are
+apply the specific tagged entry.
+
+In a worktree, install packages from the shared store instead of running `npm ci`, which copies
+several gigabytes each time: `npx -y "bun@$(cat .bun-version)" run b:shared`. Before
+`git worktree remove`, delete the worktree's `node_modules` as described in
+`.claude/skills/worktree-installs/SKILL.md`; read that file too before you add or update a package.
+CI, Docker images and releases keep `npm ci`.
+
+The `target: main` label and release-bound upstream branches are
 exempt from the main-to-dev retarget workflow; do not use either to backport ordinary work.
+
+Keep each PR focused on one independently reviewable change. When implementation, review, or
+local/automated e2e testing uncovers another bug or edge case, track it and open a separate PR as
+soon as it is identified if it can ship independently. Do not let surfaced gaps accumulate in the
+current PR. Keep required fixes, their callers and tests together; split large changes into
+coherent, reviewable steps rather than bundling unrelated work.
 
 Write the description for a reader who has not followed the branch: what breaks, what triggers it,
 how it behaves after the change, then one or two views of the mechanism — a focused diff, a call
@@ -39,13 +53,25 @@ formats and examples live in `.github/pull_request_template.md`.
 
 Read the inline review threads themselves — a summary comment or notification list omits findings.
 Audit each one against the current code, fix what is valid, and reject what is obsolete in a reply
-that says why. After each round: focused tests, `npx tsc --noEmit` in every workspace you changed,
+that says why. After each round: focused tests, `npm run typecheck` (or `npx tsc --noEmit` in every workspace you changed),
 push, then request the next review naming the pull request's exact remote head — a clean review of
 an earlier head says nothing about what you just pushed, and CI runs on its own clock. Reply on
 each resolved thread with the resolving commit and evidence. After two actionable rounds, stop
 patching thread by thread and read the subsystem by invariant instead: identity, authorization,
 persistence, retry, cancellation, cleanup and mixed-version behavior where relevant. Which reviewer
 and what phrase triggers it will change; that the review must cover the exact pushed head will not.
+
+When a job has to run again (a runner failure, or a known flake this change does not touch), re-run
+only the failed jobs: `gh run rerun <run-id> --failed`, or "Re-run failed jobs" in the Actions UI.
+Re-running the whole run repeats every job, about fifty in the Playwright workflow.
+
+Open every pull request as a draft (`gh pr create --draft --base dev`) and do the review rounds on the
+draft. Drafts skip the Playwright browser tests, which take most of a pull request's machine time; all
+other checks run. Mark it ready (`gh pr ready <number>`) once the review is done and the head is final:
+that runs the full browser suite. Merge only when the suite is green on that exact head; a skipped `e2e`
+check is not a pass. Each push to a ready pull request runs the suite again, so go back to a draft
+(`gh pr ready <number> --undo`) before another review round. To run the suite on a draft, for example
+after a large UI change, use `gh workflow run playwright-mock.yml --ref <branch> -f coverage=pr`.
 
 A clean review is one completion signal, not the definition of done. Ship the observable experience
 — loading, empty, success, failure, cancellation, retry, restored session — with strings localized,
@@ -62,7 +88,7 @@ the CI lane adds 250 ms per Mongo query and checks the visible conversation's LC
 See [budgets, reproduction and failure diagnosis](e2e/lighthouse/README.md).
 
 A green build is not a typecheck: `packages/api`, `packages/client`, `packages/chat` and `packages/data-schemas` build
-with `tsdown`, which emits without checking types. Run `npx tsc --noEmit` in the workspace you
+with `tsdown`, which emits without checking types. Run `npm run typecheck` (the same `bun check` gate CI runs) first, or `npx tsc --noEmit` in the workspace you
 changed. `packages/client` excludes `*.spec.ts(x)` and `*.test.ts(x)` from typechecking entirely.
 `npm run sort-imports` with no arguments rewrites every source root — pass the paths you touched.
 Run `npm run static-checks -- --against origin/dev` to reproduce the PR's static checks; use
@@ -131,7 +157,7 @@ message?: string } }`. Keep an existing domain-specific result shape when changi
   `packages/api/src/utils/errors.ts` documents when redacted error text is appropriate.
 - Localization is a UI responsibility, not a database-method return shape. When a failure reaches
   a user-facing surface, expose a safe, stable code the UI can map to localized, actionable copy
-  and a fallback. See `client/src/components/Messages/Content/Error/registry.ts` and
+  and a fallback. See `packages/chat/src/components/errors/registry.ts` and
   `client/src/components/Chat/Trace/Viewer.tsx`. Keep any intentionally disclosed provider detail
   behind its existing protection policy rather than treating arbitrary upstream text as safe.
 
@@ -190,7 +216,20 @@ Jotai conversion scoped to the state a feature owns. For persisted atoms, use th
 
 ## Code style and performance
 
-Use short, single-word file names when possible; group related modules in a single-word directory.
+**Prefer concise, single-word names for variables, objects, parameters and functions whenever the
+meaning stays clear.** Let scope and types supply context: use `provider` rather than
+`sessionProvider` in session-specific code when no distinction is lost. Drop redundant qualifiers
+instead of stacking nouns; do not substitute cryptic abbreviations or sacrifice clarity to save
+tokens. Use short, single-word file names when possible; group related modules in a single-word
+directory.
+
+Two modules in one directory must not have names that differ only by case or extension, such as
+`Files.tsx` beside `files.ts`, or `Live.tsx` beside `live.ts`. On macOS and Windows the file system
+ignores case, so `import './Files'` resolves to `files.ts` and the build fails there, while Linux CI
+passes. The same applies to a file and a directory, such as `Row.tsx` beside `row/`. When a
+component needs helpers, give the helpers a different word (`rows.ts`), not a different case. The
+`casing` static check rejects an added or renamed path that collides this way.
+
 Prefer flat early returns, pure functions, and explicit types. Avoid `any`, broad `unknown`/casts,
 duplicated types, and dynamic imports. Extract genuinely repeated logic instead of copying it;
 write comments only for non-obvious behavior or public API contracts.
@@ -204,6 +243,11 @@ Avoid extra passes over shared message arrays and unnecessary allocations. For s
 request paths, reuse already-loaded user/config data, avoid serial database reads, and start
 independent reads in parallel. Do not weaken authorization or tenant checks or write a response
 before those checks succeed.
+
+Evaluate performance impact before adding work to a hot path. In the PR, identify added database or
+network calls, serial waits, allocations and client work. Measure affected latency or resource use
+before and after meaningful changes, including recovery and concurrent requests where relevant;
+state what was not measured rather than calling the impact negligible without evidence.
 
 ## Frontend rules
 

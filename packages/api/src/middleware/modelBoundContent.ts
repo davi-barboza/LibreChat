@@ -2,9 +2,10 @@ import { isProxy } from 'node:util/types';
 import { StreamLimitExceededError } from '@librechat/agents';
 import {
   FILE_FILTER_FIELDS,
-  HITL_MESSAGE_FILTER_FIELDS,
   hasActivePiiFields,
+  PRIVATE_TEXT_MARKER,
   hasActivePiiPatterns,
+  HITL_MESSAGE_FILTER_FIELDS,
 } from 'librechat-data-provider';
 import type {
   FiltersConfig,
@@ -13,8 +14,7 @@ import type {
 } from 'librechat-data-provider';
 import type {
   AgentContentInput,
-  AssistantActionContentInput,
-  AssistantContentInput,
+  ActionContentInput,
   FileContentInput,
   MemoryContentInput,
   SkillContentInput,
@@ -51,26 +51,26 @@ import {
   UninspectableFileError,
 } from '../protection/files';
 import {
-  extractAgentContent,
-  extractAssistantActionContent,
-  extractAssistantContent,
-  extractFileContent,
-  extractMemoryContent,
-  extractSkillContent,
-  extractStoredMessageContent,
-} from '../protection/adapters/submissions';
-import {
   MAX_USER_SUBMITTED_PATHS,
   getCapturedUserSubmittedPathMetadata,
   getSafeUserSubmittedPathSegments,
   getUserSubmittedMessageFieldPathState,
   getUserSubmittedPathState,
+  withToolInputAnswers,
 } from '../protection/provenance';
+import {
+  extractAgentContent,
+  extractActionContent,
+  extractFileContent,
+  extractMemoryContent,
+  extractSkillContent,
+  extractStoredMessageContent,
+} from '../protection/adapters/submissions';
+import { projectAgentFileInspection, visitAgentFileInspectionUnits } from '../protection/metadata';
 import { extractMessageContent, snapshotExternalMessages } from '../protection/adapters/messages';
 import { ContentTraversalLimitError } from '../protection/adapters/nested';
 import { ContentFilterError, isContentFilterError } from './contentFilter';
 import { createConfiguredContentInspector } from '../protection/runtime';
-import { projectAgentFileInspection } from '../protection/metadata';
 import { aggregateAuditFindingsSync } from '../protection/audit';
 
 export type ModelBoundProviderAttribution = 'user' | 'model' | 'tool' | 'synthetic';
@@ -137,6 +137,7 @@ const PROVIDER_PROVENANCE_ATTRIBUTIONS = new Set<ModelBoundProviderAttribution>(
   'synthetic',
 ]);
 const LEGACY_SYNTHETIC_PROVIDER_SOURCES = new Set(['handoff', 'hook', 'skill', 'system']);
+const storedMarker = new RegExp(PRIVATE_TEXT_MARKER, 'g');
 const MAX_PROVIDER_PROVENANCE_PARTS = 256;
 const MAX_PROVIDER_SOURCE_PART_INDICES = 256;
 const MAX_PROVIDER_PROVENANCE_INDEX_REFS = 4_096;
@@ -691,6 +692,8 @@ export interface ModelBoundChatModelCallback {
 }
 
 export interface InitialModelBoundAdmissionCallback {
+  /** True only after the starting-root admission barrier has completed. */
+  readonly isAdmitted?: () => boolean;
   readonly name: 'librechat-initial-model-bound-admission';
   readonly raiseError: true;
   readonly awaitHandlers: true;
@@ -740,8 +743,7 @@ export interface ModelBoundContentInput {
   /** Persisted chat history: user rows plus structured tool fragments are re-inspected. */
   readonly storedMessages?: readonly StoredModelBoundMessage[];
   readonly agents?: readonly (AgentContentInput | null | undefined)[];
-  readonly assistants?: readonly (AssistantContentInput | null | undefined)[];
-  readonly actions?: readonly (AssistantActionContentInput | null | undefined)[];
+  readonly actions?: readonly (ActionContentInput | null | undefined)[];
   readonly skills?: readonly (SkillContentInput | null | undefined)[];
   readonly memories?: readonly (MemoryContentInput | string | null | undefined)[];
   readonly files?: readonly (FileContentInput | string | null | undefined)[];
@@ -794,7 +796,10 @@ function normalizeRole(message: {
   }
 }
 
-function assertInspectableFileInput(filters: FiltersConfig | undefined, input: unknown): void {
+export function assertInspectableFileInput(
+  filters: FiltersConfig | undefined,
+  input: unknown,
+): void {
   const field = getBlockedOpaqueFileField(filters, input);
   if (field != null) {
     throw new UninspectableFileError(field);
@@ -3401,6 +3406,7 @@ export function createInitialModelBoundAdmissionCallback(
   };
 
   const callback: InitialModelBoundAdmissionCallback = {
+    isAdmitted: () => allowed,
     name: 'librechat-initial-model-bound-admission',
     raiseError: true,
     awaitHandlers: true,
@@ -3524,9 +3530,8 @@ function inspectModelBoundContent(
     const inspectableText =
       input.privateTextTokens?.size &&
       (fragment.source === 'message' || fragment.source === 'assembled_context')
-        ? fragment.text.replace(
-            /\[(?:EMAIL|PHONE|NAME|CREDENTIAL|CUSTOM)_\d+_[a-f0-9]{32}\]/g,
-            (token) => (input.privateTextTokens!.has(token) ? '' : token),
+        ? fragment.text.replace(storedMarker, (token) =>
+            input.privateTextTokens!.has(token) ? '' : token,
           )
         : fragment.text;
     const inspected =
@@ -3676,7 +3681,10 @@ function inspectModelBoundContent(
       maxMaterializedCharacters: storedMessageTraversalBudget.maxMaterializedCharacters,
     };
     const submittedPathState = getUserSubmittedPathState(message);
-    const submittedMessageFieldState = getUserSubmittedMessageFieldPathState(message);
+    const submittedMessageFieldState = withToolInputAnswers(
+      getUserSubmittedMessageFieldPathState(message),
+      message.content,
+    );
     const semanticUserSubmittedPaths = submittedMessageFieldState.entries.map(
       (entry) => entry.path as JsonPointer,
     );
@@ -3760,12 +3768,13 @@ function inspectModelBoundContent(
       /** Legacy unmarked assistant rows are treated as model-generated by
        *  default. Strict attribution can inspect an otherwise unattributed
        *  assistant row as submitted content. Structured tool calls/results
-       *  remain externally sourced model-bound content. Explicit paths and
+       *  remain externally sourced model-bound content. System/developer instructions
+       *  use their own policy regardless of user attribution. Explicit paths and
        *  semantic steer parts identify user-authored fragments in mixed rows. */
       if (finding == null || shouldContinueAfterFinding) {
         const submittedPathSet = new Set<string>(userSubmittedPaths);
         for (const fragment of messageFragments) {
-          if (fragment.source === 'tool_argument') {
+          if (fragment.source === 'tool_argument' || fragment.source === 'agent_instruction') {
             inspectFragment(fragment);
             if (finding != null && !shouldContinueAfterFinding) {
               break;
@@ -3878,30 +3887,28 @@ function inspectModelBoundContent(
         agentFilesById.set(resolvedFile.file_id, resolvedFile);
       }
     }
-    const fileInspectionAgent =
-      agentFilesById.size > 0 ||
+    const inspectCatalogUnits =
       getBlockedUninspectableFileField(input.filters, [
         'content',
         'extracted_text',
         'transcript',
-      ]) != null
-        ? projectAgentFileInspection(agent)
-        : agent;
-    assertInspectableFileInput(
-      input.filters,
-      omitResolvedCanonicalFileLocators(fileInspectionAgent, agentFilesById, {
-        onTraversalFailure: input.onTraversalFailure,
-        messageCount: input.storedMessages?.length ?? 0,
-      }),
-    );
+      ]) != null;
+    const inspectAgentUnit = (unit: unknown): void => {
+      assertInspectableFileInput(
+        input.filters,
+        omitResolvedCanonicalFileLocators(unit, agentFilesById, {
+          onTraversalFailure: input.onTraversalFailure,
+          messageCount: input.storedMessages?.length ?? 0,
+        }),
+      );
+    };
+    if (inspectCatalogUnits) {
+      visitAgentFileInspectionUnits(projectAgentFileInspection(agent), inspectAgentUnit);
+    }
     appendExtractedContent(() => extractAgentContent(agent, inspector?.shouldInspect));
   }
-  for (const assistant of input.assistants ?? []) {
-    assertInspectableFileInput(input.filters, assistant);
-    appendExtractedContent(() => extractAssistantContent(assistant, inspector?.shouldInspect));
-  }
   for (const action of input.actions ?? []) {
-    appendExtractedContent(() => extractAssistantActionContent(action, inspector?.shouldInspect));
+    appendExtractedContent(() => extractActionContent(action, inspector?.shouldInspect));
   }
   for (const skill of input.skills ?? []) {
     appendExtractedContent(() => extractSkillContent(skill));

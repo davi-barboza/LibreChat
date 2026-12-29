@@ -51,7 +51,7 @@ jest.mock('@librechat/api', () => {
     isOAuthServer: (config) =>
       config.requiresOAuth !== false && (config.requiresOAuth || config.oauth != null),
     MCPTokenStorage: {
-      getTokens: (...args) => mockGetTokens(...args),
+      getRevocationTokens: (...args) => mockGetTokens(...args),
       getClientInfoAndMetadata: (...args) => mockGetClientInfoAndMetadata(...args),
       assertCredentialSetBinding: (...args) => mockAssertCredentialSetBinding(...args),
       deleteUserTokens: (...args) => mockDeleteUserTokens(...args),
@@ -154,7 +154,12 @@ jest.mock('~/models', () => ({
   deleteTransactions: jest.fn(),
   deleteBalances: jest.fn(),
   deleteAllAgentApiKeys: jest.fn(),
-  deleteAssistants: jest.fn(),
+  deleteLegacyAssistants: jest.fn(),
+  deleteHandoffs: jest.fn(),
+  deleteAllAgentKeyRuns: jest.fn(),
+  deleteGrantsForPrincipal: jest.fn(),
+  deleteUserSkillUploadIntents: jest.fn(),
+  deleteConfig: jest.fn(),
   deleteConversationTags: jest.fn(),
   deleteAllUserMemories: jest.fn(),
   deleteActions: jest.fn(),
@@ -449,6 +454,7 @@ describe('maybeUninstallOAuthMCP', () => {
         revocationEndpointAuthMethodsSupported: ['client_secret_basic'],
       }),
       { 'X-Tenant': 'acme' },
+      undefined,
       undefined,
       undefined,
     );

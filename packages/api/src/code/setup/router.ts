@@ -1,8 +1,6 @@
-import { Keyv } from 'keyv';
 import { Router } from 'express';
 import { createHash } from 'node:crypto';
 import { runAsSystem } from '@librechat/data-schemas';
-import { ViolationTypes } from 'librechat-data-provider';
 import {
   isBrowserEnrollmentRequest,
   isBrowserSetupProof,
@@ -27,23 +25,25 @@ import type { AppConfig } from '@librechat/data-schemas';
 import type { SetupRegistry, SetupService } from './service';
 import type { GetAppConfigOptions } from '~/app/service';
 import type { SetupConfig } from './policy';
+import type { BanLookup } from '~/auth/ban';
 import { isCodeApiJwtAuthEnabled, assertCodeApiJwtSigningReady } from '~/auth/codeapi';
 import { createSetupPolicy, readSetupConfig, SetupPolicyError } from './policy';
 import { readCodeBridgeSecret, revokeCodeBridgeWorker } from '../bridge';
 import { createSetupBridge, SetupBridgeError } from './bridge';
 import { createSetupService, SetupError } from './service';
+import { checkStoredAccountBan } from '~/auth/ban';
 import { isEnabled } from '~/utils/common';
-import { keyvMongo } from '~/cache';
 
 interface SetupRouterDependencies {
   backend: BrowserSetupBackend;
   signal?: AbortSignal;
+  /** The deployment's own public address, used when librechat.yaml names none. */
+  publicURL?: string;
   getAppConfig: (options: GetAppConfigOptions) => Promise<AppConfig>;
   registry: () => SetupRegistry;
   requireJwtAuth: RequestHandler;
   requireSameOrigin: RequestHandler;
-  checkBan: RequestHandler;
-  banStore: { get: (key: string) => Promise<unknown> };
+  banStore: BanLookup;
 }
 
 type MachineBody = {
@@ -113,7 +113,6 @@ function sendError(error: unknown, res: Response): void {
 /** Browser routes keep every normal auth gate. Machine proofs never enter that middleware. */
 export function createCodeSetupRouter(deps: SetupRouterDependencies): Router {
   const router = Router();
-  let banCache: Keyv | undefined;
   let runtime:
     | {
         service: SetupService;
@@ -128,23 +127,13 @@ export function createCodeSetupRouter(deps: SetupRouterDependencies): Router {
     if (runtime != null) return runtime;
     const store = deps.backend.createStore();
     const policy = createSetupPolicy({
+      publicURL: deps.publicURL,
       getAppConfig: deps.getAppConfig,
       principalAuthEnabled: isCodeApiJwtAuthEnabled,
       principalAuthReady: assertCodeApiJwtSigningReady,
       getUser: deps.backend.getUser,
-      userIsBanned: async (id) => {
-        if (!isEnabled(process.env.BAN_VIOLATIONS)) return false;
-        banCache ??= new Keyv({ store: keyvMongo, namespace: ViolationTypes.BAN, ttl: 0 });
-        const [cached, logged] = await Promise.all([banCache.get(id), deps.banStore.get(id)]);
-        return [cached, logged].some(
-          (value) =>
-            value != null &&
-            (!record(value) ||
-              value.expiresAt == null ||
-              !Number.isFinite(Number(value.expiresAt)) ||
-              Number(value.expiresAt) > Date.now()),
-        );
-      },
+      userIsBanned: (id) =>
+        checkStoredAccountBan(id, () => deps.banStore, isEnabled(process.env.BAN_VIOLATIONS)),
     });
     const service = createSetupService({
       store,
@@ -185,8 +174,9 @@ export function createCodeSetupRouter(deps: SetupRouterDependencies): Router {
   }
 
   async function admit(req: Request): Promise<string> {
+    if (!isCodeApiJwtAuthEnabled()) throw new SetupPolicyError('SETUP_UNAVAILABLE');
     const cached = await deps.getAppConfig({ baseOnly: true, failClosed: true });
-    return await limit(req, readSetupConfig(cached, false));
+    return await limit(req, readSetupConfig(cached, deps.publicURL, false));
   }
 
   async function machine(
@@ -273,7 +263,7 @@ export function createCodeSetupRouter(deps: SetupRouterDependencies): Router {
   }
 
   const browser = Router();
-  browser.use(deps.requireJwtAuth, deps.checkBan);
+  browser.use(deps.requireJwtAuth);
   async function browserSession(
     req: Request,
   ): Promise<{ session: BrowserSetupSession; userId: string }> {
@@ -329,7 +319,8 @@ export function createCodeSetupRouter(deps: SetupRouterDependencies): Router {
       // Cleanup must keep running after an operator withdraws the capability.
       let interval = 10_000;
       try {
-        interval = (await current.policy.deployment()).config.reconcileIntervalMs;
+        interval = (await current.policy.deployment({ existing: true, refresh: false })).config
+          .reconcileIntervalMs;
       } catch {
         /* Frozen cleanup destinations remain server-owned durable intent. */
       }

@@ -1,13 +1,18 @@
 import { useRef, useEffect, useCallback, useState } from 'react';
+import { useAtom } from 'jotai';
 import { useForm } from 'react-hook-form';
-import { findRerunParent } from '@librechat/chat';
-import { Container } from '@librechat/chat/components';
-import { Alert, Button, TextareaAutosize } from '@librechat/client';
+import { Alert, Button } from '@librechat/client';
+import { findRerunParent, readPluginRefusalError } from '@librechat/chat';
+import { getReasoningStateKey, heldSendFamily } from '@librechat/chat/react';
 import { useUpdateMessageMutation } from 'librechat-data-provider/react-query';
+import { Container, PluginNotice, EditorSurface } from '@librechat/chat/components';
+import type { PluginRefusal } from '@librechat/chat';
 import type { TEditProps } from '~/common';
+import { usePlaygroundMessageEdit } from '~/components/Chat/Playground/state';
 import { useMessagePartsHost } from '~/Providers/MessagePartsHostContext';
 import useGetAddedConvo from '~/hooks/Conversations/useGetAddedConvo';
-import { cn, isSubmittableMessage } from '~/utils';
+import useReportLosses from '~/components/Update/useReportLosses';
+import { isSubmittableMessage } from '~/utils';
 import { useLocalize } from '~/hooks';
 import EditFiles from './EditFiles';
 
@@ -23,23 +28,33 @@ const EditMessage = ({
   const saveButtonRef = useRef<HTMLButtonElement | null>(null);
   const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const [saveError, setSaveError] = useState(false);
+  const [saveRefusal, setSaveRefusal] = useState<PluginRefusal | null>(null);
   const { useChatDirection, useMessagesEditing } = useMessagePartsHost();
   const { conversation, getMessages, setMessages } = useMessagesEditing();
 
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const { conversationId, parentMessageId, messageId } = message;
+  /** Only a saved chat has a message to edit, so its id alone is the key. */
+  const [heldSend, setHeldSend] = useAtom(heldSendFamily(getReasoningStateKey(conversationId, 0)));
+  /** What was written here and kept back by a plugin; this editor opened again for it. */
+  const held =
+    heldSend?.refusal != null &&
+    heldSend.retry.kind === 'edit' &&
+    heldSend.retry.messageId === messageId
+      ? { refusal: heldSend.refusal, draft: heldSend.retry.draft }
+      : null;
+  const [returned] = useState(held?.draft);
   /** Only a user turn's draft becomes the submission; an assistant turn's is discarded
    *  by the rerun (see `resubmitMessage`), so it must not be labelled as an update. */
   const isUserTurn = message.isCreatedByUser === true;
   /** A rerun replays the parent as the turn's user message, so a model turn with no
    *  user turn behind it — chained onto another model turn, or left at the root by an
    *  import — has none. The action is withheld rather than offered and silently
-   *  refused, the footer says why, and Save still applies. */
-  const canRerun = isUserTurn || findRerunParent(getMessages(), parentMessageId) != null;
+   *  refused, and Save still applies. */
   /** The files the rerun will carry. Removing one only shapes the new version of the turn: the
    *  message as it was keeps its files on its own branch, and nothing is deleted. */
-  const [keptFiles, setKeptFiles] = useState(message.files);
+  const [keptFiles, setKeptFiles] = useState(returned != null ? returned.files : message.files);
   const filesRemoved = isUserTurn && (keptFiles?.length ?? 0) < (message.files?.length ?? 0);
   const updateMessageMutation = useUpdateMessageMutation(conversationId ?? '');
   const localize = useLocalize();
@@ -62,6 +77,27 @@ const EditMessage = ({
   });
 
   useEffect(() => {
+    if (returned != null) {
+      setValue('text', returned.text, { shouldDirty: true, shouldValidate: true });
+    }
+  }, [returned, setValue]);
+  const close = useCallback(() => {
+    setHeldSend((current) =>
+      current?.retry.kind === 'edit' && current.retry.messageId === messageId ? null : current,
+    );
+    enterEdit(true);
+  }, [enterEdit, messageId, setHeldSend]);
+
+  useReportLosses({ text: isDirty });
+  const playground = usePlaygroundMessageEdit(
+    conversationId,
+    isDirty || filesRemoved,
+    updateMessageMutation.isLoading,
+    enterEdit,
+  );
+  const canRerun =
+    !playground && (isUserTurn || findRerunParent(getMessages(), parentMessageId) != null);
+  useEffect(() => {
     const textArea = textAreaRef.current;
     if (textArea) {
       const length = textArea.value.length;
@@ -73,7 +109,7 @@ const EditMessage = ({
   /** `ask` refuses to send while another response is streaming and reports it by
    *  returning false. Closing the editor regardless would throw the draft away for
    *  a rerun that never started, so a refused send leaves the editor as it was. */
-  const resubmitMessage = (data: { text: string }) => {
+  const resubmitMessage = (data: { text: string }, sendUnchecked?: boolean) => {
     const submitted = ask(
       {
         text: data.text,
@@ -85,12 +121,15 @@ const EditMessage = ({
         /** Pills on the edited user message stay visible after save-and-submit;
          *  carry the picks forward so the new turn primes the same skills
          *  instead of running unprimed. */
-        overrideManualSkills: message.manualSkills,
+        overrideManualSkills: message.manualSkills ?? [],
         /** Carry the edited user message's quoted excerpts forward so the new
          *  turn sends the same referenced context the pills still show. */
-        overrideQuotes: message.quotes,
+        overrideQuotes: message.quotes ?? [],
         overrideReasoning: message.reasoningOverride ?? null,
+        overrideImageEdit: message.imageEdit,
         addedConvo: getAddedConvo() || undefined,
+        editOf: messageId,
+        sendUnchecked,
       },
     );
 
@@ -126,8 +165,8 @@ const EditMessage = ({
         targetResponseMessageId: messageId,
         /** Replaying the parent user turn: keep its manual skills and quoted excerpts so
          *  the regenerated response is primed and given the same context as the first. */
-        overrideManualSkills: parentMessage.manualSkills,
-        overrideQuotes: parentMessage.quotes,
+        overrideManualSkills: parentMessage.manualSkills ?? [],
+        overrideQuotes: parentMessage.quotes ?? [],
         overrideReasoning: parentMessage.reasoningOverride ?? null,
         addedConvo: getAddedConvo() || undefined,
       },
@@ -142,14 +181,16 @@ const EditMessage = ({
     enterEdit(true);
   };
 
-  const updateMessage = async (data: { text: string }) => {
+  const updateMessage = async (data: { text: string }, sendUnchecked?: boolean) => {
     setSaveError(false);
+    setSaveRefusal(null);
     try {
-      await updateMessageMutation.mutateAsync({
+      const { pluginContext } = await updateMessageMutation.mutateAsync({
         conversationId: conversationId ?? '',
         model: conversation?.model ?? 'gpt-3.5-turbo',
         text: data.text,
         messageId,
+        sendUnchecked,
       });
 
       /** Read the thread after the request, not before it. An earlier turn stays
@@ -158,7 +199,7 @@ const EditMessage = ({
        *  writing it wholesale would drop every delta that landed in between. */
       const messages = getMessages();
       if (!messages) {
-        enterEdit(true);
+        close();
         return;
       }
 
@@ -168,6 +209,7 @@ const EditMessage = ({
       if (!isInMessages) {
         message.text = data.text;
         message.privacyRevision = undefined;
+        message.pluginContext = pluginContext ?? message.pluginContext;
       } else {
         setMessages(
           messages.map((msg) =>
@@ -176,15 +218,18 @@ const EditMessage = ({
                   ...msg,
                   text: data.text,
                   privacyRevision: undefined,
+                  ...(pluginContext && { pluginContext }),
                 }
               : msg,
           ),
         );
       }
 
-      enterEdit(true);
-    } catch {
-      setSaveError(true);
+      close();
+    } catch (error) {
+      const refusal = readPluginRefusalError(error);
+      setSaveRefusal(refusal);
+      setSaveError(refusal == null);
     }
   };
 
@@ -200,10 +245,10 @@ const EditMessage = ({
       }
       if (e.key === 'Escape') {
         e.preventDefault();
-        enterEdit(true);
+        close();
       }
     },
-    [enterEdit],
+    [close],
   );
 
   const { ref, ...registerProps } = register('text', {
@@ -215,9 +260,7 @@ const EditMessage = ({
     },
   });
 
-  /** The footer carries one status line, so it reports the most actionable state:
-   *  an unsaved draft first, because Cancel discards it, then why the footer offers
-   *  no rerun — the question a Save-only editor otherwise leaves unanswered. */
+  /** The footer carries one status line, reporting the most actionable unsaved state. */
   const getStatusMessage = () => {
     if (filesRemoved) {
       return localize('com_ui_edit_files_removed');
@@ -226,9 +269,6 @@ const EditMessage = ({
       return localize(
         isUserTurn || !canRerun ? 'com_ui_unsaved_changes' : 'com_ui_rerun_discards_changes',
       );
-    }
-    if (!canRerun) {
-      return localize('com_ui_rerun_needs_user_turn');
     }
     return '';
   };
@@ -240,6 +280,7 @@ const EditMessage = ({
   const isDraftChanged = isDirty || filesRemoved;
   const isDraftSendable = isSubmittableMessage(draftText, keptFiles?.length ?? 0);
   const focusEditor = useCallback(() => textAreaRef.current?.focus(), []);
+  const busy = isSubmitting || updateMessageMutation.isLoading;
   const removeFile = useCallback(
     (file: NonNullable<typeof keptFiles>[number]) =>
       setKeptFiles((current) => current?.filter((kept) => kept !== file)),
@@ -248,79 +289,64 @@ const EditMessage = ({
 
   return (
     <Container message={message}>
-      <section
-        aria-label={localize('com_ui_edit_message')}
-        className="mt-2 flex w-full flex-col gap-2"
-      >
-        {saveError && <Alert variant="error">{localize('com_ui_save_message_error')}</Alert>}
-        {isUserTurn && (
-          <EditFiles
-            files={keptFiles ?? []}
-            onRemove={removeFile}
-            onEmpty={focusEditor}
-            disabled={isSubmitting || updateMessageMutation.isLoading}
-          />
-        )}
-        <TextareaAutosize
-          focusOutline="hidden"
-          {...registerProps}
-          ref={(e) => {
-            ref(e);
-            textAreaRef.current = e;
-          }}
-          onKeyDown={handleKeyDown}
-          data-testid="message-text-editor"
-          className={cn(
-            'message-editor-text max-h-[65vh] min-h-24 w-full resize-y whitespace-pre-wrap',
-            'border-border-medium bg-surface-tertiary-alt rounded-lg border break-words',
-            'text-text-primary px-3 py-2 text-start',
-            'disabled:opacity-50 md:max-h-[75vh]',
-          )}
-          aria-label={localize('com_ui_message_input')}
-          aria-keyshortcuts={
-            canRerun
-              ? 'Control+Enter Meta+Enter Control+S Meta+S Escape'
-              : 'Control+S Meta+S Escape'
-          }
-          disabled={isSubmitting || updateMessageMutation.isLoading}
-          dir={chatDirection}
-        />
-        {/* The actions wrap rather than hold one unbreakable row: on a 320px assistant
-            turn the identity column and page padding leave less width than the three
-            English labels need, and a translated label needs more still. */}
-        <footer className="flex flex-wrap items-center justify-between gap-2">
-          <span
-            className="text-text-secondary line-clamp-2 min-w-0 flex-1 text-xs"
-            aria-live="polite"
-          >
-            {getStatusMessage()}
-          </span>
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => enterEdit(true)}
-              disabled={updateMessageMutation.isLoading}
-            >
-              {localize('com_ui_cancel')}
-            </Button>
-            <Button
-              ref={saveButtonRef}
-              size="sm"
-              variant="outline"
-              disabled={
-                isSubmitting ||
-                updateMessageMutation.isLoading ||
-                !isDirty ||
-                !isValid ||
-                filesRemoved
-              }
-              onClick={handleSubmit(updateMessage)}
-            >
-              {updateMessageMutation.isLoading
-                ? localize('com_ui_saving')
-                : localize('com_ui_save')}
-            </Button>
+      <EditorSurface
+        label={localize('com_ui_edit_message')}
+        localize={localize}
+        header={
+          <>
+            {saveError && <Alert variant="error">{localize('com_ui_save_message_error')}</Alert>}
+            {saveRefusal != null && (
+              <PluginNotice
+                saving
+                refusal={saveRefusal}
+                disabled={busy}
+                outcome={localize('com_ui_plugin_save_here')}
+                onRetry={handleSubmit((data) => updateMessage(data))}
+                onSkip={handleSubmit((data) => updateMessage(data, true))}
+              />
+            )}
+            {saveRefusal == null && held != null && (
+              <PluginNotice
+                refusal={held.refusal}
+                disabled={busy}
+                outcome={localize('com_ui_plugin_edit_here')}
+                onRetry={handleSubmit((data) => resubmitMessage(data))}
+                onSkip={handleSubmit((data) => resubmitMessage(data, true))}
+              />
+            )}
+            {isUserTurn && (
+              <EditFiles
+                files={keptFiles ?? []}
+                onRemove={removeFile}
+                onEmpty={focusEditor}
+                disabled={playground || isSubmitting || updateMessageMutation.isLoading}
+              />
+            )}
+          </>
+        }
+        status={getStatusMessage()}
+        fieldRef={(e) => {
+          ref(e);
+          textAreaRef.current = e;
+        }}
+        saveButtonRef={saveButtonRef}
+        textarea={{
+          ...registerProps,
+          onKeyDown: handleKeyDown,
+          dir: chatDirection,
+          disabled: isSubmitting || updateMessageMutation.isLoading,
+          'aria-keyshortcuts': canRerun
+            ? 'Control+Enter Meta+Enter Control+S Meta+S Escape'
+            : 'Control+S Meta+S Escape',
+        }}
+        saving={updateMessageMutation.isLoading}
+        saveDisabled={
+          isSubmitting || updateMessageMutation.isLoading || !isDirty || !isValid || filesRemoved
+        }
+        onCancel={close}
+        onSave={handleSubmit((data) => updateMessage(data))}
+        action={
+          <>
             {/* A rerun with no edits is a first-class action, not a mistake: a cancelled
                 or failed response, or a backend restarted on different parameters, has
                 to be reissued byte-for-byte. Validity gates only an edited USER draft,
@@ -338,16 +364,16 @@ const EditMessage = ({
                   updateMessageMutation.isLoading ||
                   (isUserTurn && isDraftChanged && !isDraftSendable)
                 }
-                onClick={isUserTurn ? handleSubmit(resubmitMessage) : rerunResponse}
+                onClick={isUserTurn ? handleSubmit((data) => resubmitMessage(data)) : rerunResponse}
               >
                 {isDraftChanged && isUserTurn
                   ? localize('com_ui_update_rerun')
                   : localize('com_ui_rerun')}
               </Button>
-            )}
-          </div>
-        </footer>
-      </section>
+            )}{' '}
+          </>
+        }
+      />
     </Container>
   );
 };

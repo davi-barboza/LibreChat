@@ -1,14 +1,23 @@
 import React, { useContext } from 'react';
 import * as Ariakit from '@ariakit/react';
 import { ChevronDown } from 'lucide-react';
-import { DropdownPopup, Skeleton } from '@librechat/client';
 import { AccessRoleIds, ResourceType } from 'librechat-data-provider';
 import { useGetAccessRolesQuery } from 'librechat-data-provider/react-query';
+import { DropdownPopup, Skeleton, disabledFillClasses } from '@librechat/client';
 import type { AccessRole } from 'librechat-data-provider';
 import type * as t from '~/common';
 import { cn, getRoleLocalizationKeys, RESOURCE_CONFIGS } from '~/utils';
+import { useGetStartupConfig } from '~/data-provider';
 import { MenuContainerContext } from './container';
 import { useLocalize } from '~/hooks';
+
+const ROLE_IDS: readonly AccessRoleIds[] = Object.values(AccessRoleIds);
+const rankOf = ({ accessRoleId }: AccessRole): number => {
+  const rank = ROLE_IDS.indexOf(accessRoleId);
+  return rank === -1 ? ROLE_IDS.length : rank;
+};
+/** Who may do more comes later. The server lists a role that is new to a deployment last. */
+const byRank = (a: AccessRole, b: AccessRole): number => rankOf(a) - rankOf(b);
 
 interface AccessRolesPickerProps {
   id?: string;
@@ -16,6 +25,7 @@ interface AccessRolesPickerProps {
   resourceType?: ResourceType;
   selectedRoleId?: AccessRoleIds;
   onRoleChange: (roleId: AccessRoleIds) => void;
+  disabled?: boolean;
   className?: string;
 }
 
@@ -25,12 +35,14 @@ export default function AccessRolesPicker({
   resourceType = ResourceType.AGENT,
   selectedRoleId = AccessRoleIds.AGENT_VIEWER,
   onRoleChange,
+  disabled = false,
   className = '',
 }: AccessRolesPickerProps) {
   const localize = useLocalize();
   const menuContainer = useContext(MenuContainerContext);
   const menuId = React.useId();
   const [isOpen, setIsOpen] = React.useState(false);
+  const { data: config } = useGetStartupConfig();
   const { data: accessRoles, isLoading: rolesLoading } = useGetAccessRolesQuery(resourceType);
 
   /** Helper function to get localized role name and description */
@@ -43,10 +55,17 @@ export default function AccessRolesPicker({
   };
 
   const ownerRoleId = RESOURCE_CONFIGS[resourceType]?.defaultOwnerRoleId;
-  const filteredRoles =
-    resourceType === ResourceType.SHARED_LINK
-      ? (accessRoles || []).filter((role) => role.accessRoleId !== ownerRoleId)
-      : accessRoles || [];
+  const isOffered = ({ accessRoleId }: AccessRole): boolean => {
+    if (accessRoleId === AccessRoleIds.ARTIFACT_COMMENTER) {
+      /** Where notes cannot be kept it would be the same as a viewer. */
+      return config?.exhibitsNotes === true || accessRoleId === selectedRoleId;
+    }
+    /** A project has one owner, who is never made by sharing it. */
+    const hasFixedOwner =
+      resourceType === ResourceType.SHARED_LINK || resourceType === ResourceType.PROJECT;
+    return !hasFixedOwner || accessRoleId !== ownerRoleId;
+  };
+  const filteredRoles = (accessRoles ?? []).filter(isOffered).sort(byRank);
 
   const selectedRole = accessRoles?.find((role) => role.accessRoleId === selectedRoleId);
   const selectedRoleInfo = selectedRole ? getLocalizedRoleInfo(selectedRole.accessRoleId) : null;
@@ -84,14 +103,17 @@ export default function AccessRolesPicker({
         trigger={
           <Ariakit.MenuButton
             id={id}
+            disabled={disabled}
             aria-label={
               ariaLabel || selectedRoleInfo?.description || localize('com_ui_role_select')
             }
             className={cn(
-              'border-border-light hover:bg-surface-tertiary flex items-center justify-between gap-2 rounded-xl border bg-transparent px-3 py-2 text-sm transition-colors',
+              'border-border-control hover:bg-surface-hover popup-open:bg-surface-hover flex h-10 items-center justify-between gap-2 rounded-lg border bg-transparent px-3 text-sm transition-colors sm:min-w-[7.75rem]',
+              'disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent',
+              disabledFillClasses,
             )}
           >
-            <span className="font-medium">
+            <span className="whitespace-nowrap">
               {selectedRoleInfo?.name || localize('com_ui_select')}
             </span>
             <ChevronDown className="text-text-secondary h-4 w-4" aria-hidden="true" />

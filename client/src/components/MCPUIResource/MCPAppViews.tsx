@@ -9,12 +9,14 @@ import React, {
   useState,
 } from 'react';
 import { Button } from '@librechat/client';
+import { AppSuppressionContext } from '@librechat/chat/react';
 import type { TAttachment, UIResource } from 'librechat-data-provider';
 import type { MCPAppResourceOccurrence } from '~/utils/mcpApps';
 import { useMCPAppsHost, useMCPAppViewAtCapacity } from '~/Providers/MCPAppsPolicyContext';
 import { selectToolCallUIResources, getInlineResourceHtml } from '~/utils/mcpApps';
 import { useIsMessagesViewReadOnly } from '~/Providers/MessagesViewContext';
 import { lazyWithRecovery } from '~/lib/assets/lazy';
+import { Away, useAway } from '~/components/Away';
 import { MCPAppLoading } from './MCPAppFrame';
 import { useLocalize } from '~/hooks';
 
@@ -45,12 +47,8 @@ function CapacityNotice() {
   ) : null;
 }
 
-/**
- * Attachments rendered by a stable ancestor. Presentation components may still receive those
- * attachments for files, search rows, and outcome metadata; only their duplicate App view stands
- * down. Object identity keeps independently owned nested attachments visible.
- */
-export const MCPAppSuppressionContext = React.createContext<ReadonlySet<TAttachment> | null>(null);
+/** Attachments a stable ancestor already draws; see the package's `AppSuppressionContext`. */
+export const MCPAppSuppressionContext = AppSuppressionContext;
 
 function ActiveMCPAppView({
   app,
@@ -68,6 +66,8 @@ function ActiveMCPAppView({
   ordinal: number;
 }) {
   const localize = useLocalize();
+  /** Ends the view and its bridge as Close does. Afterwards it starts anew from the tool's result. */
+  const isAway = useAway();
   return (
     <>
       <Button
@@ -80,16 +80,20 @@ function ActiveMCPAppView({
       >
         {localize('com_ui_mcp_app_close')}
       </Button>
-      <Suspense fallback={<BridgeLoading />}>
-        <BridgedAppFrame
-          app={app}
-          userId={userId}
-          close={close}
-          closeButtonRef={closeButtonRef}
-          openButtonRef={openButtonRef}
-          defaultHeight={DEFAULT_APP_VIEW_HEIGHT}
-        />
-      </Suspense>
+      {isAway ? (
+        <Away isView />
+      ) : (
+        <Suspense fallback={<BridgeLoading />}>
+          <BridgedAppFrame
+            app={app}
+            userId={userId}
+            close={close}
+            closeButtonRef={closeButtonRef}
+            openButtonRef={openButtonRef}
+            defaultHeight={DEFAULT_APP_VIEW_HEIGHT}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

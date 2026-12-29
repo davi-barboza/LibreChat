@@ -1,31 +1,38 @@
 const express = require('express');
+const { adminSamlRelay } = require('~/strategies/samlStrategy');
 const passport = require('passport');
-const crypto = require('node:crypto');
 const openIdClient = require('openid-client');
 const { CacheKeys } = require('librechat-data-provider');
 const {
   logger,
-  DEFAULT_SESSION_EXPIRY,
   SystemCapabilities,
   getTenantId,
   tenantStorage,
 } = require('@librechat/data-schemas');
 const {
+  getSessionExpiry,
   isEnabled,
   TENANT_CONTEXT_REQUIRED,
   createPreAuthTenantGuard,
   requirePreAuthTenantContext,
+  selectLoginAuth,
   getAdminPanelUrl,
   exchangeAdminCode,
   createSetBalanceConfig,
   storeAndStripChallenge,
+  createAdminOAuthState,
+  shouldUseSecureCookie,
+  createRequireAdminPkceChallenge,
   tenantContextMiddleware,
   preAuthTenantMiddleware,
   applyAdminRefresh,
   applyGoogleAdminRefresh,
+  applyGoogleOfflineAuth,
+  serializeUserForExchange,
   AdminRefreshError,
   buildOpenIDRefreshParams,
   isEmailDomainAllowed,
+  runBanCheck,
 } = require('@librechat/api');
 const { loginController } = require('~/server/controllers/auth/LoginController');
 const { hasCapability, requireCapability } = require('~/server/middleware/roles/capabilities');
@@ -37,6 +44,7 @@ const {
   getUserById,
   upsertBalanceFields,
 } = require('~/models');
+const { getLdapConfig } = require('~/server/services/Config/ldap');
 const { getAppConfig } = require('~/server/services/Config');
 const getLogStores = require('~/cache/getLogStores');
 const { getOpenIdConfig } = require('~/strategies');
@@ -156,6 +164,12 @@ function buildGoogleAdminRefreshDeps(sessionExpiry) {
   };
 }
 
+const loginAuth = selectLoginAuth({
+  ldap: getLdapConfig(),
+  directory: middleware.requireLdapAuth,
+  local: middleware.requireLocalAuth,
+});
+
 router.post(
   '/login/local',
   preAuthTenantMiddleware,
@@ -163,9 +177,10 @@ router.post(
   middleware.logHeaders,
   middleware.requireSameOrigin,
   middleware.loginLimiter,
+  middleware.loginRangeLimiter,
   middleware.checkBan,
   middleware.validateEmailLogin,
-  middleware.requireLocalAuth,
+  loginAuth,
   tenantContextMiddleware,
   requireAdminAccess,
   setBalanceConfig,
@@ -173,9 +188,7 @@ router.post(
 );
 
 router.get('/verify', middleware.requireJwtAuth, requireAdminAccess, (req, res) => {
-  const { password: _p, totpSecret: _t, __v, ...user } = req.user;
-  user.id = user._id.toString();
-  res.status(200).json({ user });
+  res.status(200).json({ user: serializeUserForExchange(req.user) });
 });
 
 router.get('/oauth/openid/check', (req, res) => {
@@ -189,48 +202,16 @@ router.get('/oauth/openid/check', (req, res) => {
   res.status(200).json({ message: 'OpenID check successful' });
 });
 
-/**
- * Generates a random hex state string for OAuth flows.
- * @returns {string} A 32-byte random hex string.
- */
-function generateState() {
-  return crypto.randomBytes(32).toString('hex');
-}
+const adminOAuthStateOptions = () => ({
+  secret: process.env.JWT_SECRET ?? '',
+  secureCookie: shouldUseSecureCookie(),
+});
 
-/**
- * Middleware to retrieve PKCE challenge from cache using the OAuth state.
- * Reads state from req.oauthState (set by a preceding middleware).
- * @param {string} provider - Provider name for logging.
- * @returns {Function} Express middleware.
- */
-function retrievePkceChallenge(provider) {
-  return async (req, res, next) => {
-    if (!req.oauthState) {
-      return next();
-    }
-    try {
-      const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-      const challenge = await cache.get(`pkce:${req.oauthState}`);
-      if (challenge) {
-        req.pkceChallenge = challenge;
-        await cache.delete(`pkce:${req.oauthState}`);
-      } else {
-        logger.warn(
-          `[admin/oauth/${provider}/callback] State present but no PKCE challenge found; PKCE will not be enforced for this request`,
-        );
-      }
-    } catch (err) {
-      logger.error(
-        `[admin/oauth/${provider}/callback] Failed to retrieve PKCE challenge, aborting:`,
-        err,
-      );
-      return res.redirect(
-        `${getAdminPanelUrl()}/auth/${provider}/callback?error=pkce_retrieval_failed&error_description=Failed+to+retrieve+PKCE+challenge`,
-      );
-    }
-    next();
-  };
-}
+const requirePkceChallenge = createRequireAdminPkceChallenge({
+  getStateOptions: adminOAuthStateOptions,
+  getCache: () => getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE),
+  getAdminPanelUrl,
+});
 
 /* ──────────────────────────────────────────────
  * OpenID Admin Routes
@@ -242,9 +223,9 @@ router.get(
   requirePreAuthTenantContext,
   requireOpenIdConfig,
   async (req, res, next) => {
-    const state = generateState();
+    const state = await createAdminOAuthState(req, 'openid', adminOAuthStateOptions());
     const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-    const stored = await storeAndStripChallenge(cache, req, state, 'openid');
+    const stored = state && (await storeAndStripChallenge(cache, req, state, 'openid'));
     if (!stored) {
       return res.redirect(
         `${getAdminPanelUrl()}/auth/openid/callback?error=pkce_store_failed&error_description=Failed+to+store+PKCE+challenge`,
@@ -269,13 +250,13 @@ router.get(
     next();
   },
   requireOpenIdConfig,
+  requirePkceChallenge('openid'),
   passport.authenticate('openidAdmin', {
     failureRedirect: `${getAdminPanelUrl()}/auth/openid/callback?error=auth_failed&error_description=Authentication+failed`,
     failureMessage: true,
     session: false,
   }),
   tenantContextMiddleware,
-  retrievePkceChallenge('openid'),
   requireAdminAccess,
   setBalanceConfig,
   middleware.checkDomainAllowed,
@@ -291,8 +272,9 @@ router.get(
   preAuthTenantMiddleware,
   requirePreAuthTenantContext,
   requireAdminStrategy('samlAdmin', 'SAML'),
+  adminSamlRelay.start,
   async (req, res, next) => {
-    const state = generateState();
+    const state = req.oauthState;
     const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
     const stored = await storeAndStripChallenge(cache, req, state, 'saml');
     if (!stored) {
@@ -314,18 +296,17 @@ router.post(
   createPreAuthTenantGuard({
     failureRedirect: `${getAdminPanelUrl()}/auth/saml/callback?error=${TENANT_CONTEXT_REQUIRED}&error_description=Tenant+context+required+in+strict+isolation+mode`,
   }),
-  (req, res, next) => {
-    req.oauthState = typeof req.body.RelayState === 'string' ? req.body.RelayState : undefined;
-    next();
-  },
   requireAdminStrategy('samlAdmin', 'SAML'),
+  adminSamlRelay.verify(
+    `${getAdminPanelUrl()}/auth/saml/callback?error=auth_failed&error_description=Authentication+failed`,
+  ),
+  requirePkceChallenge('saml'),
   passport.authenticate('samlAdmin', {
     failureRedirect: `${getAdminPanelUrl()}/auth/saml/callback?error=auth_failed&error_description=Authentication+failed`,
     failureMessage: true,
     session: false,
   }),
   tenantContextMiddleware,
-  retrievePkceChallenge('saml'),
   requireAdminAccess,
   setBalanceConfig,
   middleware.checkDomainAllowed,
@@ -342,22 +323,23 @@ router.get(
   requirePreAuthTenantContext,
   requireAdminStrategy('googleAdmin', 'Google'),
   async (req, res, next) => {
-    const state = generateState();
+    const state = await createAdminOAuthState(req, 'google', adminOAuthStateOptions());
     const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-    const stored = await storeAndStripChallenge(cache, req, state, 'google');
+    const stored = state && (await storeAndStripChallenge(cache, req, state, 'google'));
     if (!stored) {
       return res.redirect(
         `${getAdminPanelUrl()}/auth/google/callback?error=pkce_store_failed&error_description=Failed+to+store+PKCE+challenge`,
       );
     }
 
-    return passport.authenticate('googleAdmin', {
-      scope: ['openid', 'profile', 'email'],
-      session: false,
-      state,
-      accessType: 'offline',
-      prompt: 'consent',
-    })(req, res, next);
+    return passport.authenticate(
+      'googleAdmin',
+      applyGoogleOfflineAuth({
+        scope: ['openid', 'profile', 'email'],
+        session: false,
+        state,
+      }),
+    )(req, res, next);
   },
 );
 
@@ -372,13 +354,13 @@ router.get(
     next();
   },
   requireAdminStrategy('googleAdmin', 'Google'),
+  requirePkceChallenge('google'),
   passport.authenticate('googleAdmin', {
     failureRedirect: `${getAdminPanelUrl()}/auth/google/callback?error=auth_failed&error_description=Authentication+failed`,
     failureMessage: true,
     session: false,
   }),
   tenantContextMiddleware,
-  retrievePkceChallenge('google'),
   requireAdminAccess,
   setBalanceConfig,
   middleware.checkDomainAllowed,
@@ -395,9 +377,9 @@ router.get(
   requirePreAuthTenantContext,
   requireAdminStrategy('githubAdmin', 'GitHub'),
   async (req, res, next) => {
-    const state = generateState();
+    const state = await createAdminOAuthState(req, 'github', adminOAuthStateOptions());
     const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-    const stored = await storeAndStripChallenge(cache, req, state, 'github');
+    const stored = state && (await storeAndStripChallenge(cache, req, state, 'github'));
     if (!stored) {
       return res.redirect(
         `${getAdminPanelUrl()}/auth/github/callback?error=pkce_store_failed&error_description=Failed+to+store+PKCE+challenge`,
@@ -423,13 +405,13 @@ router.get(
     next();
   },
   requireAdminStrategy('githubAdmin', 'GitHub'),
+  requirePkceChallenge('github'),
   passport.authenticate('githubAdmin', {
     failureRedirect: `${getAdminPanelUrl()}/auth/github/callback?error=auth_failed&error_description=Authentication+failed`,
     failureMessage: true,
     session: false,
   }),
   tenantContextMiddleware,
-  retrievePkceChallenge('github'),
   requireAdminAccess,
   setBalanceConfig,
   middleware.checkDomainAllowed,
@@ -446,9 +428,9 @@ router.get(
   requirePreAuthTenantContext,
   requireAdminStrategy('discordAdmin', 'Discord'),
   async (req, res, next) => {
-    const state = generateState();
+    const state = await createAdminOAuthState(req, 'discord', adminOAuthStateOptions());
     const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-    const stored = await storeAndStripChallenge(cache, req, state, 'discord');
+    const stored = state && (await storeAndStripChallenge(cache, req, state, 'discord'));
     if (!stored) {
       return res.redirect(
         `${getAdminPanelUrl()}/auth/discord/callback?error=pkce_store_failed&error_description=Failed+to+store+PKCE+challenge`,
@@ -474,13 +456,13 @@ router.get(
     next();
   },
   requireAdminStrategy('discordAdmin', 'Discord'),
+  requirePkceChallenge('discord'),
   passport.authenticate('discordAdmin', {
     failureRedirect: `${getAdminPanelUrl()}/auth/discord/callback?error=auth_failed&error_description=Authentication+failed`,
     failureMessage: true,
     session: false,
   }),
   tenantContextMiddleware,
-  retrievePkceChallenge('discord'),
   requireAdminAccess,
   setBalanceConfig,
   middleware.checkDomainAllowed,
@@ -497,9 +479,9 @@ router.get(
   requirePreAuthTenantContext,
   requireAdminStrategy('facebookAdmin', 'Facebook'),
   async (req, res, next) => {
-    const state = generateState();
+    const state = await createAdminOAuthState(req, 'facebook', adminOAuthStateOptions());
     const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-    const stored = await storeAndStripChallenge(cache, req, state, 'facebook');
+    const stored = state && (await storeAndStripChallenge(cache, req, state, 'facebook'));
     if (!stored) {
       return res.redirect(
         `${getAdminPanelUrl()}/auth/facebook/callback?error=pkce_store_failed&error_description=Failed+to+store+PKCE+challenge`,
@@ -525,13 +507,13 @@ router.get(
     next();
   },
   requireAdminStrategy('facebookAdmin', 'Facebook'),
+  requirePkceChallenge('facebook'),
   passport.authenticate('facebookAdmin', {
     failureRedirect: `${getAdminPanelUrl()}/auth/facebook/callback?error=auth_failed&error_description=Authentication+failed`,
     failureMessage: true,
     session: false,
   }),
   tenantContextMiddleware,
-  retrievePkceChallenge('facebook'),
   requireAdminAccess,
   setBalanceConfig,
   middleware.checkDomainAllowed,
@@ -548,9 +530,9 @@ router.get(
   requirePreAuthTenantContext,
   requireAdminStrategy('appleAdmin', 'Apple'),
   async (req, res, next) => {
-    const state = generateState();
+    const state = await createAdminOAuthState(req, 'apple', adminOAuthStateOptions());
     const cache = getLogStores(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-    const stored = await storeAndStripChallenge(cache, req, state, 'apple');
+    const stored = state && (await storeAndStripChallenge(cache, req, state, 'apple'));
     if (!stored) {
       return res.redirect(
         `${getAdminPanelUrl()}/auth/apple/callback?error=pkce_store_failed&error_description=Failed+to+store+PKCE+challenge`,
@@ -575,13 +557,13 @@ router.post(
     next();
   },
   requireAdminStrategy('appleAdmin', 'Apple'),
+  requirePkceChallenge('apple'),
   passport.authenticate('appleAdmin', {
     failureRedirect: `${getAdminPanelUrl()}/auth/apple/callback?error=auth_failed&error_description=Authentication+failed`,
     failureMessage: true,
     session: false,
   }),
   tenantContextMiddleware,
-  retrievePkceChallenge('apple'),
   requireAdminAccess,
   setBalanceConfig,
   middleware.checkDomainAllowed,
@@ -680,10 +662,12 @@ router.post('/oauth/exchange', middleware.loginLimiter, async (req, res) => {
  *   503 OPENID_NOT_CONFIGURED  — OpenID is not configured on this server
  *   503 GOOGLE_NOT_CONFIGURED  — Google admin OAuth is not configured on this server
  *   500 INTERNAL_ERROR         — anything else (logged server-side)
+ *
+ * `adminRefreshLimiter` answers 429 after LOGIN_MAX refused renewals (4xx) from one address.
  */
 router.post(
   '/oauth/refresh',
-  middleware.loginLimiter,
+  middleware.adminRefreshLimiter,
   middleware.checkBan,
   preAuthTenantMiddleware,
   async (req, res) => {
@@ -709,7 +693,7 @@ router.post(
         });
       }
 
-      const sessionExpiry = Number(process.env.SESSION_EXPIRY) || DEFAULT_SESSION_EXPIRY;
+      const sessionExpiry = getSessionExpiry(process.env.SESSION_EXPIRY);
       const normalizedUserId = typeof userId === 'string' && userId.length > 0 ? userId : undefined;
       const tenantId = getTenantId();
 
@@ -723,7 +707,7 @@ router.post(
             clientSecret: process.env.GOOGLE_CLIENT_SECRET,
           });
           req.user = { id: result.user._id };
-          await middleware.checkBan(req, res, () => {});
+          await runBanCheck(middleware.checkBan, req, res);
           if (req.banned || res.headersSent) return;
           return res.json(result);
         } catch (err) {
@@ -794,7 +778,7 @@ router.post(
           },
         );
         req.user = { id: result.user._id };
-        await middleware.checkBan(req, res, () => {});
+        await runBanCheck(middleware.checkBan, req, res);
         if (req.banned || res.headersSent) return;
         return res.json(result);
       } catch (err) {

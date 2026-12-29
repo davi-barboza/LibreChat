@@ -3,6 +3,7 @@ import type {
   CodeEnvRef,
   CodeEnvRefMap,
   FileContext,
+  MCPFileTransferMetadata,
   RunFileProvenance,
   TFile,
   TFileWorkspaceImports,
@@ -18,6 +19,18 @@ export type FileStorageClaim = FileStorageScope & {
   token: string;
 };
 
+/** A search upload that holds a provisioning claim, kept so a stuck claim can be explained. */
+export type FileSearchUpload = {
+  token: string;
+  /** Vector namespace the upload writes to. */
+  namespace: string;
+  startedAt: Date;
+  /** The RAG API answered, so the upload is no longer running. */
+  answered?: boolean;
+};
+
+export type FileProvisionClaim = FileStorageClaim & { search?: { namespace: string } };
+
 export type FileProvisionCommit = {
   claim: FileStorageClaim;
   code?: { routeKey: string; ref: CodeEnvRef; legacyRef?: CodeEnvRef };
@@ -28,11 +41,18 @@ export type FileProvisionCommit = {
 };
 
 export type FileStorageDeleteClaim = FileStorageClaim & {
+  /** The caller can still hold a sandbox pointer the original delete has already cleared. */
+  unverifiedCodeRef?: true;
   updatedAt?: Date | string;
+  /** The deadline the deleter saw. An expiry-driven delete only claims a file still dated so. */
+  expiredAt?: Date | string | null;
+  /** Search uploads without an answer count as finished when they started before this. */
+  searchSettledBefore?: Date;
 };
 
 /** Content snapshot whose primary and secondary storage cleanup must agree. */
 export type FileStorageCleanupParams = {
+  deletionToken?: string;
   file_id: string;
   userId: string;
   tenantId?: string | null;
@@ -61,6 +81,7 @@ export type DeleteFilesOptions = {
 };
 
 export type ClearFileCodeEnvRefsParams = {
+  deletionToken?: string;
   file_id: string;
   userId: string;
   tenantId?: string;
@@ -160,11 +181,26 @@ export type RunArtifactClaim = {
   file?: RunArtifactFile;
 };
 
+/** The fields that decide who may read a stored blob. */
+export interface StoredBlobFile {
+  file_id: string;
+  user: string;
+  tenantId?: string;
+  filepath: string;
+}
+
 export interface IMongoFile extends Omit<Document, 'model'> {
+  trashedAt?: Date;
+  trashUploadExpiry?: Date;
+  purgeAfter?: Date;
+  purgeStartedAt?: Date;
+  purgeRetryable?: boolean;
   user: Types.ObjectId;
   conversationId?: string;
   messageId?: string;
   file_id: string;
+  importDigest?: string;
+  importShared?: boolean;
   temp_file_id?: string;
   bytes: number;
   text?: string;
@@ -209,13 +245,20 @@ export interface IMongoFile extends Omit<Document, 'model'> {
    */
   previewRevision?: string;
   filename: string;
+  originalName?: string;
   filepath: string;
   storageKey?: string;
   storageRegion?: string;
   storageOperations?: {
     provisioning?: string[];
+    searchUploads?: FileSearchUpload[];
     deleting?: string;
+    heartbeat?: Date;
+    observedToken?: string;
+    firstSeen?: Date;
+    deletionReceipt?: string;
     deletionPending?: boolean;
+    deletionComplete?: boolean;
   };
   object: 'file';
   embedded?: boolean;
@@ -231,6 +274,8 @@ export interface IMongoFile extends Omit<Document, 'model'> {
   height?: number;
   metadata?: {
     runFile?: RunFileProvenance;
+    /** Provenance for embedded MCP binary resources persisted for code execution. */
+    mcpFileTransfer?: MCPFileTransferMetadata;
     /**
      * Code-environment cache pointer for files re-uploadable to
      * codeapi (chat attachments, agent tool resources, code-output
@@ -273,7 +318,20 @@ export interface IMongoFile extends Omit<Document, 'model'> {
    * failure; absent until the first one.
    */
   deletionRetryAt?: Date;
+  /**
+   * Set while a permanent holder keeps a file that had a retention deadline:
+   * the file has no `expiredAt`, and this is the latest of the deadline it
+   * had, a dated holder's, and a day after a holder last took it, so it can
+   * be dated again once nothing permanent references it. Not selected by
+   * default; read it with `+retentionHold`.
+   */
+  retentionHold?: Date;
   createdAt?: Date;
   updatedAt?: Date;
   tenantId?: string;
 }
+
+/** A stored file as plain data: what a lean read returns, with no Mongoose type in its shape. */
+export type FileRecord = Omit<IMongoFile, keyof Omit<Document, 'model'> | 'user'> & {
+  user: { toString(): string };
+};

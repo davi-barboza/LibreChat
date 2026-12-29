@@ -1,30 +1,30 @@
 import { useState } from 'react';
 import { CopyButton } from '@librechat/chat/components';
-import { Info, ChevronDown, ExternalLink } from 'lucide-react';
+import { ChevronDown, ExternalLink } from 'lucide-react';
 import {
-  Alert,
   Button,
   Input,
   Label,
+  Stepper,
   Textarea,
   SecretInput,
   InfoHoverCard,
 } from '@librechat/client';
 import type { TranslationKeys } from '~/hooks';
-import { AutoHeight, Collapse } from '~/components/ui';
+import { AutoHeight, Collapse, ErrorCard } from '~/components/ui';
 import { useLocalize } from '~/hooks';
 import { cn } from '~/utils';
 
 export type SetupStep = 1 | 2 | 3;
 
-const STEPS: { step: SetupStep; label: TranslationKeys }[] = [
-  { step: 1, label: 'com_ui_channels_step_create' },
-  { step: 2, label: 'com_ui_channels_step_credentials' },
-  { step: 3, label: 'com_ui_channels_step_activate' },
+const STEPS: TranslationKeys[] = [
+  'com_ui_channels_step_create',
+  'com_ui_channels_step_credentials',
+  'com_ui_channels_step_activate',
 ];
 
 /** Slack opens its app-creation screen with this manifest already filled in. */
-const slackCreateUrl = (manifestText: string): string => {
+export const slackCreateUrl = (manifestText: string): string => {
   try {
     const compact = JSON.stringify(JSON.parse(manifestText));
     return `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(compact)}`;
@@ -35,9 +35,9 @@ const slackCreateUrl = (manifestText: string): string => {
 
 interface ManifestViewProps {
   id: string;
-  loading: boolean;
-  failed: boolean;
-  onRetry: () => void;
+  loading?: boolean;
+  failed?: boolean;
+  onRetry?: () => void;
   text: string;
   copied: boolean;
   onCopy: () => void;
@@ -56,8 +56,8 @@ interface ManifestViewProps {
  */
 export function ManifestView({
   id,
-  loading,
-  failed,
+  loading = false,
+  failed = false,
   onRetry,
   text,
   copied,
@@ -69,43 +69,50 @@ export function ManifestView({
   const localize = useLocalize();
   const [open, setOpen] = useState(defaultOpen);
   const field = (
-    <div className="space-y-2 pt-3">
-      <Label className="sr-only" htmlFor={`${id}-manifest`}>
-        {localize('com_ui_channels_manifest')}
-      </Label>
-      <Textarea id={`${id}-manifest`} rows={fallback ? 8 : 14} value={text} readOnly />
+    /* Named by aria-label: a hidden Label keeps the shared w-full and, positioned absolutely,
+     *  widens a scrolling dialog sideways. */
+    <div className="pt-3">
+      <Textarea
+        id={`${id}-manifest`}
+        aria-label={localize('com_ui_channels_manifest')}
+        rows={fallback ? 8 : 14}
+        value={text}
+        readOnly
+      />
     </div>
   );
   return (
     <>
       {loading && <p role="status">{localize('com_ui_channels_loading')}</p>}
-      {failed && (
-        <div className="flex flex-col items-start gap-2">
-          <Alert variant="error">{localize('com_ui_channels_manifest_error')}</Alert>
-          <Button type="button" variant="outline" onClick={onRetry}>
-            {localize('com_ui_channels_retry')}
-          </Button>
-        </div>
+      {failed && onRetry && (
+        <ErrorCard
+          message={localize('com_ui_channels_manifest_error')}
+          action={{ label: localize('com_ui_retry'), onClick: onRetry }}
+        />
       )}
       {text !== '' && (
-        <div className="text-sm">
+        <div className="w-full text-sm">
           <div className="flex items-center justify-between gap-2">
             <Button
               type="button"
               variant="inline-link"
+              className="min-w-0 shrink text-start whitespace-normal"
               aria-expanded={open}
               aria-controls={`${id}-manifest-panel`}
               onClick={() => setOpen((value) => !value)}
             >
               <ChevronDown
-                className={cn('size-4 transition-transform duration-200', !open && '-rotate-90')}
+                className={cn(
+                  'size-4 shrink-0 transition-transform duration-200 ease-(--resize-ease) motion-reduce:transition-none',
+                  !open && '-rotate-90',
+                )}
                 aria-hidden="true"
               />
               {localize(
                 fallback ? 'com_ui_channels_manifest_fallback' : 'com_ui_channels_manifest',
               )}
             </Button>
-            <div className={copyClassName}>
+            <div className={cn('shrink-0', copyClassName)}>
               <CopyButton
                 isCopied={copied}
                 onClick={onCopy}
@@ -115,7 +122,7 @@ export function ManifestView({
             </div>
           </div>
           <div id={`${id}-manifest-panel`}>
-            {fallback ? open && field : <Collapse open={open}>{field}</Collapse>}
+            <Collapse open={open}>{field}</Collapse>
           </div>
         </div>
       )}
@@ -160,38 +167,15 @@ export default function ChannelSetup({
   busy,
 }: ChannelSetupProps) {
   const localize = useLocalize();
-  const progress = ((step - 1) / (STEPS.length - 1)) * 100;
 
   return (
     <div className="space-y-5">
-      <div className="space-y-3">
-        <div
-          role="progressbar"
-          aria-label={localize('com_ui_channels_setup_progress')}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(progress)}
-          className="bg-surface-tertiary h-1.5 overflow-hidden rounded-full"
-        >
-          <div
-            className="bg-surface-inverted h-full rounded-full transition-all duration-500 ease-out motion-reduce:transition-none"
-            style={{ width: `${progress}%` }}
-          />
-        </div>
-        <ol className="flex justify-between text-xs">
-          {STEPS.map((item) => (
-            <li
-              key={item.step}
-              aria-current={item.step === step ? 'step' : undefined}
-              className={
-                item.step <= step ? 'text-text-primary font-medium' : 'text-text-secondary'
-              }
-            >
-              {localize(item.label)}
-            </li>
-          ))}
-        </ol>
-      </div>
+      <Stepper
+        current={step - 1}
+        steps={STEPS.map((key) => localize(key))}
+        label={localize('com_ui_channels_setup_progress')}
+        done={localize('com_ui_done')}
+      />
 
       <AutoHeight>
         <div
@@ -224,9 +208,7 @@ export default function ChannelSetup({
                   <h4 className="text-sm font-medium">
                     {localize('com_ui_channels_credentials_step')}
                   </h4>
-                  <InfoHoverCard text={localize('com_ui_channels_credentials_where')}>
-                    <Info className="text-text-tertiary size-3.5" aria-hidden="true" />
-                  </InfoHoverCard>
+                  <InfoHoverCard text={localize('com_ui_channels_credentials_where')} />
                 </div>
                 <Button asChild variant="inline-link">
                   <a href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">
@@ -236,7 +218,9 @@ export default function ChannelSetup({
                 </Button>
               </div>
               <div className="space-y-1">
-                <Label htmlFor={`${id}-app`}>{localize('com_ui_channels_app_id')}</Label>
+                <Label variant="field" htmlFor={`${id}-app`}>
+                  {localize('com_ui_channels_app_id')}
+                </Label>
                 <Input
                   id={`${id}-app`}
                   placeholder={localize('com_ui_channels_app_id_example')}
@@ -247,7 +231,9 @@ export default function ChannelSetup({
                 />
               </div>
               <div className="space-y-1">
-                <Label htmlFor={`${id}-token`}>{localize('com_ui_channels_bot_token')}</Label>
+                <Label variant="field" htmlFor={`${id}-token`}>
+                  {localize('com_ui_channels_bot_token')}
+                </Label>
                 <SecretInput
                   id={`${id}-token`}
                   placeholder={localize('com_ui_channels_bot_token_example')}
@@ -260,7 +246,9 @@ export default function ChannelSetup({
                 />
               </div>
               <div className="space-y-1">
-                <Label htmlFor={`${id}-secret`}>{localize(signingLabel)}</Label>
+                <Label variant="field" htmlFor={`${id}-secret`}>
+                  {localize(signingLabel)}
+                </Label>
                 <SecretInput
                   id={`${id}-secret`}
                   placeholder={localize('com_ui_channels_signing_secret_example')}
@@ -283,9 +271,7 @@ export default function ChannelSetup({
                 <div className="flex items-center gap-1.5">
                   <h4 className="text-sm font-medium">{localize('com_ui_channels_review_step')}</h4>
                   {isAdmin && (
-                    <InfoHoverCard text={localize('com_ui_channels_gateway_admin_note')}>
-                      <Info className="text-text-tertiary size-3.5" aria-hidden="true" />
-                    </InfoHoverCard>
+                    <InfoHoverCard text={localize('com_ui_channels_gateway_admin_note')} />
                   )}
                 </div>
                 <p className="text-text-secondary text-sm">
@@ -351,7 +337,7 @@ export function SetupActions({
       {step < 3 ? (
         <Button
           type="button"
-          className="flex-1"
+          variant="submit"
           disabled={busy || (step === 2 && !canActivate)}
           onClick={() => onStep((step + 1) as SetupStep)}
         >
@@ -361,7 +347,6 @@ export function SetupActions({
         <Button
           type="button"
           variant="submit"
-          className="flex-1"
           disabled={busy || alreadyActive || !canActivate}
           onClick={onActivate}
         >

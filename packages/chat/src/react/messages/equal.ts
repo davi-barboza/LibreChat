@@ -38,6 +38,7 @@ export function areMessageFieldsEqual(
   return (
     prevMsg.messageId === nextMsg.messageId &&
     prevMsg.text === nextMsg.text &&
+    prevMsg.artifactRevisions === nextMsg.artifactRevisions &&
     prevMsg.privacyRevision === nextMsg.privacyRevision &&
     prevMsg.error === nextMsg.error &&
     prevMsg.unfinished === nextMsg.unfinished &&
@@ -50,10 +51,14 @@ export function areMessageFieldsEqual(
     prevMsg.isUserSubmitted === nextMsg.isUserSubmitted &&
     (prevMsg.children?.length ?? 0) === (nextMsg.children?.length ?? 0) &&
     prevMsg.content === nextMsg.content &&
+    prevMsg.pluginContext === nextMsg.pluginContext &&
     prevMsg.model === nextMsg.model &&
     prevMsg.endpoint === nextMsg.endpoint &&
     prevMsg.iconURL === nextMsg.iconURL &&
-    prevMsg.feedback?.rating === nextMsg.feedback?.rating &&
+    prevMsg.feedback === nextMsg.feedback &&
+    prevMsg.metadata?.usage === nextMsg.metadata?.usage &&
+    prevMsg.metadata?.promptCacheReset === nextMsg.metadata?.promptCacheReset &&
+    prevMsg.metadata?.mcpRefused === nextMsg.metadata?.mcpRefused &&
     areMessageFilesEqual(prevMsg.files, nextMsg.files) &&
     (prevMsg.attachments?.length ?? 0) === (nextMsg.attachments?.length ?? 0) &&
     (prevMsg.manualSkills?.length ?? 0) === (nextMsg.manualSkills?.length ?? 0) &&
@@ -86,7 +91,7 @@ export function isSameTailRelation(prev: TailRelationProps, next: TailRelationPr
 
 /**
  * Comparator for the memoized message-row wrappers (Message / MessageContent /
- * MessageParts): identity-compare the scalar props, field-compare the message.
+ * MessageContent): identity-compare the scalar props, field-compare the message.
  * The child recursion lives in MultiMessage, so a bailed row never severs the
  * spine walk that delivers streaming updates to descendants.
  */

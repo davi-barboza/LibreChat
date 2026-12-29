@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useCallback, useState } from 'react';
+import { useRef, useMemo, useState, useEffect, useCallback } from 'react';
 import { useForm } from 'react-hook-form';
 import { useToastContext } from '@librechat/client';
 import type { MCPServerCreateParams, TokenExchangeMethodEnum } from 'librechat-data-provider';
+import type { Path } from 'react-hook-form';
 import type { MCPServerDefinition } from '~/hooks';
 import {
   useCreateMCPServerMutation,
   useUpdateMCPServerMutation,
   useDeleteMCPServerMutation,
 } from '~/data-provider/MCP';
+import { getSubmittedSupportContact, getSupportContactFormValues } from '../utils/contact';
 import { extractServerNameFromUrl, isValidUrl, normalizeUrl } from '../utils/urlUtils';
 import { getMCPServerErrorMessage } from '../utils/error';
 import { getOAuthConfig } from '../utils/oauth';
@@ -49,12 +51,24 @@ export interface AuthConfig {
 export interface MCPServerFormData {
   title: string;
   description?: string;
+  support_contact: {
+    name: string;
+    email: string;
+  };
   icon?: string;
   url: string;
   type: 'streamable-http' | 'sse';
   auth: AuthConfig;
   trust: boolean;
 }
+
+/** Every field of the form: `auth` and `support_contact` hold one level of fields each. */
+const getFieldPaths = (values: MCPServerFormData) =>
+  Object.entries(values).flatMap(([key, value]) =>
+    value !== null && typeof value === 'object'
+      ? Object.keys(value).map((child) => `${key}.${child}`)
+      : [key],
+  ) as Path<MCPServerFormData>[];
 
 interface UseMCPServerFormProps {
   server?: MCPServerDefinition | null;
@@ -73,7 +87,11 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
 
   // State
   const [isSubmitting, setIsSubmitting] = useState(false);
+  /** Set synchronously, so a second submit in the same tick cannot start another request:
+   *  a repeated create would store a second server under a fresh name. */
+  const inFlight = useRef(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [failed, setFailed] = useState(false);
 
   // Check if editing existing server
   const isEditMode = !!server;
@@ -95,6 +113,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
       return {
         title: server.config.title || '',
         description: server.config.description || '',
+        support_contact: getSupportContactFormValues(server.config.support_contact),
         url: 'url' in server.config ? server.config.url : '',
         type: (server.config.type as 'streamable-http' | 'sse') || 'streamable-http',
         icon: server.config.iconPath || '',
@@ -122,6 +141,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
     return {
       title: '',
       description: '',
+      support_contact: getSupportContactFormValues(),
       url: '',
       type: 'streamable-http',
       icon: '',
@@ -149,10 +169,11 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
     mode: 'onChange',
   });
 
-  const { reset, watch, setValue, getValues } = methods;
+  const { reset, watch, setValue, getValues, getFieldState } = methods;
 
   // Watch URL for auto-fill
-  const watchedUrl = watch('url');
+  const [watchedUrl, title, trust] = watch(['url', 'title', 'trust']);
+  const filled = title.trim() !== '' && watchedUrl.trim() !== '' && trust;
 
   // Auto-fill title from URL when title is empty
   const handleUrlChange = useCallback(
@@ -177,13 +198,29 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
   }, [watchedUrl, handleUrlChange]);
 
   // Reset form when dialog opens
-  const resetForm = useCallback(() => {
-    reset(defaultValues);
-  }, [reset, defaultValues]);
+  /* Edits are put back one by one: `keepDirtyValues` drops those of fields that register no
+   * input, such as the transport and authentication method. */
+  const resetForm = useCallback(
+    (keepEdits = false) => {
+      const edits = keepEdits
+        ? getFieldPaths(defaultValues)
+            .filter((path) => getFieldState(path).isDirty)
+            .map((path) => [path, getValues(path)] as const)
+        : [];
+      reset(defaultValues);
+      edits.forEach(([path, value]) => setValue(path, value, { shouldDirty: true }));
+    },
+    [reset, setValue, getValues, getFieldState, defaultValues],
+  );
 
   // Handle form submission
   const onSubmit = methods.handleSubmit(async (formData: MCPServerFormData) => {
+    if (inFlight.current) {
+      return;
+    }
+    inFlight.current = true;
     setIsSubmitting(true);
+    setFailed(false);
     try {
       const config: Record<string, unknown> = {
         type: formData.type,
@@ -192,6 +229,10 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
         ...(formData.description && { description: formData.description }),
         ...(formData.icon && { iconPath: formData.icon }),
       };
+      const supportContact = getSubmittedSupportContact(formData.support_contact);
+      if (supportContact) {
+        config.support_contact = supportContact;
+      }
 
       // Add OAuth configuration
       const oauthConfig = getOAuthConfig(formData.auth);
@@ -235,6 +276,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
       const isOAuth = formData.auth.auth_type === AuthTypeEnum.OAuth;
       onSuccess?.(result.serverName, isOAuth && !server);
     } catch (error: unknown) {
+      setFailed(true);
       let errorMessage = localize('com_ui_error');
 
       if (error && typeof error === 'object' && 'response' in error) {
@@ -252,6 +294,7 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
         status: 'error',
       });
     } finally {
+      inFlight.current = false;
       setIsSubmitting(false);
     }
   });
@@ -296,8 +339,12 @@ export function useMCPServerForm({ server, onSuccess, onClose }: UseMCPServerFor
   return {
     methods,
     isEditMode,
+    /** Whether every field the form always asks for holds something. */
+    filled,
     isSubmitting,
     isDeleting,
+    failed,
+    dismissFailed: () => setFailed(false),
     onSubmit,
     handleDelete,
     resetForm,

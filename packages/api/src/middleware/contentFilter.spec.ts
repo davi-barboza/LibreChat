@@ -12,8 +12,8 @@ import {
   ContentTraversalLimitError,
   getContentTraversalFragments,
 } from '../protection/adapters/nested';
-import { extractAssistantContent, extractPresetContent } from '../protection/adapters/submissions';
 import { ContentFilterInputTooLargeError, UninspectableFileError } from '../protection/files';
+import { extractPresetContent } from '../protection/adapters/submissions';
 
 jest.mock('@librechat/data-schemas', () => ({
   logger: { warn: jest.fn(), error: jest.fn(), info: jest.fn(), debug: jest.fn() },
@@ -169,9 +169,10 @@ describe('contentFilter middleware', () => {
     expect(captured.status).toBe(400);
     expect(captured.body).toEqual({
       error: 'content_filter_block',
-      message: 'Submitted content contains a organization token. Remove it and try again.',
+      message: 'Submitted content contains an organization token. Remove it and try again.',
       source: 'prompt',
       field: 'instructions',
+      label: 'organization token',
     });
     expect(JSON.stringify(captured.body)).not.toContain(secret);
     expect(captured.body).not.toHaveProperty('detectorId');
@@ -195,9 +196,31 @@ describe('contentFilter middleware', () => {
       message: 'Submitted content contains a protected value. Remove it and try again.',
       source: 'tool_argument',
       field: 'arguments',
+      label: 'protected value',
     });
     expect(JSON.stringify(response)).not.toContain('ORG-SECRET');
     expect(JSON.stringify(response)).not.toContain('private-rule');
+  });
+
+  it('names the built-in pattern that a refusal found', () => {
+    const response = contentFilterBlockResponse({
+      detectorId: 'pii-pattern',
+      ruleId: 'payment_card',
+      label: 'payment card number',
+      source: 'message',
+      field: 'text',
+      provenance: 'user',
+      fragmentId: 'message.text',
+      fragmentPath: '/text',
+    });
+
+    expect(response).toEqual({
+      error: 'content_filter_block',
+      message: 'Submitted content contains a payment card number. Remove it and try again.',
+      source: 'message',
+      field: 'text',
+      rule: 'payment_card',
+    });
   });
 
   it.each([
@@ -594,6 +617,7 @@ describe('contentFilter middleware', () => {
         message: 'Submitted content contains a private file value. Remove it and try again.',
         source: 'file',
         field: 'extracted_text',
+        label: 'private file value',
       },
     });
     expect(JSON.stringify(captured.body)).not.toContain(secret);
@@ -633,51 +657,6 @@ describe('contentFilter middleware', () => {
       error: 'content_filter_block',
       source: 'prompt',
       field: 'instructions',
-    });
-  });
-
-  it('still blocks later assistant tools when unrelated model traversal is exhausted', () => {
-    const filters: FiltersConfig = {
-      agentInstructions: {
-        pii: {
-          fields: ['description'],
-          starterPatterns: [],
-          customPatterns: [
-            {
-              id: 'private',
-              label: 'private value',
-              regex: 'PRIVATE-[A-Z]+',
-            },
-          ],
-        },
-      },
-    };
-    const extract = jest.fn<Iterable<TextContentFragment>, [Request]>((req) =>
-      extractAssistantContent(req.body),
-    );
-
-    const { captured, next } = runMiddleware({
-      filters,
-      body: {
-        options: { provider_option: nestedValue(30) },
-        tools: [
-          {
-            type: 'function',
-            function: {
-              name: 'submit_record',
-              description: 'Previously submitted PRIVATE-TOOL',
-            },
-          },
-        ],
-      },
-      extract,
-    });
-
-    expect(next).not.toHaveBeenCalled();
-    expect(captured.body).toMatchObject({
-      error: 'content_filter_block',
-      source: 'agent_instruction',
-      field: 'description',
     });
   });
 

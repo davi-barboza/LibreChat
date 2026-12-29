@@ -1,10 +1,90 @@
+import { tenantStorage } from '@librechat/data-schemas';
 import {
   completeMCPAuthorizationWithTokenWaiters,
+  createMCPCredentialsChanging,
+  createMCPOAuthCredentialsChanging,
   finalizeMCPAuthorizationMutation,
   persistMCPAuthorizationTransaction,
 } from './authorization';
 
 const scope = { userId: 'user-1', serverName: 'server-1' };
+
+describe('createMCPOAuthCredentialsChanging', () => {
+  it('prepares the durable intent before publication and clears it after a retried generation update', async () => {
+    const manager = { clearCatalogRecoveryState: jest.fn() };
+    const persistPublicationRetry = jest.fn().mockResolvedValue('intent-v1');
+    const clearPublicationRetry = jest.fn().mockResolvedValue(undefined);
+    const invalidateRecoveryGeneration = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('transient store failure'))
+      .mockResolvedValueOnce('generation-v2');
+    const changing = createMCPOAuthCredentialsChanging(manager, {
+      invalidateRecoveryGeneration,
+      persistPublicationRetry,
+      clearPublicationRetry,
+      retryDelaysMs: [0, 0],
+      attemptTimeoutMs: 1000,
+    });
+
+    const publish = await changing(scope);
+    expect(persistPublicationRetry).toHaveBeenCalledWith(scope);
+    expect(invalidateRecoveryGeneration).not.toHaveBeenCalled();
+    expect(clearPublicationRetry).not.toHaveBeenCalled();
+    expect(manager.clearCatalogRecoveryState).not.toHaveBeenCalled();
+
+    await expect(publish()).resolves.toBe('generation-v2');
+    expect(invalidateRecoveryGeneration.mock.calls).toEqual([[scope], [scope]]);
+    expect(persistPublicationRetry).toHaveBeenCalledTimes(1);
+    expect(clearPublicationRetry).toHaveBeenCalledWith(scope, 'intent-v1');
+    expect(manager.clearCatalogRecoveryState).toHaveBeenCalledWith(scope.userId, scope.serverName);
+    expect(invalidateRecoveryGeneration.mock.invocationCallOrder[1]).toBeLessThan(
+      clearPublicationRetry.mock.invocationCallOrder[0],
+    );
+  });
+});
+
+describe('createMCPCredentialsChanging', () => {
+  const publication = () => ({
+    invalidateRecoveryGeneration: jest.fn().mockResolvedValue('generation-v2'),
+    persistPublicationRetry: jest.fn().mockResolvedValue('intent-v1'),
+    clearPublicationRetry: jest.fn().mockResolvedValue(undefined),
+  });
+
+  it("follows the retry settings of the sign-in's person when the change begins", async () => {
+    const deps = publication();
+    deps.invalidateRecoveryGeneration.mockRejectedValueOnce(new Error('transient store failure'));
+    const manager = { clearCatalogRecoveryState: jest.fn() };
+    const catalogRecovery = { authorizationFenceRetryMs: [0, 0], authorizationFenceTimeoutMs: 750 };
+    const getAppConfig = jest.fn().mockResolvedValue({ mcpSettings: { catalogRecovery } });
+    const changing = createMCPCredentialsChanging({
+      ...deps,
+      getAppConfig,
+      getManager: () => manager,
+    });
+    expect(getAppConfig).not.toHaveBeenCalled();
+
+    const publish = await tenantStorage.run({ tenantId: 'tenant-a' }, () => changing(scope));
+    expect(getAppConfig).toHaveBeenCalledWith({ tenantId: 'tenant-a', userId: 'user-1' });
+    expect(deps.persistPublicationRetry).toHaveBeenCalledWith(scope);
+    await expect(publish()).resolves.toBe('generation-v2');
+    expect(deps.invalidateRecoveryGeneration).toHaveBeenCalledTimes(2);
+    expect(manager.clearCatalogRecoveryState).toHaveBeenCalledWith(scope.userId, scope.serverName);
+  });
+
+  it('works before there is a manager, and changes nothing when the settings cannot be read', async () => {
+    const deps = publication();
+    const getAppConfig = jest.fn().mockResolvedValue({});
+    const changing = createMCPCredentialsChanging({
+      ...deps,
+      getAppConfig,
+      getManager: () => null,
+    });
+    await expect((await changing(scope))()).resolves.toBe('generation-v2');
+    getAppConfig.mockRejectedValue(new Error('down'));
+    await expect(changing(scope)).rejects.toThrow('down');
+    expect(deps.persistPublicationRetry).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('completeMCPAuthorizationWithTokenWaiters', () => {
   it('removes stale results and wakes pending waiters only after guarded completion', async () => {

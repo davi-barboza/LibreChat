@@ -36,8 +36,6 @@ async function settledBox(locator: Locator): Promise<Box> {
 async function openSkillsPicker(page: Page): Promise<Locator> {
   const form = await openAgentBuilder(page);
   await form.getByRole('radio', { name: 'Selected', exact: true }).click();
-  /** With nothing selected the only trigger is the dashed empty-state card, and
-   *  its accessible name carries the hint line as well as the label. */
   const addSkill = form.getByRole('button', { name: /Add skill/ }).first();
   await expect(addSkill).toBeVisible();
   await addSkill.click();
@@ -55,7 +53,7 @@ function headerParts(dialog: Locator) {
       .locator('..')
       .locator('..'),
     view: dialog.getByRole('radiogroup', { name: 'Filter skills', exact: true }),
-    create: dialog.getByRole('button', { name: 'Create Skill', exact: true }),
+    create: dialog.getByRole('button', { name: 'Create skill', exact: true }),
     filter: dialog.getByRole('textbox', { name: 'Search skills', exact: true }),
   };
 }

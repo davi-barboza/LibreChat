@@ -1,16 +1,28 @@
 import {
   CacheKeys,
+  Permissions,
+  PrincipalType,
   SystemRoles,
+  isShareScopeType,
   roleDefaults,
   permissionsSchema,
+  DEFAULT_ROLE_RENAME_LEASE_TTL_MS,
   removeNullishValues,
 } from 'librechat-data-provider';
-import type { FilterQuery, Model } from 'mongoose';
-import type { CacheStore, IRole, IUser } from '~/types';
+import type { AnyBulkWriteOperation, QueryFilter, Model } from 'mongoose';
+import type { CacheStore, IRole, IUser, RoleRenameJournal } from '~/types';
 import { scopedCacheKey, getTenantId, runAsSystem, SYSTEM_TENANT_ID } from '~/config/tenantContext';
 import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
+import { createSeedIndexGate, isDuplicateKeyError } from '~/utils/seed';
+import { BASE_CONFIG_PRINCIPAL_ID } from '~/admin/capabilities';
+import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { evictAuthUserDocsForUsers } from '~/utils/eviction';
+import { createSystemGrantMethods } from './systemGrant';
+import { createAclEntryMethods } from './aclEntry';
+import { isConfigMoveRefused } from '~/app/store';
+import { createConfigMethods } from './config';
 import { escapeRegExp } from '~/utils/string';
+import { settleWrites } from '~/utils/writes';
 import logger from '~/config/winston';
 
 const systemRoleValues = new Set<string>(Object.values(SystemRoles));
@@ -26,8 +38,14 @@ function isSystemRoleName(name: string): boolean {
  * - `deleted_elsewhere`: the targeted role vanished while (or after) its members were moved.
  * - `delete_failed`: every member was moved, then the role delete rejected; it may still have
  *   committed (its acknowledgement lost), which only a fresh read can tell.
+ * - `late_reassignment_failed`: the role was deleted, then not every account assigned to it
+ *   while it was deleted could be moved; such an account may still hold the role's name.
  */
-export type RoleDeletionFailure = 'reassignment_failed' | 'deleted_elsewhere' | 'delete_failed';
+export type RoleDeletionFailure =
+  | 'reassignment_failed'
+  | 'deleted_elsewhere'
+  | 'delete_failed'
+  | 'late_reassignment_failed';
 
 /** A role deletion that failed part way. Carries the accounts it already moved to USER, which
  * stay moved and must still be audited, whatever happened to the role. */
@@ -79,6 +97,7 @@ const REASSIGN_NONCE_PATH = '_roleReassignment';
 export interface RoleDeps {
   /** Returns a cache store for the given key. Injected from getLogStores. */
   getCache?: (key: string) => CacheStore | undefined;
+  invalidateRecoveredRole?: (tenantId?: string) => Promise<void>;
 }
 
 export function createRoleMethods(
@@ -93,6 +112,7 @@ export function createRoleMethods(
   initializeRoles: () => Promise<void>;
   getRoleByName: (roleName: string, fieldsToSelect?: string | string[] | null) => Promise<IRole>;
   getPartitionRole: (roleName: string) => Promise<IRole | null>;
+  getRoleForDeletion: (roleName: string) => Promise<IRole | null>;
   findRolesByNames: (
     roleNames: string[],
     fieldsToSelect?: string | string[] | null,
@@ -100,16 +120,48 @@ export function createRoleMethods(
   updateRoleByName: (
     roleName: string,
     updates: Partial<IRole>,
-    options?: { id?: string },
+    options?: { id?: string; renameToken?: string },
   ) => Promise<IRole>;
+  setRolePermissions: (
+    roleName: string,
+    permissionType: string,
+    flags: Record<string, boolean>,
+    options?: {
+      id?: string;
+      seed?: Record<string, boolean>;
+      expected?: Record<string, boolean | null>;
+    },
+  ) => Promise<IRole | null>;
+  markRoleMigration: (
+    roleName: string,
+    migration: string,
+    options?: { id?: string; expected?: Record<string, Record<string, boolean>> },
+  ) => Promise<boolean>;
   updateAccessPermissions: (
     roleName: string,
     permissionsUpdate: Record<string, Record<string, boolean>>,
     roleData?: IRole,
   ) => Promise<void>;
   createRoleByName: (roleData: Partial<IRole>) => Promise<IRole>;
-  deleteRoleByName: (roleName: string, options?: { id?: string }) => Promise<RoleDeletion | null>;
+  deleteRoleByName: (
+    roleName: string,
+    options?: { id?: string; prepared?: boolean },
+  ) => Promise<RoleDeletion | null>;
   updateUsersByRole: (oldRole: string, newRole: string) => Promise<void>;
+  reserveRoleRename: (
+    from: string,
+    to: string,
+    id?: string,
+    ttlMs?: number,
+  ) => Promise<string | null>;
+  prepareRoleMembers: (token: string) => Promise<void>;
+  prepareRoleRename: (token: string) => Promise<RoleRenameJournal>;
+  confirmRoleProfile: (token: string) => Promise<void>;
+  settleRoleRename: (
+    token: string,
+    confirmed?: boolean,
+    ttlMs?: number,
+  ) => Promise<void | 'cache-eviction-pending'>;
   findUserIdsByRole: (roleName: string) => Promise<string[]>;
   updateUsersRoleByIds: (
     userIds: string[],
@@ -122,6 +174,32 @@ export function createRoleMethods(
   ) => Promise<IUser[]>;
   countUsersByRole: (roleName: string) => Promise<number>;
 } {
+  const { ensureSeedIndexes: ensureRoleSeedIndexes, ensureIndexes: ensureRoleIndexes } =
+    createSeedIndexGate({
+      model: () => mongoose.models.Role,
+      uniqueKeys: { name: 1, tenantId: 1 },
+      duplicateKey: (doc) => [doc.name ?? null, doc.tenantId ?? null],
+      describeGroup: (doc) => `role "${String(doc.name ?? '')}"`,
+      hasExistingDefaults: async () => {
+        const Role = mongoose.models.Role;
+        const partition = tenantPartitionFilter('initializeRoles');
+        const found = await Role.find(
+          { name: { $in: [SystemRoles.ADMIN, SystemRoles.USER] }, ...partition },
+          { name: 1 },
+        )
+          .read('primary')
+          .lean<{ name: string }[]>();
+        const names = new Set(found.map((doc) => doc.name));
+        return names.has(SystemRoles.ADMIN) && names.has(SystemRoles.USER);
+      },
+    });
+
+  /** The index uses one key per partition and name, including legacy platform partitions. */
+  function reservationKey(name: string): string {
+    const tenant = getTenantId();
+    return JSON.stringify([tenant && tenant !== SYSTEM_TENANT_ID ? tenant : null, name]);
+  }
+
   /**
    * The users holding `roleName` in the caller's tenant partition (`tenantPartitionFilter`): the
    * active tenant's, or outside a tenant only platform-level ones. Role names are reused across
@@ -130,7 +208,7 @@ export function createRoleMethods(
    * tenant's own role of that name; the role reads and writes by name below keep to the same
    * partition for the same reason.
    */
-  function roleMembersFilter(roleName: string, operation: string): FilterQuery<IUser> {
+  function roleMembersFilter(roleName: string, operation: string): QueryFilter<IUser> {
     return { role: roleName, ...tenantPartitionFilter(operation) };
   }
 
@@ -142,7 +220,7 @@ export function createRoleMethods(
     roleName: string,
     operation: string,
     id?: string,
-  ): FilterQuery<IRole> {
+  ): QueryFilter<IRole> {
     return id
       ? { name: roleName, _id: id }
       : { name: roleName, ...tenantPartitionFilter(operation) };
@@ -150,74 +228,131 @@ export function createRoleMethods(
 
   /**
    * Initialize platform default roles, never tenant copies, regardless of caller context.
-   * Creates the default roles (ADMIN, USER) if they don't exist in the database.
-   * Updates existing roles with new permission types if they're missing.
+   * Ensures the unique `{ name, tenantId }` index is built before writing, creates missing
+   * default roles (ADMIN, USER) idempotently, and backfills only missing fields on existing
+   * roles so admin edits are never overwritten.
    */
   async function initializeRoles(): Promise<void> {
     return runAsSystem(async () => {
+      await ensureRoleSeedIndexes();
       const Role = mongoose.models.Role;
 
-      for (const roleName of [SystemRoles.ADMIN, SystemRoles.USER]) {
-        // Strict mode hides off-schema SHARED_GLOBAL and won't $unset it on save; migrate it via the raw driver.
-        const filter = roleDocumentFilter(roleName, 'initializeRoles');
-        // eslint-disable-next-line no-restricted-syntax -- Platform-only filter; raw read exposes the off-schema field.
-        const legacyDoc = await Role.collection.findOne(filter);
-        if (legacyDoc?.permissions) {
-          const set: Record<string, unknown> = {};
-          const unset: Record<string, ''> = {};
-          for (const permType of ['PROMPTS', 'AGENTS']) {
-            const block = legacyDoc.permissions[permType];
-            if (block && 'SHARED_GLOBAL' in block) {
-              if (!('SHARE' in block)) {
-                set[`permissions.${permType}.SHARE`] = block.SHARED_GLOBAL;
+      await Promise.all(
+        [SystemRoles.ADMIN, SystemRoles.USER].map(async (roleName) => {
+          // Strict mode hides off-schema SHARED_GLOBAL and won't $unset it on save; migrate it via the raw driver.
+          const filter = { name: roleName, ...tenantPartitionFilter('initializeRoles') };
+          // eslint-disable-next-line no-restricted-syntax -- Platform-only filter; raw read exposes the off-schema field.
+          const legacyDoc = await Role.collection.findOne(filter);
+          if (legacyDoc?.permissions) {
+            const set: Record<string, unknown> = {};
+            const unset: Record<string, ''> = {};
+            for (const permType of ['PROMPTS', 'AGENTS']) {
+              const block = legacyDoc.permissions[permType];
+              if (block && 'SHARED_GLOBAL' in block) {
+                if (!('SHARE' in block)) {
+                  set[`permissions.${permType}.SHARE`] = block.SHARED_GLOBAL;
+                }
+                unset[`permissions.${permType}.SHARED_GLOBAL`] = '';
               }
-              unset[`permissions.${permType}.SHARED_GLOBAL`] = '';
+            }
+            if (Object.keys(unset).length) {
+              const update: Record<string, unknown> = { $unset: unset };
+              if (Object.keys(set).length) {
+                update.$set = set;
+              }
+              // eslint-disable-next-line no-restricted-syntax -- Platform-only filter; raw $unset drops the off-schema field.
+              await Role.collection.updateOne({ ...filter, _id: legacyDoc._id }, update);
             }
           }
-          if (Object.keys(unset).length) {
-            const update: Record<string, unknown> = { $unset: unset };
-            if (Object.keys(set).length) {
-              update.$set = set;
-            }
-            // eslint-disable-next-line no-restricted-syntax -- Platform-only filter; raw $unset drops the off-schema field.
-            await Role.collection.updateOne({ ...filter, _id: legacyDoc._id }, update);
-          }
-        }
-        let role = await Role.findOne(filter);
-        const defaultPerms = roleDefaults[roleName].permissions;
 
-        if (!role) {
-          role = new Role({ ...roleDefaults[roleName], description: '' });
-        } else {
-          if (role.description == null) {
-            role.description = '';
+          let role = await Role.findOne(filter).read('primary').lean<IRole>();
+          const defaultPerms = roleDefaults[roleName].permissions;
+
+          if (!role) {
+            try {
+              await new Role({ ...roleDefaults[roleName], description: '' }).save();
+              return;
+            } catch (error) {
+              if (!isDuplicateKeyError(error)) {
+                throw error;
+              }
+              role = await Role.findOne(filter).read('primary').lean<IRole>();
+              if (!role) {
+                throw error;
+              }
+            }
           }
-          const permissions = role.toObject()?.permissions ?? {};
-          role.permissions = role.permissions || {};
+
+          const ops: AnyBulkWriteOperation[] = [];
+          if (role.description == null) {
+            ops.push({
+              updateOne: {
+                filter: { _id: role._id, description: null },
+                update: { $set: { description: '' } },
+              },
+            });
+          }
+
+          if (role.permissions === null) {
+            await Role.updateOne(
+              { _id: role._id, permissions: { $eq: null, $exists: true } },
+              { $set: { permissions: {} } },
+            );
+          }
+
+          const permissions = (role.permissions ?? {}) as Record<
+            string,
+            Record<string, unknown> | null | undefined
+          >;
           for (const permType of Object.keys(defaultPerms)) {
             const defaultBlock = defaultPerms[permType as keyof typeof defaultPerms] as Record<
               string,
               unknown
             >;
-            const existingBlock = permissions[permType] as
-              | Record<string, unknown>
-              | null
-              | undefined;
+            const existingBlock = permissions[permType];
             if (existingBlock == null) {
-              role.permissions[permType] = defaultBlock;
+              ops.push({
+                updateOne: {
+                  filter: { _id: role._id, [`permissions.${permType}`]: null },
+                  update: { $set: { [`permissions.${permType}`]: defaultBlock } },
+                },
+              });
               continue;
             }
-            const mergedBlock: Record<string, unknown> = { ...existingBlock };
+            const shareInherited =
+              isShareScopeType(permType) &&
+              existingBlock[Permissions.SHARE_GROUPS] == null &&
+              existingBlock[Permissions.SHARE] != null;
+            if (shareInherited) {
+              const path = `permissions.${permType}.${Permissions.SHARE_GROUPS}`;
+              ops.push({
+                updateOne: {
+                  filter: { _id: role._id, [path]: null },
+                  update: { $set: { [path]: existingBlock[Permissions.SHARE] } },
+                },
+              });
+            }
             for (const field of Object.keys(defaultBlock)) {
-              if (mergedBlock[field] == null) {
-                mergedBlock[field] = defaultBlock[field];
+              if (shareInherited && field === Permissions.SHARE_GROUPS) {
+                continue;
+              }
+              if (existingBlock[field] == null) {
+                const path = `permissions.${permType}.${field}`;
+                ops.push({
+                  updateOne: {
+                    filter: { _id: role._id, [path]: null },
+                    update: { $set: { [path]: defaultBlock[field] } },
+                  },
+                });
               }
             }
-            role.permissions[permType] = mergedBlock;
           }
-        }
-        await role.save();
-      }
+
+          if (ops.length > 0) {
+            await tenantSafeBulkWrite(Role, ops, { ordered: false });
+          }
+        }),
+      );
     });
   }
 
@@ -252,14 +387,18 @@ export function createRoleMethods(
    * the platform-level one, never a tenant's role of the same name, which the tenant plugin
    * would not filter out there. The cache key carries the same partition (`scopedCacheKey`).
    * If the role doesn't exist there and the name is a system defined role, it is created there.
+   * Only a whole role is ever cached, since every caller shares that entry: with `fieldsToSelect`
+   * the cache is neither read nor filled.
    */
   async function getRoleByName(
     roleName: string,
     fieldsToSelect: string | string[] | null = null,
   ): Promise<IRole> {
-    const cache = deps.getCache?.(CacheKeys.ROLES);
+    const store = deps.getCache?.(CacheKeys.ROLES);
+    const cache = store?.snapshot ? await store.snapshot() : store;
+    const whole = !fieldsToSelect;
     try {
-      if (cache) {
+      if (cache && whole) {
         const cachedRole = await cache.get(scopedCacheKey(roleName));
         if (cachedRole) {
           return cachedRole as IRole;
@@ -267,19 +406,45 @@ export function createRoleMethods(
       }
       const Role = mongoose.models.Role;
       let query = Role.findOne(roleDocumentFilter(roleName, 'getRoleByName'));
+      if (cache?.primaryReads) {
+        query = query.read('primary');
+      }
       if (fieldsToSelect) {
         query = query.select(fieldsToSelect);
       }
       const role = await query.lean().exec();
 
       if (!role && systemRoleValues.has(roleName)) {
-        const newRole = await new Role(roleDefaults[roleName as keyof typeof roleDefaults]).save();
-        if (cache) {
-          await cache.set(scopedCacheKey(roleName), newRole);
+        await ensureRoleIndexes();
+        try {
+          const newRole = await new Role(
+            roleDefaults[roleName as keyof typeof roleDefaults],
+          ).save();
+          if (cache) {
+            await cache.set(scopedCacheKey(roleName), newRole.toObject());
+          }
+          return newRole.toObject() as IRole;
+        } catch (createError) {
+          if (!isDuplicateKeyError(createError)) {
+            throw createError;
+          }
+          let retryQuery = Role.findOne(roleDocumentFilter(roleName, 'getRoleByName')).read(
+            'primary',
+          );
+          if (fieldsToSelect) {
+            retryQuery = retryQuery.select(fieldsToSelect);
+          }
+          const existing = await retryQuery.lean().exec();
+          if (!existing) {
+            throw createError;
+          }
+          if (cache && whole) {
+            await cache.set(scopedCacheKey(roleName), existing);
+          }
+          return existing as unknown as IRole;
         }
-        return newRole.toObject() as IRole;
       }
-      if (cache) {
+      if (cache && whole) {
         await cache.set(scopedCacheKey(roleName), role);
       }
       return role as unknown as IRole;
@@ -292,12 +457,14 @@ export function createRoleMethods(
    * The role named exactly `roleName` in the caller's tenant partition (`tenantPartitionFilter`),
    * as the admin roles API addresses it: never a tenant's role of the same name outside that
    * tenant. A system role with no document there is created there, as {@link getRoleByName}
-   * creates it. Reads no cache, so an admin read never returns another partition's cached role.
+   * creates it. Reads no cache, so an admin read never returns another partition's cached role,
+   * and reads the primary, so a read after a write returns what the write committed.
    */
   async function getPartitionRole(roleName: string): Promise<IRole | null> {
     const Role = mongoose.models.Role as Model<IRole>;
     const read = () =>
       Role.findOne(roleDocumentFilter(roleName, 'getPartitionRole'))
+        .read('primary')
         .select('-__v')
         .lean<IRole>()
         .exec();
@@ -305,11 +472,12 @@ export function createRoleMethods(
     if (role || !systemRoleValues.has(roleName)) {
       return role;
     }
+    await ensureRoleIndexes();
     try {
       const created = await new Role(roleDefaults[roleName as keyof typeof roleDefaults]).save();
       return created.toObject() as IRole;
     } catch (error) {
-      if (error && typeof error === 'object' && 'code' in error && error.code === 11000) {
+      if (isDuplicateKeyError(error)) {
         return read();
       }
       throw error;
@@ -375,27 +543,49 @@ export function createRoleMethods(
   async function updateRoleByName(
     roleName: string,
     updates: Partial<IRole>,
-    options?: { id?: string },
+    options?: { id?: string; renameToken?: string },
   ): Promise<IRole> {
     const cache = deps.getCache?.(CacheKeys.ROLES);
     try {
       const Role = mongoose.models.Role;
+      const filter = roleDocumentFilter(roleName, 'updateRoleByName', options?.id);
+      let values: Record<string, unknown> = { ...updates };
+      if (options?.renameToken) {
+        filter['rename.token'] = options.renameToken;
+        filter['rename.owner'] = null;
+        values['rename.pending'] = true;
+        if (updates.description !== undefined) {
+          values['rename.updatedDescription'] = updates.description;
+        }
+      } else if (updates.name && updates.name !== roleName) {
+        filter.rename = null;
+        values = { ...updates, names: [reservationKey(updates.name)] };
+      }
       const role = await Role.findOneAndUpdate(
-        roleDocumentFilter(roleName, 'updateRoleByName', options?.id),
-        { $set: updates },
-        { new: true },
+        filter,
+        { $set: values },
+        { returnDocument: 'after' },
       )
         .select('-__v')
         .lean()
         .exec();
       if (cache) {
-        if (updates.name && updates.name !== roleName) {
-          await Promise.all([
-            cache.set(scopedCacheKey(roleName), null),
-            cache.set(scopedCacheKey(updates.name), role),
-          ]);
-        } else {
-          await cache.set(scopedCacheKey(roleName), role);
+        try {
+          if (updates.name && updates.name !== roleName) {
+            await Promise.all([
+              cache.set(scopedCacheKey(roleName), null),
+              cache.set(scopedCacheKey(updates.name), role),
+            ]);
+          } else {
+            await cache.set(scopedCacheKey(roleName), role);
+          }
+        } catch (error) {
+          if (!options?.renameToken || !role) {
+            throw error;
+          }
+          // The rename journal has already committed. Let its caller finish
+          // moving dependents and attempt invalidation again during settlement.
+          logger.warn('[Role Cache] Invalidation failed after committing a pending role rename');
         }
       }
       return role as unknown as IRole;
@@ -412,6 +602,97 @@ export function createRoleMethods(
       updateError.cause = error;
       throw updateError;
     }
+  }
+
+  /**
+   * Sets the given flags of one permission type on the role named `roleName`, as
+   * {@link updateRoleByName} matches it, each flag by its own path: a concurrent write to another
+   * permission type or flag of the same role is kept. `options.seed` (a type's legacy flags) is
+   * written as the type's permissions only while the role has none for it, before the flags, so
+   * concurrent seeds never undo each other's flags. Invalidates the cached role. Returns the
+   * updated role, or `null` when no role matches.
+   */
+  async function setRolePermissions(
+    roleName: string,
+    permissionType: string,
+    flags: Record<string, boolean>,
+    options?: {
+      id?: string;
+      seed?: Record<string, boolean>;
+      expected?: Record<string, boolean | null>;
+    },
+  ): Promise<IRole | null> {
+    const set: Record<string, boolean> = {};
+    for (const [flag, value] of Object.entries(flags)) {
+      set[`permissions.${permissionType}.${flag}`] = value;
+    }
+    const Role = mongoose.models.Role;
+    const filter: QueryFilter<IRole> = {
+      ...roleDocumentFilter(roleName, 'setRolePermissions', options?.id),
+    };
+    /**
+     * Writes only while these `<type>.<flag>` paths still hold what the caller read (`null`:
+     * absent), wherever the role stores the type: under `permissions`, or at the legacy top level.
+     */
+    const guards = Object.entries(options?.expected ?? {}).map(([field, value]) => {
+      const type = field.split('.')[0];
+      const held = value === null ? { $exists: false } : value;
+      return {
+        $or: [
+          { [`permissions.${type}`]: { $exists: true }, [`permissions.${field}`]: held },
+          { [`permissions.${type}`]: { $exists: false }, [field]: held },
+        ],
+      };
+    });
+    if (guards.length) {
+      filter.$and = guards;
+    }
+    const path = `permissions.${permissionType}`;
+    if (options?.seed) {
+      await Role.updateOne(
+        { ...filter, [path]: { $exists: false } },
+        { $set: { [path]: options.seed } },
+      );
+    }
+    const query = Object.keys(set).length
+      ? Role.findOneAndUpdate(filter, { $set: set }, { returnDocument: 'after' })
+      : Role.findOne(filter);
+    const role = await query.select('-__v').lean<IRole>().exec();
+    const cache = deps.getCache?.(CacheKeys.ROLES);
+    if (cache) {
+      /** Invalidate rather than publish: a slower concurrent write would cache a stale role. */
+      await cache.set(scopedCacheKey(roleName), null);
+    }
+    return role;
+  }
+
+  /**
+   * Records on the role named `roleName`, as {@link updateRoleByName} matches it, that the
+   * one-time `migration` has been applied, so later starts skip it. With `options.expected`, the
+   * marker is recorded only while the stored flags hold those values: a correction whose write
+   * did not land stays unmarked and runs again on the next start. Invalidates the cached role.
+   * Returns whether a role matched, that is whether the role now carries the marker.
+   */
+  async function markRoleMigration(
+    roleName: string,
+    migration: string,
+    options?: { id?: string; expected?: Record<string, Record<string, boolean>> },
+  ): Promise<boolean> {
+    const filter: Record<string, unknown> = {
+      ...roleDocumentFilter(roleName, 'markRoleMigration', options?.id),
+    };
+    for (const [permissionType, flags] of Object.entries(options?.expected ?? {})) {
+      for (const [flag, value] of Object.entries(flags)) {
+        filter[`permissions.${permissionType}.${flag}`] = value;
+      }
+    }
+    const Role = mongoose.models.Role;
+    const result = await Role.updateOne(filter, { $addToSet: { migrations: migration } });
+    const cache = deps.getCache?.(CacheKeys.ROLES);
+    if (cache) {
+      await cache.set(scopedCacheKey(roleName), null);
+    }
+    return result.matchedCount > 0;
   }
 
   /**
@@ -496,7 +777,8 @@ export function createRoleMethods(
       }
 
       for (const [permissionType, permissions] of Object.entries(updates)) {
-        const currentTypePermissions = currentPermissions[permissionType] || {};
+        /** Start from the migrated block, so a type moved up from the legacy top level keeps its flags. */
+        const currentTypePermissions = updatedPermissions[permissionType] || {};
         updatedPermissions[permissionType] = { ...currentTypePermissions };
 
         for (const [permission, value] of Object.entries(permissions)) {
@@ -589,13 +871,24 @@ export function createRoleMethods(
       throw new RoleConflictError(`Cannot create role with reserved system name: ${name}`);
     }
     const Role = mongoose.models.Role;
-    const existing = await Role.findOne(roleDocumentFilter(trimmed, 'createRoleByName')).lean();
+    await ensureRoleIndexes();
+    await recoverRoleRename(trimmed);
+    const existing = await Role.findOne({
+      $and: [
+        tenantPartitionFilter('createRoleByName'),
+        { $or: [{ name: trimmed }, { names: reservationKey(trimmed) }] },
+      ],
+    }).lean();
     if (existing) {
       throw new RoleConflictError(`Role "${trimmed}" already exists`);
     }
     let role;
     try {
-      role = await new Role({ ...roleData, name: trimmed }).save();
+      role = await new Role({
+        ...roleData,
+        name: trimmed,
+        names: [reservationKey(trimmed)],
+      }).save();
     } catch (err) {
       /**
        * The compound unique index `{ name: 1, tenantId: 1 }` on the role schema
@@ -608,33 +901,19 @@ export function createRoleMethods(
       }
       throw err;
     }
+    const created = role.toObject() as IRole;
+    delete created.names;
     try {
       const cache = deps.getCache?.(CacheKeys.ROLES);
       if (cache) {
-        await cache.set(scopedCacheKey(role.name), role.toObject());
+        await cache.set(scopedCacheKey(role.name), created);
       }
     } catch (cacheError) {
       logger.error(`[createRoleByName] cache set failed for "${role.name}":`, cacheError);
     }
-    return role.toObject() as IRole;
+    return created;
   }
 
-  /**
-   * Guards against deleting system roles. Reassigns affected users back to USER. Only the role
-   * of the caller's tenant partition and its members there are touched
-   * (`tenantPartitionFilter`).
-   *
-   * No existence pre-check is performed: for a nonexistent role the `updateMany`
-   * is a harmless no-op and `findOneAndDelete` returns null. This makes the
-   * function idempotent — a retry after a partial failure will still clean up
-   * orphaned user references and cache entries.
-   *
-   * Without a MongoDB transaction the two writes are non-atomic — if the delete
-   * fails after the reassignment, users will already have been moved to USER
-   * while the role document still exists. Recovery requires the caller to retry
-   * the delete call, which will succeed since the `updateMany` is a no-op on
-   * the second pass.
-   */
   /**
    * Moves the members of `roleName` in the caller's partition to USER and returns the ids of
    * exactly the accounts it changed. Each batch is one write, conditional on the account still
@@ -659,22 +938,27 @@ export function createRoleMethods(
     let reason: RoleDeletionFailure = 'reassignment_failed';
     try {
       for (let pass = 0; ; pass++) {
-        const ids = (await User.find(members).select('_id').lean()).map((u) => u._id.toString());
-        if (ids.length === 0) {
+        const assignments = (await User.find(members).select({ _id: 1, roleToken: 1 }).lean()).map(
+          (user) => ({
+            _id: user._id.toString(),
+            roleToken: user.roleToken ?? null,
+          }),
+        );
+        if (assignments.length === 0) {
           return [...reassigned];
         }
         if (pass === MAX_REASSIGN_PASSES) {
           throw new Error(`members still joining "${roleName}" after every pass`);
         }
-        for (let i = 0; i < ids.length; i += REASSIGN_BATCH_SIZE) {
+        for (let i = 0; i < assignments.length; i += REASSIGN_BATCH_SIZE) {
           /** Members are matched by name, so every write first confirms the name still holds
            * the targeted role: never the members of a role recreated under it mid-delete. */
           if (!(await isStillTargeted())) {
             reason = 'deleted_elsewhere';
             throw new Error(`role "${roleName}" changed during its deletion`);
           }
-          const batch = ids.slice(i, i + REASSIGN_BATCH_SIZE);
-          written.push(...batch);
+          const batch = assignments.slice(i, i + REASSIGN_BATCH_SIZE);
+          written.push(...batch.map((user) => user._id));
           await reassignBatch(User, members, batch, reassigned);
         }
       }
@@ -693,12 +977,13 @@ export function createRoleMethods(
    */
   async function reassignBatch(
     User: Model<IUser>,
-    members: FilterQuery<IUser>,
-    batch: string[],
+    members: QueryFilter<IUser>,
+    assignments: { _id: string; roleToken: string | null }[],
     reassigned: Set<string>,
   ): Promise<void> {
     /** The tag is not a schema path, so every query naming it opts out of strict filtering. */
     const nonce = new mongoose.Types.ObjectId();
+    const batch = assignments.map((user) => user._id);
     const tagged = { _id: { $in: batch }, [REASSIGN_NONCE_PATH]: nonce };
     const readTagged = async () =>
       (await User.find(tagged, { _id: 1 }, { strictQuery: false }).lean()).map((u) =>
@@ -708,8 +993,11 @@ export function createRoleMethods(
     let keepTag = false;
     try {
       ({ modifiedCount } = await User.updateMany(
-        { ...members, _id: { $in: batch } },
-        { $set: { role: SystemRoles.USER }, $push: { [REASSIGN_NONCE_PATH]: nonce } },
+        { $and: [members, { $or: assignments }] },
+        {
+          $set: { role: SystemRoles.USER, roleToken: nonce.toString() },
+          $push: { [REASSIGN_NONCE_PATH]: nonce },
+        },
         { strict: false },
       ));
       if (modifiedCount === 0) {
@@ -750,9 +1038,47 @@ export function createRoleMethods(
     }
   }
 
+  /**
+   * After the role is deleted, moves to USER the accounts an assignment gave its name between
+   * the deletion's last member read and the delete, which no pass could see, and adds them to
+   * `moved`. An assignment that commits after this read finds the role gone when it reads the
+   * role back after its write, and undoes itself (`addRoleMember` and `writeIdpRoleChange` in
+   * `@librechat/api`), so no account keeps a name its partition no longer has. Holders of a role
+   * recreated under the name since are its members and stay. The deletion already committed, so
+   * a failure here throws `late_reassignment_failed` with every account moved so far.
+   */
+  async function withLateMembers(
+    roleName: string,
+    partitioned: QueryFilter<IRole>,
+    moved: string[],
+  ): Promise<string[]> {
+    const Role = mongoose.models.Role;
+    const nameIsFree = async () => (await Role.exists(partitioned)) == null;
+    try {
+      return [...new Set([...moved, ...(await reassignMembersToUser(roleName, nameIsFree))])];
+    } catch (error) {
+      if (!(error instanceof RoleDeletionError)) {
+        throw error;
+      }
+      const all = [...new Set([...moved, ...error.reassignedUserIds])];
+      /** `deleted_elsewhere` here means a role of the name exists again: nothing failed. */
+      if (error.reason === 'deleted_elsewhere') {
+        return all;
+      }
+      throw new RoleDeletionError('late_reassignment_failed', all, error.cause);
+    }
+  }
+
+  /**
+   * Deletes the role named `roleName` in the caller's tenant partition (`tenantPartitionFilter`),
+   * or with `options.id` only that role document, after moving its members there to USER, and
+   * resolves to the role with every account it moved; `null` when there was no such role.
+   * Without a transaction the moves and the delete are separate writes: a failure part way throws
+   * `RoleDeletionError` with the accounts already moved, and a retry moves only those still left.
+   */
   async function deleteRoleByName(
     roleName: string,
-    options?: { id?: string },
+    options?: { id?: string; prepared?: boolean },
   ): Promise<RoleDeletion | null> {
     if (isSystemRoleName(roleName)) {
       throw new Error(`Cannot delete system role: ${roleName}`);
@@ -768,17 +1094,33 @@ export function createRoleMethods(
       if (!target) {
         return null;
       }
-      const role = { ...partitioned, _id: target._id };
+      if (!options?.prepared) await recoverRoleRename(roleName);
+      const role = { ...partitioned, _id: target._id, rename: null };
+      if (await Role.exists({ ...partitioned, _id: target._id, rename: { $ne: null } })) {
+        throw new RoleConflictError(`Role "${roleName}" already exists`);
+      }
       const isStillTargeted = async () => (await Role.exists(role)) != null;
       const reassignedUserIds = await reassignMembersToUser(roleName, isStillTargeted);
       let deleted: IRole | null;
       try {
         deleted = await Role.findOneAndDelete(role).lean<IRole>();
       } catch (error) {
-        throw new RoleDeletionError('delete_failed', reassignedUserIds, error);
+        /** The delete may have committed with its acknowledgement lost: once the role is gone,
+         * the accounts assigned to it meanwhile are moved and reported too. */
+        const gone = await Role.exists(role).then(
+          (found) => found == null,
+          () => false,
+        );
+        const moved = gone
+          ? await withLateMembers(roleName, partitioned, reassignedUserIds)
+          : reassignedUserIds;
+        throw new RoleDeletionError('delete_failed', moved, error);
       }
       if (deleted) {
-        return { role: deleted, reassignedUserIds };
+        return {
+          role: deleted,
+          reassignedUserIds: await withLateMembers(roleName, partitioned, reassignedUserIds),
+        };
       }
       if (reassignedUserIds.length > 0) {
         /** Another deletion removed the role after this one moved members: they stay moved. */
@@ -805,9 +1147,530 @@ export function createRoleMethods(
     const User = mongoose.models.User as Model<IUser>;
     const affectedUserIds = await findUserIdsByRole(oldRole);
     await User.updateMany(roleMembersFilter(oldRole, 'updateUsersByRole'), {
-      $set: { role: newRole },
+      $set: { role: newRole, roleToken: new mongoose.Types.ObjectId().toString() },
     });
     await invalidateAuthUserDocCache(affectedUserIds);
+  }
+
+  /** A process that dies leaves enough state to finish the sweep or undo its precise writes.
+   * Recovery claims a new lease before it reconciles, fencing the interrupted document rename. */
+  async function recoverRoleRename(name: string): Promise<void> {
+    const Role = mongoose.models.Role as Model<IRole>;
+    const role = await Role.findOne({
+      ...tenantPartitionFilter('recoverRoleRename'),
+      names: reservationKey(name),
+      'rename.expires': { $lte: new Date() },
+    })
+      .read('primary')
+      .select('+rename')
+      .lean();
+    if (!role?.rename) {
+      return;
+    }
+    if (role.rename.pending && !role.rename.journal) {
+      const { token, from, to } = role.rename;
+      const warning = await Role.updateOne(
+        {
+          ...tenantPartitionFilter('recoverRoleRename'),
+          _id: role._id,
+          'rename.token': token,
+          'rename.pending': true,
+          'rename.warned': { $ne: true },
+        },
+        { $set: { 'rename.warned': true } },
+      );
+      if (warning.modifiedCount === 1) {
+        logger.warn(
+          '[roles] Interrupted legacy role rename. Verify the config profile, capability grants and ACL entries for both names before releasing either reservation.',
+          { roleId: String(role._id), from, to },
+        );
+      }
+      throw new RoleConflictError(`Role "${name}" already exists`);
+    }
+    try {
+      await settleRoleRename(role.rename.token, false, role.rename.ttlMs, role.rename.expires);
+    } catch (error) {
+      await invalidateRecovery(role.rename.from, role.rename.to, role.tenantId).catch(() =>
+        logger.warn('[roles] Cache invalidation failed after an interrupted rename recovery', {
+          roleId: String(role._id),
+        }),
+      );
+      throw error;
+    }
+  }
+
+  async function getRoleForDeletion(name: string): Promise<IRole | null> {
+    const Role = mongoose.models.Role as Model<IRole>;
+    const filter = roleDocumentFilter(name, 'getRoleForDeletion');
+    const role = await Role.findOne(filter).read('primary').select('+rename').lean<IRole>();
+    if (!role?.rename) return role;
+    await recoverRoleRename(name);
+    const settled = await Role.findOne({ ...filter, _id: role._id })
+      .read('primary')
+      .select('+rename')
+      .lean<IRole>();
+    if (settled?.rename) throw new RoleConflictError('Role rename is in progress');
+    return settled;
+  }
+
+  const leaseExpiry = (ttlMs = DEFAULT_ROLE_RENAME_LEASE_TTL_MS) => new Date(Date.now() + ttlMs);
+
+  async function reserveRoleRename(
+    from: string,
+    to: string,
+    id?: string,
+    ttlMs?: number,
+  ): Promise<string | null> {
+    await Promise.all([recoverRoleRename(from), recoverRoleRename(to)]);
+    const Role = mongoose.models.Role as Model<IRole>;
+    const token = new mongoose.Types.ObjectId().toString();
+    try {
+      const role = await Role.findOneAndUpdate(
+        { ...roleDocumentFilter(from, 'reserveRoleRename', id), rename: null },
+        {
+          $set: {
+            names: [reservationKey(from), reservationKey(to)],
+            rename: { from, to, token, ttlMs, expires: leaseExpiry(ttlMs) },
+          },
+        },
+      )
+        .select('_id')
+        .lean();
+      if (!role && (await Role.exists(roleDocumentFilter(from, 'reserveRoleRename', id)))) {
+        throw new RoleConflictError(`Role "${from}" already exists`);
+      }
+      return role ? token : null;
+    } catch (error) {
+      if (error instanceof mongoose.mongo.MongoServerError && error.code === 11000) {
+        throw new RoleConflictError(`Role "${to}" already exists`);
+      }
+      throw error;
+    }
+  }
+
+  async function reservedRole(token: string) {
+    const Role = mongoose.models.Role as Model<IRole>;
+    const filter = {
+      ...tenantPartitionFilter('prepareRoleMembers'),
+      'rename.token': token,
+      'rename.owner': null,
+    };
+    const role = await Role.findOne(filter).read('primary').select('+rename').lean();
+    if (!role?.rename || role.name !== role.rename.from) {
+      throw new RoleConflictError('Role rename changed concurrently');
+    }
+    return { filter, role, rename: role.rename };
+  }
+
+  async function prepareRoleMembers(token: string): Promise<void> {
+    const Role = mongoose.models.Role as Model<IRole>;
+    const { role, rename, filter } = await reservedRole(token);
+    const { ttlMs } = rename;
+    await migrateRoleMembers(role.name, rename.to, {
+      token,
+      isCurrent: async () =>
+        (
+          await Role.updateOne(
+            { ...filter, name: role.name },
+            { $set: { 'rename.expires': leaseExpiry(ttlMs) } },
+          )
+        ).matchedCount === 1,
+    });
+  }
+
+  async function authorizationIds(name: string, tenantId?: string) {
+    const source = { principalType: PrincipalType.ROLE, principalId: name };
+    const scope = tenantPartitionFilter('authorizationIds');
+    const [profile, grants, entries] = await Promise.all([
+      name === BASE_CONFIG_PRINCIPAL_ID
+        ? null
+        : mongoose.models.Config.findOne({ ...source, ...scope })
+            .read('primary')
+            .select('_id')
+            .lean<{ _id: string }>(),
+      mongoose.models.SystemGrant.find({
+        ...source,
+        tenantId: tenantId || { $exists: false },
+      })
+        .read('primary')
+        .select('_id capability')
+        .lean<{ _id: string; capability: string }[]>(),
+      mongoose.models.AclEntry.find({ ...source, ...scope })
+        .read('primary')
+        .distinct('_id'),
+    ]);
+    return {
+      profile: profile ? String(profile._id) : null,
+      grants: grants.map((grant) => String(grant._id)),
+      capabilities: grants.map((grant) => grant.capability),
+      entries: entries.map(String),
+    };
+  }
+
+  async function prepareRoleRename(token: string): Promise<RoleRenameJournal> {
+    await prepareRoleMembers(token);
+    const Role = mongoose.models.Role as Model<IRole>;
+    const { role, rename, filter } = await reservedRole(token);
+    const { ttlMs } = rename;
+    const journal = {
+      ...(await authorizationIds(role.name, role.tenantId)),
+      description: role.description ?? '',
+    };
+    const prepared = await Role.updateOne(
+      { ...filter, name: role.name },
+      {
+        $set: {
+          'rename.journal': journal,
+          'rename.expires': leaseExpiry(ttlMs),
+        },
+      },
+    );
+    if (prepared.matchedCount !== 1) {
+      throw new RoleConflictError('Role rename changed concurrently');
+    }
+    return journal;
+  }
+
+  async function confirmRoleProfile(token: string): Promise<void> {
+    const result = await mongoose.models.Role.updateOne(
+      {
+        ...tenantPartitionFilter('confirmRoleProfile'),
+        'rename.token': token,
+        'rename.owner': null,
+      },
+      { $set: { 'rename.profileConfirmed': true } },
+    );
+    if (!result.matchedCount) throw new RoleConflictError('Role rename changed concurrently');
+  }
+
+  /** An independently created destination is a conflict until the move is checkpointed.
+   * After that point an administrator may have replaced the moved profile. */
+  async function recoverProfile(
+    from: string,
+    to: string,
+    profile: string | null,
+    confirmed?: boolean,
+  ): Promise<boolean> {
+    const config = createConfigMethods(mongoose);
+    const type = PrincipalType.ROLE;
+    const profiles = await mongoose.models.Config.find({
+      ...tenantPartitionFilter('recoverProfile'),
+      principalType: type,
+      principalId: { $in: [from, to] },
+    })
+      .read('primary')
+      .select('_id principalId')
+      .lean<Array<{ _id: string; principalId: string }>>();
+    const origin = profiles.find((entry) => entry.principalId === from);
+    const target = profiles.find((entry) => entry.principalId === to);
+    const ownsOrigin = origin != null && String(origin._id) === profile;
+    let conflict = target != null && String(target._id) !== profile && (!confirmed || ownsOrigin);
+    if (!conflict && !target && ownsOrigin) {
+      try {
+        await config.moveRoleProfile(type, from, to, { identity: String(origin._id) });
+      } catch (error) {
+        if (!isConfigMoveRefused(error, 'CONFIG_PRINCIPAL_EXISTS')) throw error;
+        conflict = true;
+      }
+    }
+    return conflict;
+  }
+
+  async function moveRemainingAuthorization(
+    current: QueryFilter<IRole>,
+    journal: RoleRenameJournal,
+    from: string,
+    to: string,
+    tenantId?: string,
+  ): Promise<void> {
+    const remaining = await authorizationIds(from, tenantId);
+    if (!remaining.grants.length && !remaining.entries.length && !remaining.profile) return;
+    if (remaining.profile && journal.profile && remaining.profile !== journal.profile) {
+      const moved = await mongoose.models.Config.exists({
+        ...tenantPartitionFilter('moveRemainingAuthorization'),
+        principalType: PrincipalType.ROLE,
+        principalId: to,
+        _id: journal.profile,
+      }).read('primary');
+      if (moved) throw new RoleConflictError('Both role names have independently edited profiles');
+    }
+    const role = await mongoose.models.Role.updateOne(current, {
+      $addToSet: {
+        'rename.journal.grants': { $each: remaining.grants },
+        'rename.journal.capabilities': { $each: remaining.capabilities },
+        'rename.journal.entries': { $each: remaining.entries },
+      },
+      ...(remaining.profile && { $set: { 'rename.journal.profile': remaining.profile } }),
+    });
+    if (!role.matchedCount) throw new RoleConflictError('Role rename changed concurrently');
+    if (remaining.profile) {
+      await createConfigMethods(mongoose).moveRoleProfile(PrincipalType.ROLE, from, to, {
+        identity: remaining.profile,
+      });
+    }
+    await settleWrites([
+      createSystemGrantMethods(mongoose).moveGrantsToPrincipal(PrincipalType.ROLE, from, to, {
+        tenantId: tenantId || undefined,
+        ids: remaining.grants,
+      }),
+      createAclEntryMethods(mongoose).moveAclEntriesToPrincipal(PrincipalType.ROLE, from, to, {
+        ids: remaining.entries,
+      }),
+    ]);
+  }
+
+  /** A superseded grant disappears by ID. Without a confirmed undo, a capability held only
+   * by the independent destination could be an interrupted restoration or an intentional
+   * revocation. Keep the reservation until its source capability is reconciled. */
+  async function verifyRollbackGrants(
+    capabilities: string[],
+    from: string,
+    to: string,
+    tenantId?: string,
+  ): Promise<void> {
+    if (!capabilities.length) return;
+    const grants = await mongoose.models.SystemGrant.find({
+      principalType: PrincipalType.ROLE,
+      principalId: { $in: [from, to] },
+      capability: { $in: capabilities },
+      tenantId: tenantId || { $exists: false },
+    })
+      .read('primary')
+      .select('principalId capability')
+      .lean<{ principalId: string; capability: string }[]>();
+    const restored = new Set(
+      grants.filter((grant) => grant.principalId === from).map((grant) => grant.capability),
+    );
+    if (grants.some((grant) => grant.principalId === to && !restored.has(grant.capability))) {
+      throw new RoleConflictError('Role rename grant rollback could not be confirmed');
+    }
+  }
+
+  async function verifyAuthorization(
+    journal: RoleRenameJournal | undefined,
+    source: string,
+    tenantId?: string,
+  ): Promise<void> {
+    const remaining = { principalType: PrincipalType.ROLE, principalId: source };
+    const [grant, entry, profile] = await Promise.all([
+      mongoose.models.SystemGrant.exists({
+        ...remaining,
+        ...(journal && { _id: { $in: journal.grants } }),
+        tenantId: tenantId || { $exists: false },
+      }).read('primary'),
+      mongoose.models.AclEntry.exists({
+        ...remaining,
+        ...tenantPartitionFilter('settleRoleRename'),
+        ...(journal && { _id: { $in: journal.entries } }),
+      }).read('primary'),
+      source !== BASE_CONFIG_PRINCIPAL_ID &&
+        (!journal || journal.profile) &&
+        mongoose.models.Config.exists({
+          ...remaining,
+          ...tenantPartitionFilter('settleRoleRename'),
+          ...(journal && { _id: journal.profile }),
+        }).read('primary'),
+    ]);
+    if (grant || entry || profile) throw new RoleConflictError('Role rename changed concurrently');
+  }
+
+  async function invalidateRecovery(from: string, to: string, tenantId?: string): Promise<void> {
+    const cache = deps.getCache?.(CacheKeys.ROLES);
+    const evict = async (name: string) => {
+      if ((await cache?.set(scopedCacheKey(name), null)) === false) {
+        throw new Error('Role cache invalidation failed');
+      }
+    };
+    await settleWrites([evict(from), evict(to), deps.invalidateRecoveredRole?.(tenantId)]);
+  }
+
+  async function settleRoleRename(
+    token: string,
+    confirmed = false,
+    ttlMs?: number,
+    expired?: Date,
+  ): Promise<void | 'cache-eviction-pending'> {
+    const Role = mongoose.models.Role as Model<IRole>;
+    const owner = new mongoose.Types.ObjectId().toString();
+    const filter = { ...tenantPartitionFilter('settleRoleRename'), 'rename.token': token };
+    const role = await Role.findOneAndUpdate(
+      {
+        ...filter,
+        ...(expired
+          ? {
+              'rename.expires': expired,
+              $and: [
+                {
+                  $or: [
+                    { 'rename.pending': { $ne: true } },
+                    { 'rename.journal': { $exists: true } },
+                  ],
+                },
+              ],
+            }
+          : { 'rename.owner': null }),
+      },
+      {
+        $set: {
+          'rename.expires': leaseExpiry(ttlMs),
+          'rename.owner': owner,
+        },
+      },
+      { returnDocument: 'after' },
+    )
+      .select('+rename')
+      .lean();
+    if (!role?.rename) {
+      return;
+    }
+    const { from, to } = role.rename;
+    const current = { ...filter, 'rename.owner': owner, name: role.name };
+    let forward = role.name === to;
+    const isCurrent = async () =>
+      (await Role.updateOne(current, { $set: { 'rename.expires': leaseExpiry(ttlMs) } }))
+        .matchedCount === 1;
+    if (expired && role.rename.pending && role.rename.journal) {
+      const journal = role.rename.journal;
+      const config = createConfigMethods(mongoose);
+      const type = PrincipalType.ROLE;
+      if (forward && from !== BASE_CONFIG_PRINCIPAL_ID) {
+        const conflict = await recoverProfile(
+          from,
+          to,
+          journal.profile,
+          role.rename.profileConfirmed,
+        );
+        if (conflict) {
+          const changed = role.rename.updatedDescription;
+          const restored =
+            changed !== undefined &&
+            (await Role.updateOne(
+              { ...current, description: changed },
+              { $set: { name: from, description: journal.description } },
+            ));
+          const rollback =
+            restored && restored.matchedCount
+              ? restored
+              : await Role.updateOne(current, { $set: { name: from } });
+          if (!rollback.matchedCount)
+            throw new RoleConflictError('Role rename changed concurrently');
+          current.name = from;
+          role.name = from;
+          forward = false;
+        }
+      }
+      if (forward && !role.rename.profileConfirmed) {
+        const checkpoint = await Role.updateOne(current, {
+          $set: { 'rename.profileConfirmed': true },
+        });
+        if (!checkpoint.matchedCount)
+          throw new RoleConflictError('Role rename changed concurrently');
+      }
+      const source = forward ? from : to;
+      const destination = forward ? to : from;
+      if (!(await isCurrent())) throw new RoleConflictError('Role rename changed concurrently');
+      if (!forward && journal.profile && from !== BASE_CONFIG_PRINCIPAL_ID) {
+        await config.moveRoleProfile(type, to, from, { identity: journal.profile });
+      }
+      await settleWrites([
+        createSystemGrantMethods(mongoose).moveGrantsToPrincipal(type, source, destination, {
+          tenantId: role.tenantId || undefined,
+          ids: journal.grants,
+        }),
+        createAclEntryMethods(mongoose).moveAclEntriesToPrincipal(type, source, destination, {
+          ids: journal.entries,
+        }),
+      ]);
+    }
+    if (role.rename.pending && (confirmed || (expired && role.rename.journal))) {
+      const journal = role.rename.journal;
+      if (journal) {
+        if (forward) {
+          await moveRemainingAuthorization(current, journal, from, to, role.tenantId);
+        }
+        if (expired && !forward) {
+          await verifyRollbackGrants(journal.capabilities, from, to, role.tenantId);
+        }
+        await verifyAuthorization(
+          forward ? undefined : journal,
+          forward ? from : to,
+          role.tenantId,
+        );
+      }
+      if (expired) {
+        await invalidateRecovery(from, to, role.tenantId);
+      }
+      const checked = await Role.updateOne(current, { $set: { 'rename.pending': false } });
+      if (!checked.matchedCount) throw new RoleConflictError('Role rename changed concurrently');
+      role.rename.pending = false;
+    }
+    if (expired && !forward) {
+      /** Fence any prepared batch whose owner stalled immediately before its user write. */
+      await migrateRoleMembers(from, from, { token: owner, isCurrent });
+    }
+    await migrateRoleMembers(forward ? from : to, role.name, {
+      token: forward ? token : owner,
+      fromToken: forward ? undefined : token,
+      isCurrent,
+    });
+    if (role.rename.pending) {
+      return;
+    }
+    // Keep the rename journal and name reservation until cache eviction
+    // succeeds, so a temporary backend failure leaves a retryable settlement.
+    try {
+      await invalidateRecovery(from, to, role.tenantId);
+    } catch (error) {
+      if (expired || !confirmed) throw error;
+      logger.warn('[Role Cache] Role rename settlement is awaiting cache eviction');
+      return 'cache-eviction-pending';
+    }
+    await Role.updateOne(current, {
+      $set: { names: [reservationKey(role.name)] },
+      $unset: { rename: 1 },
+    });
+  }
+
+  /** Moves only assignments observed before the role identity check. A rollback supplies the
+   * migration token so an intervening assignment of the same role survives it. */
+  async function migrateRoleMembers(
+    oldRole: string,
+    newRole: string,
+    {
+      token,
+      fromToken,
+      isCurrent,
+    }: {
+      token: string;
+      fromToken?: string;
+      isCurrent: () => Promise<boolean>;
+    },
+  ): Promise<void> {
+    const User = mongoose.models.User as Model<IUser>;
+    const filter = {
+      ...roleMembersFilter(oldRole, 'migrateRoleMembers'),
+      ...(fromToken == null ? {} : { roleToken: fromToken }),
+    };
+    const users = await User.find(filter).read('primary').select({ _id: 1, roleToken: 1 }).lean();
+    for (let offset = 0; offset < users.length; offset += REASSIGN_BATCH_SIZE) {
+      const batch = users.slice(offset, offset + REASSIGN_BATCH_SIZE);
+      if (!(await isCurrent())) {
+        throw new RoleConflictError('Role rename changed concurrently');
+      }
+      try {
+        await User.updateMany(
+          {
+            $and: [
+              filter,
+              { $or: batch.map(({ _id, roleToken }) => ({ _id, roleToken: roleToken ?? null })) },
+            ],
+          },
+          { $set: { role: newRole, roleToken: token } },
+        );
+      } finally {
+        await invalidateAuthUserDocCache(batch.map(({ _id }) => _id.toString()));
+      }
+    }
   }
 
   /** The ids of the users holding `roleName` in the caller's tenant partition. */
@@ -837,7 +1700,7 @@ export function createRoleMethods(
         _id: { $in: userIds },
         ...(options?.fromRole !== undefined ? { role: options.fromRole } : {}),
       },
-      { $set: { role: newRole } },
+      { $set: { role: newRole, roleToken: new mongoose.Types.ObjectId().toString() } },
     );
     await invalidateAuthUserDocCache(userIds);
   }
@@ -874,12 +1737,20 @@ export function createRoleMethods(
     initializeRoles,
     getRoleByName,
     getPartitionRole,
+    getRoleForDeletion,
     findRolesByNames,
     updateRoleByName,
+    setRolePermissions,
+    markRoleMigration,
     updateAccessPermissions,
     createRoleByName,
     deleteRoleByName,
     updateUsersByRole,
+    reserveRoleRename,
+    prepareRoleMembers,
+    prepareRoleRename,
+    confirmRoleProfile,
+    settleRoleRename,
     findUserIdsByRole,
     updateUsersRoleByIds,
     listUsersByRole,

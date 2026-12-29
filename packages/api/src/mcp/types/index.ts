@@ -16,8 +16,15 @@ import type {
   TextContent,
   Tool,
 } from '@modelcontextprotocol/sdk/types.js';
-import type { SearchResultData, UIResource, TMCPAppOperationLimits } from 'librechat-data-provider';
+import type {
+  TFile,
+  SearchResultData,
+  UIResource,
+  TMCPAppOperationLimits,
+} from 'librechat-data-provider';
+import type { StdioServerParameters } from '@modelcontextprotocol/client/stdio';
 import type { TokenMethods, IUser } from '@librechat/data-schemas';
+import type { Transport } from '@modelcontextprotocol/client';
 import type { LCTool } from '@librechat/agents';
 import type {
   OboTokenResolver,
@@ -44,6 +51,7 @@ export type MCPOptions = z.infer<typeof MCPOptionsSchema> & {
     {
       title: string;
       description: string;
+      optional?: boolean;
     }
   >;
 };
@@ -99,6 +107,7 @@ export type MCPToolCallResponse =
 
 export type Provider =
   | 'google'
+  | 'vertexai'
   | 'anthropic'
   | 'openai'
   | 'azureopenai'
@@ -160,6 +169,8 @@ export type Artifacts =
       };
       [Tools.web_search]?: SearchResultData;
       files?: Array<{ id: string; name: string }>;
+      /** Persisted MCP binary resources staged for attachment emission and code execution. */
+      mcp_files?: TFile[];
       session_id?: string;
       file_ids?: string[];
     }
@@ -201,10 +212,19 @@ export type ParsedServerConfig = MCPOptions & {
   initDuration?: number;
   updatedAt?: number;
   dbId?: string;
+  /**
+   * Stands for each credential that not every process can open: a stored one (`markSecret`), and in
+   * the shared inspected copy those of the sign-in (`markSignInSecrets`).
+   */
+  secretMarks?: { apiKey?: string; clientSecret?: string; oauthHeaders?: Record<string, string> };
   /** Origin of this server definition — determines trust level and placeholder resolution */
   source?: MCPServerSource;
+  /** Set by the registry when `proxy` is not the value librechat.yaml gives this server. */
+  storedProxy?: boolean;
   /** True if access is only via agent (not directly shared with user) */
   consumeOnly?: boolean;
+  /** Ids of the agents that give this user the server, set with `consumeOnly` on a single lookup. */
+  conveyedBy?: string[];
   /** True when inspection failed at startup; the server is known but not fully initialized */
   inspectionFailed?: boolean;
   /**
@@ -213,6 +233,11 @@ export type ParsedServerConfig = MCPOptions & {
    * stored config remains safe if the author's role is downgraded.
    */
   author?: string;
+  /**
+   * The agent whose own key this copy of the configuration is used with; see `bindAgentKey`. It is
+   * set for one run and never stored. `allowed` says whether agents may have keys at all.
+   */
+  agentKey?: { agentId: string; allowed: boolean };
 };
 
 export type AddServerResult = {
@@ -241,6 +266,41 @@ export type MCPRequestHeaderResolver = ((
   settle?: () => Promise<void>;
 };
 
+/** The cycle count one connection reports to. */
+export interface CycleCounter {
+  /** Counts a cycle; true when it reaches the limit and starts the cooldown. */
+  record: () => boolean;
+  /** Gives one cycle back, for an attempt that says nothing about a loop. */
+  release: () => void;
+  isBlocked: () => boolean;
+}
+
+/**
+ * What the settings of a program ask for by name, as this process has it. Whoever fills the
+ * settings in elsewhere gets these and not the finished command.
+ */
+export interface ProgramValues {
+  /** The person's own values, by their name in the server's `customUserVars`. */
+  saved?: Record<string, string>;
+  /** What the request says of its chat. Unset without a request. */
+  body?: Pick<RequestBody, 'agentId' | 'messageId' | 'conversationId' | 'parentMessageId'>;
+  /** Every name of the person's sign-in the settings hold; `null` where the person has none. */
+  signIn: Record<string, string | null>;
+}
+
+/** An MCP server that runs as a program (`type: stdio`), about to be started. */
+export interface ProgramStart {
+  serverName: string;
+  /** For whom it runs. Unset for a program that everyone shares. */
+  user?: Partial<IUser>;
+  /** What to run, with all settings filled in. */
+  server: StdioServerParameters;
+  values: ProgramValues;
+}
+
+/** Makes the connection to a program that runs somewhere else than in this process. */
+export type ProgramStarter = (start: ProgramStart) => Transport;
+
 export interface BasicConnectionOptions {
   resolveRequestHeaders?: MCPRequestHeaderResolver;
   serverName: string;
@@ -265,6 +325,12 @@ export interface BasicConnectionOptions {
   capabilityProfile?: import('../capabilities').MCPClientCapabilityProfile;
   /** Validated deployment limits captured for App-profile transport parsing. */
   operationLimits?: TMCPAppOperationLimits;
+  /** Counts this user's connection cycles apart from everyone else's. */
+  cycles?: CycleCounter;
+  /** Which servers refuse to list tools without a sign-in, shared by everybody the owner serves. */
+  listingRefusals?: import('../catalog/refusal').ListingRefusals;
+  /** Starts the program of a `stdio` server somewhere else than in this process. */
+  programs?: ProgramStarter;
 }
 
 /** User context for placeholder resolution in MCP connections (non-OAuth and OAuth alike) */
@@ -293,6 +359,9 @@ export interface UserConnectionContext {
    *  only a single `connect()`, so a caller that must return within a fixed budget sets this to
    *  cap every segment, including `tools/list` pagination and the unauthenticated fallback. */
   deadlineMs?: number;
+  /** Set when a page only lists tools: a server that refused to list without a sign-in this recently
+   *  is not asked again. Unset when a person connects a server, which always asks it. */
+  refusalMaxAgeMs?: number;
   /** Advances application authorization state after OAuth token persistence succeeds. */
   onOAuthCredentialsChanged?: (scope: { userId: string; serverName: string }) => Promise<void>;
   /**
@@ -333,6 +402,12 @@ export interface RequestScopedMCPConnectionStore {
   cleanupStarted?: boolean;
   /** Completion cutoff: no new occurrence dispatch or connection may begin. */
   quiesceStarted?: boolean;
+}
+
+export interface MCPInstructionsOptions {
+  requestScopedConnections?: RequestScopedMCPConnectionStore;
+  agentId?: string;
+  capabilityProfile?: import('../capabilities').MCPClientCapabilityProfile;
 }
 
 export interface OAuthStartOptions {
@@ -432,6 +507,7 @@ export interface ToolDiscoveryOptions {
   connectionTimeout?: number;
   /** Absolute epoch-ms bound on the whole discovery operation; see `UserConnectionContext`. */
   deadlineMs?: number;
+  refusalMaxAgeMs?: UserConnectionContext['refusalMaxAgeMs'];
   onOAuthCredentialsChanged?: (scope: { userId: string; serverName: string }) => Promise<void>;
   onOAuthCredentialsChanging?: UserConnectionContext['onOAuthCredentialsChanging'];
   /** Updates the discovery flight when it adopts credentials published by a peer. */

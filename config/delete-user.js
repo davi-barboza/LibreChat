@@ -4,14 +4,24 @@
 const path = require('path');
 const mongoose = require('mongoose');
 const { randomUUID } = require('node:crypto');
-const { createModels, runAsSystem, tenantStorage } = require('@librechat/data-schemas');
+const {
+  createModels,
+  runAsSystem,
+  tenantStorage,
+  createSubscriptions,
+} = require('@librechat/data-schemas');
 const { User } = createModels(mongoose);
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const {
-  eraseUserData,
+  eraseAccountData,
+  deleteStoredAvatar,
+  getAvatarFileStrategy,
+  isRagEnabled,
   createUserDeletionAttempt,
+  describeAccountDeletionFailure,
   GenerationJobManager,
   createStreamServices,
+  createCompactionRetirement,
   initializeFileStorage,
   openCheckpointDeletion,
   waitForKeyvRedisClient,
@@ -26,6 +36,7 @@ const { getFlowStateManager } = require('~/config');
 const getLogStores = require('~/cache/getLogStores');
 const { getAppConfig } = require('~/server/services/Config');
 const { processDeleteRequest } = require('~/server/services/Files/process');
+const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const { invalidateCachedTools } = require('~/server/services/Config/getCachedTools');
 const { askQuestion, silentExit } = require('./helpers');
 const connect = require('./connect');
@@ -110,7 +121,11 @@ async function gracefulExit(code = 0) {
     }
     allProcessesStopped = true;
   } else {
-    GenerationJobManager.configure({ ...streamServices, cleanupOnComplete: false });
+    GenerationJobManager.configure({
+      ...streamServices,
+      cleanupOnComplete: false,
+      retireCompaction: createCompactionRetirement(methods),
+    });
     GenerationJobManager.initialize();
   }
 
@@ -203,9 +218,6 @@ async function gracefulExit(code = 0) {
     initializeFileStorage(userAppConfig);
     const fileRequest = {
       user: { id: uid, _id: user._id, role: user.role, tenantId: user.tenantId },
-      /** Assistants client setup reads these Express request fields. */
-      baseUrl: '',
-      query: {},
       body: {},
       config: userAppConfig,
     };
@@ -215,20 +227,35 @@ async function gracefulExit(code = 0) {
         ? tenantStorage.run({ tenantId: user.tenantId, userId: uid }, operation)
         : operation();
     await runAsSystem(() =>
-      eraseUserData(
+      eraseAccountData(
         {
           userId: uid,
           deletionAttemptId: deletionAttempt.id,
           tenantId: user.tenantId,
           checkpointer: userAppConfig?.endpoints?.agents?.checkpointer,
+          fileConfig: userAppConfig?.fileConfig,
+          ragEnabled: isRagEnabled(process.env.RAG_API_URL),
           keepTransactions: !deleteTx,
         },
         {
           ...methods,
           openCheckpointDeletion,
           deleteSharedLinks: (id) => deleteAllSharedLinksWithCleanup(id, { awaitCleanup: true }),
+          deleteSubscriptions: (id) => createSubscriptions(mongoose).purge(id),
+          withdrawTokenConnections: (id) =>
+            require('~/server/services/Events/tokens').removal.erase(id),
           deleteStoredFiles: (files) =>
             runInUserTenant(async () => processDeleteRequest({ req: fileRequest, files })),
+          deleteAvatar: () =>
+            runInUserTenant(async () =>
+              deleteStoredAvatar({
+                previous: user.avatar,
+                user: { id: uid, tenantId: user.tenantId },
+                config: userAppConfig,
+                strategy: getAvatarFileStrategy(userAppConfig, process.env.CDN_PROVIDER),
+                getDeleter: (source) => getStrategyFunctions(source).deleteFile,
+              }),
+            ),
           /** Server names are unique per tenant, so these lookups stay in the deleted user's tenant. */
           findMCPServerOAuthTokenUserIds: (serverName, tenantId) =>
             runInUserTenant(async () =>
@@ -238,6 +265,9 @@ async function gracefulExit(code = 0) {
             runInUserTenant(async () => methods.findMCPServerViewerEntries(serverId)),
           findMCPServerViewerUserIds: (entries) =>
             runInUserTenant(async () => methods.findMCPServerViewerUserIds(entries)),
+          /** A config override is read and written only inside its own tenant. */
+          deleteConfig: (principalType, principalId) =>
+            runInUserTenant(async () => methods.deleteConfig(principalType, principalId)),
           invalidateMCPServerTools: (serverName) =>
             invalidateCachedTools({ userId: uid, serverName }),
           /** The CLI has no MCP registry or live connections, so shared users get local token and cache cleanup. */
@@ -316,7 +346,10 @@ async function gracefulExit(code = 0) {
         console.error('Failed to delete code environment records after account deletion:', error),
       );
     }
-    await runAsSystem(() => methods.deleteAgentTriggerDeliveriesByUser(uid));
+    /* The account is gone; a server's purge recovery finishes what is left. */
+    await runAsSystem(() => methods.deleteAgentTriggerDeliveriesByUser(uid)).catch((error) =>
+      console.error('Failed to purge trigger deliveries after account deletion:', error),
+    );
   } finally {
     // RESTORE BEFORE RELEASING THE FENCE. While the user-deletion fence is still armed, new
     // schedule writes/claims are refused, so this restore cannot race an owner PATCH nor be
@@ -358,7 +391,7 @@ async function gracefulExit(code = 0) {
   }
 
   return gracefulExit(0);
-})().catch(async () => {
-  console.error('Account deletion failed; retry before considering the account erased.');
+})().catch(async (error) => {
+  console.error(describeAccountDeletionFailure(error));
   await gracefulExit(1);
 });

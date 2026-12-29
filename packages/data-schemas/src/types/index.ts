@@ -4,11 +4,13 @@ export type ObjectId = Types.ObjectId;
 export * from './app';
 export * from './cache';
 export * from './compaction';
+export * from './context';
 export * from './user';
 export * from './token';
 export * from './refreshTokenBridge';
 export * from './openidRefreshFlight';
 export * from './resourceLock';
+export * from './processPresence';
 export * from './convo';
 export * from './chatProject';
 export * from './session';
@@ -24,10 +26,10 @@ export * from './codeEnvironment';
 export * from './role';
 export * from './query';
 export * from './action';
-export * from './assistant';
 export * from './file';
 export * from './share';
 export * from './pluginAuth';
+export * from './agentSecret';
 /* Memories */
 export * from './memory';
 export * from './favorite';
@@ -35,11 +37,16 @@ export * from './favorite';
 export * from './prompts';
 /* Skills */
 export * from './skill';
+export * from './marketplace';
 export * from './skillSync';
 export * from './skillDeletion';
+export * from './skillRevision';
+/* Artifacts */
+export * from './exhibit';
 export * from './triggerDelivery';
 export * from './queuedTurn';
 export * from './schedule';
+export * from './triggerRun';
 /* Access Control */
 export * from './accessRole';
 export * from './aclEntry';

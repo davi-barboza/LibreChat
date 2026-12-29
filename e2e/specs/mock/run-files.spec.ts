@@ -15,6 +15,7 @@ import {
   getAccessToken,
   getRagEmbedded,
   resetProvisioning,
+  uploadViaLegacyOption,
   uploadViaUnifiedButton,
   getCodeProvisionedUploads,
   sendMessageAndWaitForCompletion,
@@ -41,11 +42,21 @@ function inputPdf(): string {
   return `${pdf}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
 }
 
+/** The files the code service received with the first call whose code holds `marker`. */
+async function execFileNames(page: Page, marker: string): Promise<string[] | undefined> {
+  const response = await page.request.get(`${CODE_API_BASE}/__debug/uploads`);
+  const { execs } = (await response.json()) as {
+    execs: Array<{ code: string; fileNames: string[] }>;
+  };
+  return execs.find((exec) => exec.code.includes(marker))?.fileNames;
+}
+
 async function createAgent(
   page: Page,
   token: string,
   name: string,
   fields: Pick<AgentDetail, 'tools' | 'subagents'>,
+  endpoint: (typeof MOCK_ENDPOINTS)[number] = MOCK_ENDPOINTS[1],
 ): Promise<AgentDetail> {
   return requestJson<AgentDetail>(page, {
     path: '/api/agents',
@@ -55,8 +66,8 @@ async function createAgent(
       name,
       description: 'Run-scoped file sharing integration fixture.',
       instructions: 'Follow the test request exactly.',
-      provider: MOCK_ENDPOINTS[1].label,
-      model: MOCK_ENDPOINTS[1].model,
+      provider: endpoint.label,
+      model: endpoint.model,
       ...fields,
     },
   });
@@ -67,7 +78,7 @@ async function selectAgent(page: Page, name: string): Promise<void> {
   await form.getByRole('combobox', { name: 'Agent', exact: true }).click();
   await page.getByRole('option', { name }).click();
   await expect(form.getByLabel('Agent name')).toHaveValue(name);
-  await form.getByRole('button', { name: 'Select Agent' }).click();
+  await form.getByRole('button', { name: 'Select agent' }).click();
 }
 
 test.describe('run-scoped subagent files', () => {
@@ -132,6 +143,8 @@ test.describe('run-scoped subagent files', () => {
       await expect
         .poll(async () => (await getCodeProvisionedUploads(page)).map((file) => file.filename))
         .toContain(inputName);
+
+      expect(await execFileNames(page, `E2E_RUN_FILE_ARTIFACT:${label}`)).toContain(inputName);
 
       const files = await fetchJson<TFile[]>(page, '/api/files', token);
       const published = files.find(
@@ -210,7 +223,7 @@ test.describe('run-scoped subagent files', () => {
     }
   });
 
-  test('retains private versions across inspection and overwrite and downloads both after reload', async ({
+  test('retains private versions across inspection and overwrite and downloads both after reload @scenario:run-file-versions-download-after-reload', async ({
     page,
   }) => {
     test.setTimeout(180_000);
@@ -315,34 +328,41 @@ test.describe('run-scoped subagent files', () => {
       expect(await overwrittenSource.text()).toBe(expectedSecond);
 
       await page.reload();
-      const downloadButtons = messagesView(page).getByRole('button', {
-        name: `Download ${outputName}`,
-        exact: true,
-      });
-      await expect(downloadButtons).toHaveCount(2, { timeout: 30_000 });
-      const expectedIds = new Set([firstFileId, secondFileId]);
-      const downloaded = new Map<string, string>();
-      for (let index = 0; index < 2; index++) {
+      await expect(
+        messagesView(page).getByRole('button', { name: `Download ${outputName}`, exact: true }),
+      ).toHaveCount(2, { timeout: 30_000 });
+      /* After a reload both versions first render as pending placeholders and
+         are swapped for artifact rows as their previews resolve, so a button
+         picked by position can be replaced under the click. Each version is
+         addressed by its own row once that row has settled. */
+      const versions = [
+        [firstFileId, expectedFirst],
+        [secondFileId, expectedSecond],
+      ];
+      const rowOf = (fileId: string) =>
+        messagesView(page).locator(`[data-artifact-trigger="tool-artifact-${fileId}"]`);
+      for (const [fileId] of versions) {
+        await expect(rowOf(fileId)).toBeVisible({ timeout: 30_000 });
+      }
+      for (const [fileId, expected] of versions) {
+        const downloadButton = rowOf(fileId).locator('xpath=following-sibling::button[1]');
+        await expect(downloadButton).toHaveAccessibleName(`Download ${outputName}`);
         const downloadPromise = page.waitForEvent('download');
-        const responsePromise = page.waitForResponse((response) => {
-          const pathname = new URL(response.url()).pathname;
-          return (
+        const responsePromise = page.waitForResponse(
+          (response) =>
             response.request().method() === 'GET' &&
-            pathname.startsWith('/api/files/download/') &&
-            expectedIds.has(decodeURIComponent(pathname.split('/').pop() ?? ''))
-          );
-        });
-        await downloadButtons.nth(index).click();
+            new URL(response.url()).pathname.startsWith('/api/files/download/'),
+        );
+        await downloadButton.click();
         const [download, response] = await Promise.all([downloadPromise, responsePromise]);
         expect(response.ok()).toBeTruthy();
+        expect(decodeURIComponent(new URL(response.url()).pathname.split('/').pop() ?? '')).toBe(
+          fileId,
+        );
         expect(download.suggestedFilename()).toBe(outputName);
         expect(await download.failure()).toBeNull();
-        const fileId = decodeURIComponent(new URL(response.url()).pathname.split('/').pop() ?? '');
-        downloaded.set(fileId, await readFile(await download.path(), 'utf8'));
+        expect(await readFile(await download.path(), 'utf8')).toBe(expected);
       }
-      expect(downloaded.size).toBe(2);
-      expect(downloaded.get(firstFileId)).toBe(expectedFirst);
-      expect(downloaded.get(secondFileId)).toBe(expectedSecond);
     } finally {
       if (cleanupFiles.length > 0) {
         await requestJson(page, {
@@ -354,6 +374,106 @@ test.describe('run-scoped subagent files', () => {
       }
       await cleanupAgent(page, parentId);
       await cleanupAgent(page, childId);
+    }
+  });
+
+  test('hands a subagent a file uploaded to the code environment @scenario:subagent-reads-code-environment-upload', async ({
+    page,
+  }) => {
+    test.setTimeout(180_000);
+    const label = uniqueName('codeupload');
+    const fileName = `e2e-code-upload-${label}.csv`;
+    const parents = [
+      { key: 'coder', tools: ['execute_code'] },
+      { key: 'plain', tools: [] },
+    ];
+    const agentIds: string[] = [];
+    let uploaded: TFile | undefined;
+
+    try {
+      await page.goto('/c/new');
+      const token = await getAccessToken(page);
+      const child = await createAgent(
+        page,
+        token,
+        uniqueAgentName('E2E Code Child'),
+        { tools: ['execute_code'] },
+        MOCK_ENDPOINTS[0],
+      );
+      agentIds.push(child.id);
+      await resetProvisioning(page);
+
+      for (const { key, tools } of parents) {
+        const name = uniqueAgentName(`E2E Code ${key}`);
+        const parent = await createAgent(
+          page,
+          token,
+          name,
+          {
+            tools,
+            subagents: {
+              enabled: true,
+              allowSelf: false,
+              shareFiles: true,
+              agent_ids: [child.id],
+            },
+          },
+          MOCK_ENDPOINTS[0],
+        );
+        agentIds.push(parent.id);
+        await page.goto('/c/new');
+        await selectAgent(page, name);
+
+        if (!uploaded) {
+          const upload = await uploadViaLegacyOption(page, 'Upload to code environment', {
+            name: fileName,
+            mimeType: 'text/csv',
+            content: 'city,rows\nturin,1\n',
+          });
+          expect(upload.ok()).toBeTruthy();
+          uploaded = (await upload.json()) as TFile;
+        } else {
+          /* Only an agent with code execution offers the destination, so the other one
+             attaches the file that already holds its code reference. */
+          await page.getByRole('button', { name: 'Attach and tools' }).click();
+          const palette = page.getByRole('dialog', { name: 'Attach and tools' });
+          await palette
+            .getByRole('combobox', { name: 'Search tools, skills and servers', exact: true })
+            .fill(fileName);
+          await palette.locator(`[data-row-key="file:${uploaded.file_id}"]`).click();
+          await expect(
+            page
+              .getByTestId('composer-surface')
+              .getByRole('button', { name: fileName, exact: true }),
+          ).toBeVisible();
+        }
+
+        await sendMessageAndWaitForCompletion(
+          page,
+          `E2E_SUBAGENT_CODE:${child.id}:${label}-${key}:${fileName}`,
+          { timeout: 90_000 },
+        );
+        await expect(messagesView(page)).toContainText(
+          `E2E subagent code complete ${label}-${key}`,
+        );
+        for (const call of [`CHILD:${label}-${key}`, `CHILD:${label}-${key}:again`]) {
+          await expect
+            .poll(() => execFileNames(page, call), { message: call, timeout: 30_000 })
+            .toContain(fileName);
+        }
+      }
+    } finally {
+      if (uploaded) {
+        await requestJson(page, {
+          path: '/api/files',
+          token: await getAccessToken(page),
+          method: 'DELETE',
+          body: { files: [uploaded] },
+        });
+      }
+      for (const agentId of agentIds.reverse()) {
+        await cleanupAgent(page, agentId);
+      }
     }
   });
 });

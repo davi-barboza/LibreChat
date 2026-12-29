@@ -1,3 +1,4 @@
+import { ErrorTypes } from 'librechat-data-provider';
 import type {
   NextFunction,
   RequestHandler,
@@ -7,6 +8,7 @@ import type {
 import type { FiltersConfig, MessageFilterPiiConfig } from 'librechat-data-provider';
 import type { ProtectionFinding, TextContentFragment } from '../protection/types';
 import type { LocatorTraversalReporter } from '../protection/diagnostics';
+import type { FoundRule } from '../protection/label';
 import {
   contentFilterUninspectableResponse,
   getBlockedOpaqueFileField,
@@ -25,9 +27,10 @@ import {
 } from '../protection/adapters/nested';
 import { createConfiguredContentInspector } from '../protection/runtime';
 import { extractFileContent } from '../protection/adapters/submissions';
+import { foundRule, withArticle } from '../protection/label';
 
-export interface ContentFilterBlockResponse {
-  readonly error: 'content_filter_block';
+export interface ContentFilterBlockResponse extends FoundRule {
+  readonly error: ErrorTypes.CONTENT_FILTER_BLOCK;
   readonly message: string;
   readonly source: ProtectionFinding['source'];
   readonly field: ProtectionFinding['field'];
@@ -35,10 +38,11 @@ export interface ContentFilterBlockResponse {
 
 export function contentFilterBlockResponse(finding: ProtectionFinding): ContentFilterBlockResponse {
   return {
-    error: 'content_filter_block',
-    message: `Submitted content contains a ${finding.label}. Remove it and try again.`,
+    error: ErrorTypes.CONTENT_FILTER_BLOCK,
+    message: `Submitted content contains ${withArticle(finding.label)}. Remove it and try again.`,
     source: finding.source,
     field: finding.field,
+    ...foundRule(finding),
   };
 }
 
@@ -46,7 +50,7 @@ export function contentFilterModelBoundBlockResponse(
   finding: Pick<ProtectionFinding, 'source' | 'field'>,
 ): ContentFilterBlockResponse {
   return {
-    error: 'content_filter_block',
+    error: ErrorTypes.CONTENT_FILTER_BLOCK,
     message: 'Submitted content was blocked by content policy.',
     source: finding.source,
     field: finding.field,
@@ -54,7 +58,7 @@ export function contentFilterModelBoundBlockResponse(
 }
 
 export class ContentFilterError extends Error {
-  public readonly code = 'content_filter_block';
+  public readonly code: ErrorTypes.CONTENT_FILTER_BLOCK = ErrorTypes.CONTENT_FILTER_BLOCK;
   public readonly statusCode = 400;
   public readonly body: ContentFilterBlockResponse;
 

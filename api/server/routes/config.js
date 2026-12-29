@@ -1,40 +1,28 @@
 const express = require('express');
 const {
   isEnabled,
+  isRagEnabled,
   resolveEmailChangeSettings,
   checkEmailConfig,
   isLangfuseSettingsAvailable,
   getLangfuseSettingsAccess,
-  isLangfuseFanoutEnabled,
-  getBalanceConfig,
   getCloudFrontConfig,
+  getArchiveFileKeys,
   getAppConfigOptionsFromUser,
   resolveBuildInfo,
-  resolveTitleTiming,
-  getConversationTitleCapabilities,
-  sanitizeModelSpecs,
-  excludeHiddenModelSpecs,
-  isFileSnapshotEnabled,
-  getEndpointsDropParamsMap,
-  resolveCodeEnvironmentDecisionVersion,
   isPasskeyEnabled,
   buildPreLoginInterface,
   resolveMaxPasskeysPerUser,
-  resolveCodeEnvironmentMoveCapabilities,
-  resolveCodeWorkspaceInheritanceCapability,
-  resolveCodeEnvironmentTransitionVersion,
   loadConversationListLimits,
   getClientLimits,
-  resolvePullRequestCapabilities,
+  resolveMarketplaceStartup,
+  resolveAutomationsAvailability,
   resolvePreLoginAppConfig,
-  withSafePolicyLinks,
+  resolveBackgroundSignInOffer,
+  buildStartupSettings,
+  stampSettingsRevision,
 } = require('@librechat/api');
-const {
-  DEFAULT_MCP_APP_CSP_LIMITS,
-  EModelEndpoint,
-  defaultSocialLogins,
-  resolveMCPAppsPolicy,
-} = require('librechat-data-provider');
+const { defaultSocialLogins, nameChangeEnabled } = require('librechat-data-provider');
 const { logger, SystemCapabilities, configCapability } = require('@librechat/data-schemas');
 const { hasCapability, getHeldCapabilities } = require('~/server/middleware/roles/capabilities');
 const { getLdapConfig } = require('~/server/services/Config/ldap');
@@ -165,17 +153,33 @@ function buildPostLoginPayload(appConfig) {
     sharedLinksEnabled,
     publicSharedLinksEnabled,
     openidReuseTokens,
-    ragEnabled: Boolean(process.env.RAG_API_URL?.trim()),
+    archiveFileKeys: getArchiveFileKeys(process.env),
+    ragEnabled: isRagEnabled(process.env.RAG_API_URL),
     /** Read inline (not module-level) for per-request evaluation and test isolation */
     allowAccountDeletion:
       process.env.ALLOW_ACCOUNT_DELETION === undefined ||
       isEnabled(process.env.ALLOW_ACCOUNT_DELETION),
+    allowNameChange: nameChangeEnabled(appConfig?.nameChange),
     allowEmailChange: resolveEmailChangeSettings(appConfig?.emailChange).enabled,
     maxPasskeysPerUser: resolveMaxPasskeysPerUser(appConfig?.passkeys),
+    backgroundSignIn: resolveBackgroundSignInOffer(appConfig),
   };
 
   return payload;
 }
+
+/** What the signed-in reply takes from the environment and the config, without the request. */
+const buildStartupPayload = (appConfig) => ({
+  ...buildPreLoginPayload(),
+  ...buildPublicSharePayload(),
+  ...buildPostLoginPayload(appConfig),
+  ...buildStartupSettings(appConfig, {
+    env: process.env,
+    cloudFront: getCloudFrontConfig(),
+    sharedLinksEnabled,
+    sharePointFilePickerEnabled,
+  }),
+});
 
 function buildBuildInfoPayload(interfaceConfig) {
   if (interfaceConfig?.buildInfo === false) {
@@ -193,55 +197,17 @@ function buildBuildInfoPayload(interfaceConfig) {
   };
 }
 
-function buildWebSearchConfig(appConfig) {
-  const ws = appConfig?.webSearch;
-  if (!ws) {
-    return undefined;
-  }
-  const { searchProvider, scraperProvider, rerankerType } = ws;
-  if (!searchProvider && !scraperProvider && !rerankerType) {
-    return undefined;
-  }
-  return {
-    ...(searchProvider && { searchProvider }),
-    ...(scraperProvider && { scraperProvider }),
-    ...(rerankerType && { rerankerType }),
-  };
-}
-
-function buildCloudFrontStartupConfig() {
-  const config = getCloudFrontConfig();
-  if (
-    config?.imageSigning !== 'cookies' ||
-    !config.domain ||
-    !config.cookieDomain ||
-    !config.privateKey ||
-    !config.keyPairId
-  ) {
-    return undefined;
-  }
-
-  return {
-    cookieRefresh: {
-      endpoint: '/api/auth/cloudfront/refresh',
-      domain: config.domain,
-    },
-  };
-}
-
 router.get('/', async function (req, res) {
   try {
-    const preLoginPayload = buildPreLoginPayload();
-    const publicSharePayload = buildPublicSharePayload();
-
     if (!req.user) {
       const baseConfig = await resolvePreLoginAppConfig(getAppConfig);
 
       /** @type {Partial<TStartupConfig>} */
       const payload = {
-        ...preLoginPayload,
+        ...buildPreLoginPayload(),
         socialLogins: baseConfig?.registration?.socialLogins ?? defaultSocialLogins,
         turnstile: baseConfig?.turnstileConfig,
+        productTracking: req.productTracking,
         rum: getRumConfig(baseConfig?.config?.telemetry),
         clientLimits: getClientLimits(baseConfig?.config?.clientLimits),
       };
@@ -260,6 +226,8 @@ router.get('/', async function (req, res) {
       return res.status(200).send(payload);
     }
 
+    const automations = resolveAutomationsAvailability(req, res);
+
     const [appConfig, conversationListLimits] = await Promise.all([
       getAppConfig({
         ...getAppConfigOptionsFromUser(req.user),
@@ -267,17 +235,13 @@ router.get('/', async function (req, res) {
       }),
       loadConversationListLimits(getAppConfig),
     ]);
-    const codeEnvironmentDecisionVersion = resolveCodeEnvironmentDecisionVersion(
-      process.env.CODE_ENVIRONMENT_DECISION_VERSION,
-    );
-    const codeEnvironmentMoveCapabilities = resolveCodeEnvironmentMoveCapabilities(appConfig);
-    const codeEnvironmentTransitionVersion = resolveCodeEnvironmentTransitionVersion(appConfig);
-
-    const endpointsDropParamsMap = getEndpointsDropParamsMap(appConfig?.endpoints);
-
-    const balanceConfig = getBalanceConfig(appConfig);
-    const cloudFront = buildCloudFrontStartupConfig();
-    const langfuseFanoutEnabled = isLangfuseFanoutEnabled();
+    stampSettingsRevision({ user: req.user, config: appConfig, app: req.app }, res);
+    /** Started now so it overlaps the Langfuse capability reads below. */
+    const marketplaceStartup = resolveMarketplaceStartup({
+      config: appConfig?.config?.marketplace,
+      user: req.user,
+      hasCapability,
+    });
     const langfuseSettingsAvailable = isLangfuseSettingsAvailable();
     let canManageLangfuse = false;
     // Running a sync also requires the prompt-management capability.
@@ -313,63 +277,15 @@ router.get('/', async function (req, res) {
 
     /** @type {TStartupConfig} */
     const payload = {
-      ...preLoginPayload,
-      ...publicSharePayload,
-      ...buildPostLoginPayload(appConfig),
-      ...getConversationTitleCapabilities(appConfig?.interfaceConfig),
+      ...buildStartupPayload(appConfig),
       conversationListLimits,
-      sharedLinksSnapshotFilesEnabled: sharedLinksEnabled && isFileSnapshotEnabled(appConfig),
-      socialLogins: appConfig?.registration?.socialLogins ?? defaultSocialLogins,
-      projects: appConfig?.projects,
-      interface: withSafePolicyLinks(appConfig?.interfaceConfig),
-      titleGenerationTiming: resolveTitleTiming({
-        appConfig,
-        endpoint: EModelEndpoint.agents,
-      }),
-      turnstile: appConfig?.turnstileConfig,
-      modelSpecs: sanitizeModelSpecs(excludeHiddenModelSpecs(appConfig?.modelSpecs)),
-      balance: balanceConfig,
-      bundlerURL: process.env.SANDPACK_BUNDLER_URL,
-      staticBundlerURL: process.env.SANDPACK_STATIC_BUNDLER_URL,
-      sharePointFilePickerEnabled,
-      sharePointBaseUrl: process.env.SHAREPOINT_BASE_URL,
-      sharePointPickerGraphScope: process.env.SHAREPOINT_PICKER_GRAPH_SCOPE,
-      sharePointPickerSharePointScope: process.env.SHAREPOINT_PICKER_SHAREPOINT_SCOPE,
-      conversationImportMaxFileSize: process.env.CONVERSATION_IMPORT_MAX_FILE_SIZE_BYTES
-        ? parseInt(process.env.CONVERSATION_IMPORT_MAX_FILE_SIZE_BYTES, 10)
-        : 0,
-      langfuseFanoutEnabled,
       ...getLangfuseSettingsAccess(canManageLangfuse),
       langfusePromptManageAccess,
-      insightsEnabled: isEnabled(process.env.ENABLE_INSIGHTS),
-      /** Lets the client skip the pull request lookup entirely when the feature is off. */
-      ...resolvePullRequestCapabilities(appConfig, process.env),
-      compactionEnabled: appConfig?.summarization?.enabled !== false,
-      ...(codeEnvironmentDecisionVersion != null ? { codeEnvironmentDecisionVersion } : {}),
-      mcpApps: resolveMCPAppsPolicy(
-        appConfig?.mcpSettings?.apps,
-        appConfig?.mcpAppSandbox ?? DEFAULT_MCP_APP_CSP_LIMITS,
-        appConfig?.mcpAppSandbox?.maxPersistedAppBytes,
-        appConfig?.mcpAppSandbox?.maxAdmissionRequestsPerMinute,
-        appConfig?.mcpAppSandbox?.url,
-        appConfig?.mcpAppSandbox?.maxActiveViews,
-        appConfig?.mcpAppSandbox?.maxActionPreviewChars,
-        appConfig?.mcpAppSandbox?.operationLimits,
-      ),
-      ...codeEnvironmentMoveCapabilities,
-      ...resolveCodeWorkspaceInheritanceCapability(process.env.CODE_ENVIRONMENT_DECISION_VERSION),
-      ...(codeEnvironmentTransitionVersion != null ? { codeEnvironmentTransitionVersion } : {}),
-      ...(cloudFront ? { cloudFront } : {}),
+      ...(await marketplaceStartup),
+      ...automations,
+      productTracking: req.productTracking,
       rum: getRumConfig(appConfig?.config?.telemetry),
-      clientLimits: getClientLimits(appConfig?.config?.clientLimits),
-      fileUploadSseEnabled: isEnabled(process.env.FILE_UPLOAD_SSE_ENABLED),
-      endpointsDropParamsMap: endpointsDropParamsMap,
     };
-
-    const webSearch = buildWebSearchConfig(appConfig);
-    if (webSearch) {
-      payload.webSearch = webSearch;
-    }
 
     const buildInfo = buildBuildInfoPayload(appConfig?.interfaceConfig);
     if (buildInfo) {
@@ -405,3 +321,4 @@ router.get('/', async function (req, res) {
 });
 
 module.exports = router;
+module.exports.buildStartupPayload = buildStartupPayload;

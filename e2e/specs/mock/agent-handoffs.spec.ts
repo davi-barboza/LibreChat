@@ -81,7 +81,7 @@ async function openOrchestration(page: Page, form: Locator) {
   } else {
     await form.getByRole('button', { name: 'Add tools' }).click();
     await page
-      .getByRole('dialog', { name: 'Tool Library', exact: true })
+      .getByRole('dialog', { name: 'Tool library', exact: true })
       .getByRole('listitem')
       .filter({ hasText: 'Handoffs' })
       .getByRole('button', { name: 'Configure', exact: true })
@@ -97,7 +97,7 @@ async function closeOrchestration(page: Page) {
   await page.getByTestId('item-dialog').getByRole('button', { name: 'Close', exact: true }).click();
   await expect(page.getByTestId('item-dialog')).toBeHidden();
   const marketplace = page.getByRole('dialog', {
-    name: 'Tool Library',
+    name: 'Tool library',
     exact: true,
     includeHidden: true,
   });
@@ -108,7 +108,7 @@ async function closeOrchestration(page: Page) {
 
 async function startNewAgent(page: Page): Promise<Locator> {
   let form = await openAgentBuilder(page);
-  const createNewButton = form.getByRole('button', { name: 'Create New Agent' });
+  const createNewButton = form.getByRole('button', { name: 'Create new agent' });
   if (await createNewButton.isVisible().catch(() => false)) {
     await createNewButton.click();
     form = page.getByRole('form', { name: 'Agent configuration form' });
@@ -172,7 +172,7 @@ async function selectAgentForChat(page: Page, agentName: string): Promise<void> 
   await form.getByRole('combobox', { name: 'Agent', exact: true }).click();
   await page.getByRole('option', { name: agentName }).click();
   await expect(form.getByLabel('Agent name')).toHaveValue(agentName);
-  await form.getByRole('button', { name: 'Select Agent' }).click();
+  await form.getByRole('button', { name: 'Select agent' }).click();
   /** On narrow viewports the builder drawer stays open over the composer. */
   await closeMobileDrawer(page);
   await expect(page.getByRole('textbox', { name: 'Message input' })).toBeVisible();
@@ -285,7 +285,7 @@ test.describe('agent handoffs', () => {
       ).toHaveValue(HANDOFF_PROMPT_KEY);
 
       await closeOrchestration(page);
-      await reopenedForm.getByRole('button', { name: 'Select Agent' }).click();
+      await reopenedForm.getByRole('button', { name: 'Select agent' }).click();
       await closeMobileDrawer(page);
       await expect(page.getByRole('textbox', { name: 'Message input' })).toBeVisible();
 
@@ -521,8 +521,8 @@ test.describe('agent handoffs', () => {
 
       await closeOrchestration(page);
       await editForm.getByRole('button', { name: 'Version', exact: true }).click();
-      await expect(page.getByRole('heading', { name: 'Version History' })).toBeVisible();
-      const history = page.getByRole('list', { name: 'Version History' });
+      await expect(page.getByRole('heading', { name: 'Version history' })).toBeVisible();
+      const history = page.getByRole('list', { name: 'Version history' });
       const versionItems = history.getByRole('listitem');
       await expect(versionItems).toHaveCount(2);
       await expect(versionItems.first()).toHaveAttribute('aria-current', 'true');
@@ -633,8 +633,8 @@ test.describe('agent handoffs', () => {
       await form.getByRole('combobox', { name: 'Agent', exact: true }).click();
       await page.getByRole('option', { name: targetName }).click();
       await expect(form.getByLabel('Agent name')).toHaveValue(targetName);
-      await form.getByRole('button', { name: 'Delete Agent' }).click();
-      const dialog = page.getByRole('dialog', { name: 'Delete Agent' });
+      await form.getByRole('button', { name: 'Delete agent' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Delete agent' });
       await expect(dialog).toBeVisible();
       const [deleteResponse] = await Promise.all([
         page.waitForResponse(
@@ -1195,4 +1195,77 @@ test.describe('agent handoffs', () => {
       await cleanupAgent(page, leftId);
     }
   });
+});
+
+test('offers a hidden model preset as a handoff and executes its server-owned instructions', async ({
+  page,
+}, testInfo) => {
+  await page.goto('/c/new');
+  const token = await getAccessToken(page);
+  const targets = await fetchJson<Array<{ id: string; name: string }>>(
+    page,
+    '/api/agents/handoff-targets',
+    token,
+  );
+  const targetId = targets.find((target) => target.name === 'Preset Specialist')?.id;
+  expect(targetId).toBeTruthy();
+  if (!targetId) throw new Error('Preset handoff target missing');
+  expect(targets).toContainEqual(
+    expect.objectContaining({ id: targetId, name: 'Preset Specialist' }),
+  );
+  expect(JSON.stringify(targets)).not.toContain('specialist preset instructions');
+  const startup = await fetchJson<{ modelSpecs?: { list?: Array<{ name: string }> } }>(
+    page,
+    '/api/config',
+    token,
+  );
+  expect(startup.modelSpecs?.list?.some((spec) => spec.name === 'e2e-handoff-specialist')).toBe(
+    false,
+  );
+  let parent: AgentDetail | undefined;
+  try {
+    const form = await configureNewAgent(page, uniqueAgentName('Preset Router'));
+    const region = await openOrchestration(page, form);
+    await region.getByRole('combobox').click();
+    await expect(
+      page.getByRole('option', { name: 'Preset Specialist', exact: true }),
+    ).toBeVisible();
+    await page.getByRole('option', { name: 'Preset Specialist', exact: true }).click();
+    await expect(region.getByRole('combobox').first()).toContainText('Preset Specialist');
+    await page.screenshot({
+      path: testInfo.outputPath('preset-handoff-picker.png'),
+      animations: 'disabled',
+    });
+    await testInfo.attach('Preset handoff picker', {
+      path: testInfo.outputPath('preset-handoff-picker.png'),
+      contentType: 'image/png',
+    });
+    parent = await createConfiguredAgent(form);
+    expect(parent.edges).toContainEqual(
+      expect.objectContaining({ to: targetId, edgeType: 'handoff' }),
+    );
+    await selectAgentForChat(page, parent.name ?? '');
+    const label = `preset-${Date.now()}`;
+    const response = await sendMessageAndWaitForCompletion(
+      page,
+      handoffMarker(label, [
+        {
+          from: parent.id,
+          to: targetId,
+          targetInstructions: 'Use the specialist preset instructions.',
+        },
+      ]),
+    );
+    expect(response.ok()).toBeTruthy();
+    await expect(
+      messagesView(page).getByText(`E2E handoff complete ${label}: agent=${targetId}; received=`, {
+        exact: false,
+      }),
+    ).toBeVisible({ timeout: 30000 });
+    await expect(
+      messagesView(page).getByRole('button', { name: 'Transferred to Preset Specialist' }),
+    ).toBeVisible();
+  } finally {
+    await cleanupAgent(page, parent?.id);
+  }
 });

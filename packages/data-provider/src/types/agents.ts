@@ -1,19 +1,27 @@
 /* eslint-disable @typescript-eslint/no-namespace */
 import { z } from 'zod';
 import type {
-  FunctionTool,
-  ToolResources,
-  AgentToolOptions,
-  ToolApprovalGrantBinding,
-} from './tools';
+  TPlugin,
+  TAttachment,
+  MemoryScope,
+  MemoryAccess,
+  SkillsScope,
+  AgentProvider,
+  TMessageTrigger,
+} from '../schemas';
 import type { TPromptGroupSource, NativePromptSelection, LangfusePromptSelection } from '../types';
-import type { TAttachment, TPlugin, AgentProvider, MemoryScope, SkillsScope } from 'src/schemas';
+import type { FunctionTool, AgentToolOptions, ToolApprovalGrantBinding } from './tools';
 import type { TTokenUsageEvent, TContextUsageEvent, TPendingSteer } from './runs';
 import type { StatefulCodeEnvironment } from '../stateful-code';
+import type { ToolInputForm, ToolInputAnswer } from '../input';
+import type { DispatchedToolCall } from '../toolDispatch';
 import type { SummaryContentPart } from './content';
+import type { TSkillLearningStamp } from './skills';
+import type { TImageEdit } from '../imageEdit';
+import type { ToolCause } from './usage';
 import type { TFile } from './files';
 import { StepTypes, ContentTypes, ToolCallTypes } from './runs';
-import { ArtifactModes } from 'src/artifacts';
+import { ArtifactModes } from '../artifacts';
 import { EToolResources } from './tools';
 export {
   STATEFUL_CODE_ENVIRONMENTS,
@@ -22,7 +30,23 @@ export {
 } from '../stateful-code';
 export type { StatefulCodeEnvironment } from '../stateful-code';
 
+/**
+ * Why a run ended when a question or approval was left unanswered past its deadline. It is the
+ * text of the live error and of the error saved on the paused reply, so both read the same.
+ */
+export const APPROVAL_EXPIRED_ERROR = 'Approval expired before a decision was made';
+
 export namespace Agents {
+  export interface TerminalOutcome {
+    createdAt: number;
+    status: 'complete' | 'aborted' | 'error';
+    userMessageId: string;
+    responseMessageId: string;
+    clientRequestId?: string;
+    /** When the generation ended, on the same clock as `createdAt`. */
+    completedAt?: number;
+  }
+
   export type MessageType = 'human' | 'ai' | 'generic' | 'system' | 'function' | 'tool' | 'remove';
 
   export type ImageDetail = 'auto' | 'low' | 'high';
@@ -88,8 +112,7 @@ export namespace Agents {
   export type SubagentAttachmentCall = { id: string; agentId?: string; stepId?: string };
 
   export type ToolCall = {
-    /** Type ("tool_call") according to Assistants Tool Call Structure; optional literal
-     *  form included to mirror langchain's ToolCall, whose `type` is optional. */
+    /** Optional discriminator on saved tool calls. */
     type?: ToolCallTypes.TOOL_CALL | 'tool_call';
     /** The name of the tool to be called */
     name: string;
@@ -106,6 +129,8 @@ export namespace Agents {
     stepId?: string;
     /** If provided, the output of the tool call */
     output?: string;
+    /** The tool that ran when `name` is the dispatcher tool. */
+    dispatched?: DispatchedToolCall;
     /** Host-owned durable receipt for a detached ordinary tool result.
      * It lives beside the original call so reload, manual collection, and
      * automatic continuation all arbitrate the same result identity. */
@@ -133,6 +158,8 @@ export namespace Agents {
     argsTruncated?: true;
     /** Length of the full serialized `args`, present with `argsTruncated`. */
     argsLength?: number;
+    /** Preserves the requested execution mode if a subagent's argument preview omits it. */
+    subagentBackgroundRequested?: true;
     /** The server left out `subagent_content`; the full value loads on demand. */
     subagentContentOmitted?: true;
     /** Number of top-level parts in the omitted `subagent_content`. */
@@ -148,6 +175,15 @@ export namespace Agents {
     inputValidationError?: true;
     /** Server-stamped provenance; see `PartMetadata.executor`. */
     executor?: 'attached_workspace';
+    /**
+     * Server-stamped id of the skill a `skill` call loaded. Names are unique only per author,
+     * so this is what names the skill that ran; a call saved without it can vouch only for its
+     * output. Public share links leave it out.
+     */
+    skillId?: string;
+    /** Server stamp on a skill edit made under learning; see `TSkillLearningStamp`. Public share
+     *  links leave it out. */
+    skillLearning?: TSkillLearningStamp;
     /** Auth URL */
     auth?: string;
     /** Expiration time */
@@ -170,6 +206,18 @@ export namespace Agents {
       /** The reason the reviewer gave with the decision. */
       reason?: string;
     };
+    /**
+     * What this call asked the person before it could finish, oldest first. The last entry waits
+     * for an answer while it has none and the call has no output.
+     */
+    inputs?: ToolInputRecord[];
+  };
+
+  /** One question of a tool call, with the answer once it was given. */
+  export type ToolInputRecord = {
+    actionId: string;
+    form: ToolInputForm;
+    answer?: ToolInputAnswer;
   };
 
   export type ToolEndEvent = {
@@ -323,6 +371,8 @@ export namespace Agents {
     agentId?: string;
     groupId?: number;
     stepIndex?: number;
+    /** Added by the host: why the step's tool call gave no result. */
+    cause?: ToolCause;
   };
 
   /** Content part for aggregated message content */
@@ -334,6 +384,8 @@ export namespace Agents {
 
   /** User message metadata for rebuilding submission on reconnect */
   export interface UserMessageMeta {
+    /** The image area of the turn, so a paused run applies it again. */
+    imageEdit?: TImageEdit;
     /** Canonical, nonsecret revision used to verify owner-only private text. */
     privacyRevision?: string;
     messageId: string;
@@ -345,9 +397,11 @@ export namespace Agents {
      *  until reload). */
     manualSkills?: string[];
     alwaysAppliedSkills?: string[];
+    /** What started the turn, when no person sent it. */
+    trigger?: TMessageTrigger;
   }
 
-  /** Client-safe state for one MCP authorization prompt that remains actionable. */
+  /** Client-safe state for one sign-in prompt, of an MCP server or an action, that remains actionable. */
   export interface PendingMCPOAuthPrompt {
     stepId: string;
     runId?: string;
@@ -383,7 +437,7 @@ export namespace Agents {
       data?: unknown;
       [key: string]: unknown;
     }>;
-    /** Pending MCP authorization prompts projected from durable stream state. */
+    /** Pending sign-in prompts of MCP servers and actions, projected from durable stream state. */
     pendingOAuthPrompts?: PendingMCPOAuthPrompt[];
     /** Cumulative provider-reported usage for the run; backfills usage totals on resume */
     collectedUsage?: TTokenUsageEvent[];
@@ -401,6 +455,8 @@ export namespace Agents {
      * so a reconnecting client can rebuild its pending-steer chips.
      */
     pendingSteers?: TPendingSteer[];
+    /** This generation accepted manual compaction; its run steps show if it has started. */
+    pendingCompaction?: true;
   }
   /**
    * Represents a run step delta i.e. any changed fields on a run step during
@@ -447,7 +503,7 @@ export namespace Agents {
   /**
    * Mirrors the agents SDK's function tool-call variant: `arguments` may arrive as a
    * parsed object, and `output` is attached by LibreChat aggregation only once available
-   * (the legacy assistants `FunctionToolCall` requires both as string/present).
+   * (older stored function calls contain both as strings).
    */
   export type AgentFunctionToolCall = {
     id: string;
@@ -470,11 +526,14 @@ export namespace Agents {
    * - `ask_user_question`: agent invoked the `AskUserQuestion` tool to gather
    *   clarification; user replies with free-form text (or selects an option).
    *
-   * `tool_approval` is a permission gate; `ask_user_question` is a clarification
-   * channel — they share the {@link PendingAction} envelope but have different
+   * - `tool_input`: tools that already started need an answer from the user before
+   *   they can finish. The calls of one pause are answered together.
+   *
+   * `tool_approval` is a permission gate; the other two are clarification
+   * channels — they share the {@link PendingAction} envelope but have different
    * UI affordances and resume payloads.
    */
-  export type HumanInterruptType = 'tool_approval' | 'ask_user_question';
+  export type HumanInterruptType = 'tool_approval' | 'ask_user_question' | 'tool_input';
 
   /** String enum of decision kinds the user can make on a paused tool call. */
   export type ToolApprovalDecisionType = 'approve' | 'reject' | 'edit' | 'respond';
@@ -571,13 +630,32 @@ export namespace Agents {
     tool_call_id?: string;
   }
 
+  /** One tool call that waits for an answer. Mirrors the SDK's `ToolInputRequest`. */
+  export interface ToolInputRequest {
+    tool_call_id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+    request: ToolInputForm;
+    /** 1 for the first question of this call. */
+    round: number;
+  }
+
+  /** Interrupt payload for tool calls that wait for an answer. */
+  export interface ToolInputInterruptPayload {
+    type: 'tool_input';
+    /** Identifies this pause to the SDK, which takes no answer to another one. */
+    id: string;
+    requests: ToolInputRequest[];
+  }
+
   /**
    * Discriminated by `type`. Mirrors `@librechat/agents`'s `HumanInterruptPayload`
    * so the SDK's `Run.getInterrupt()` output can be embedded directly.
    */
   export type HumanInterruptPayload =
     | ToolApprovalInterruptPayload
-    | AskUserQuestionInterruptPayload;
+    | AskUserQuestionInterruptPayload
+    | ToolInputInterruptPayload;
 
   /**
    * Server-side record of a job that is waiting for user input.
@@ -587,6 +665,8 @@ export namespace Agents {
     /** Stable identifier used in approval URLs */
     actionId: string;
     streamId: string;
+    /** Agent that owns this pause, safe to echo in a resume request. */
+    resumeAgentId?: string;
     conversationId?: string;
     /** Stable per-turn identifier (LangGraph checkpoint_ns) when available */
     runId?: string;
@@ -629,6 +709,11 @@ export namespace Agents {
      * no longer reconstruct the ephemeral config — still rebuilds the same agent/graph.
      */
     resumeContext?: Record<string, unknown>;
+    /**
+     * Credits the paused turn held against its owner's balance. The run that continues after the
+     * decision holds as much again. Server-only; absent when balances were off.
+     */
+    heldCredits?: number;
     /** Server-only identities of the initialized participants bound to this pause. */
     resumeAgentIds?: string[];
     /**
@@ -643,7 +728,9 @@ export namespace Agents {
      * "Always allow", including pairs lazily resolved subagents reported. Resume rechecks
      * eligibility against them before remembering a tool.
      */
-    toolApprovalAliases?: Array<{ name: string; aliasName: string }>;
+    toolApprovalAliases?: Array<{ name: string; aliasName: string; present?: string }>;
+    /** Server-only remote A2A tasks waiting for an answer, canceled on stop or expiry. */
+    a2aPausedTasks?: Array<{ runtimeId: string; taskId: string }>;
   }
 
   export interface CodeExecutionApprovalTargetBinding {
@@ -694,6 +781,11 @@ export namespace Agents {
   /** Wire format for a batched ask-user-question response. */
   export interface AskUserQuestionsResolution {
     answers: Record<string, string>;
+  }
+
+  /** Wire format for a `tool_input` response: one answer for each waiting call, by its id. */
+  export interface ToolInputResolution {
+    inputs: Record<string, ToolInputAnswer>;
   }
 
   export interface ExtendedMessageContent {
@@ -827,7 +919,8 @@ export type Action = {
   settings?: Record<string, unknown>;
   metadata: ActionMetadata;
   version: number | string;
-} & ({ assistant_id: string; agent_id?: never } | { assistant_id?: never; agent_id: string });
+  agent_id: string;
+};
 
 export type ActionMetadata = {
   api_key?: string;
@@ -859,7 +952,8 @@ export type ActionMetadataRuntime = ActionMetadata & {
 export type MCP = {
   serverName: string;
   metadata: MCPMetadata;
-} & ({ assistant_id: string; agent_id?: never } | { assistant_id?: never; agent_id?: string });
+  agent_id?: string;
+};
 
 export type MCPMetadata = Omit<ActionMetadata, 'auth'> & {
   name?: string;
@@ -876,7 +970,8 @@ export type MCPAuth = ActionAuth;
 export type AgentToolType = {
   tool_id: string;
   metadata: ToolMetadata;
-} & ({ assistant_id: string; agent_id?: never } | { assistant_id?: never; agent_id?: string });
+  agent_id?: string;
+};
 
 export type ToolMetadata = TPlugin;
 
@@ -1029,6 +1124,8 @@ export type AgentSubagentGraph = {
 
 export type AgentSubagentsConfig = {
   enabled?: boolean;
+  /** Enables saved graph teams independently. Omitted legacy records follow enabled. */
+  graphsEnabled?: boolean;
   /** When true (default), the agent may spawn itself in an isolated context. */
   allowSelf?: boolean;
   /** Share current-turn files with authorized descendants. Off unless explicitly enabled. */
@@ -1123,13 +1220,34 @@ export const sdkRuntimeBindingSchema = z
   })
   .strict();
 
+/** A remote A2A agent as the agent builder lists it. */
+export interface A2AAgentOption {
+  /** Its key in `endpoints.agents.sdkRuntimes`. */
+  id: string;
+  label: string;
+}
+
+/** What the remote agent's card says of it, as plain text. */
+export interface A2AAgentSummary {
+  name: string;
+  description: string;
+  host: string;
+}
+
 export type SdkRuntimeBinding = z.infer<typeof sdkRuntimeBindingSchema>;
+
+/** `a2a` is a remote A2A agent. `other` is every other runtime, also one that is configured no more. */
+export type AgentRuntimeKind = 'a2a' | 'other';
 
 export type Agent = {
   _id?: string;
   id: string;
+  /** Whether the agent's image tool can edit a selected area of an image. */
+  imageEdit?: boolean;
   name: string | null;
   author?: string | null;
+  /** Marketplace copies only; `disabled` is a takedown, and chat refuses the agent. */
+  marketplace?: { listingId?: unknown; disabled?: boolean };
   /** The original custom endpoint name, lowercased */
   endpoint?: string | null;
   authorName?: string | null;
@@ -1141,6 +1259,8 @@ export type Agent = {
   /** Links these instructions to a native prompt group revision instead of inline text. */
   instructionsPrompt?: AgentInstructionsPrompt | RestrictedAgentInstructionsPrompt | null;
   tools?: string[];
+  /** The MCP servers that the agent's tools come from. */
+  mcpServerNames?: string[];
   tool_kwargs?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
   provider: AgentProvider;
@@ -1155,6 +1275,14 @@ export type Agent = {
   edges?: GraphEdge[];
   end_after_tools?: boolean;
   hide_sequential_outputs?: boolean;
+  /** Treats the agent's model as unable to read images, so the run gives it a short text note
+   *  in place of each image. Off leaves the decision to librechat.yaml. */
+  text_only?: boolean;
+  /** Whether a caller's model parameters count for this agent. Read it with `callerMay`. */
+  allow_parameter_overrides?: boolean | null;
+  /** Whether a caller's or a project's instructions are added after this agent's own. Read it
+   *  with `callerMay`. */
+  allow_caller_instructions?: boolean | null;
   /** Per-agent opt-in for stateful code sessions (requires the app-level capability). */
   stateful_code_sessions?: boolean;
   /** Stateful workspace sharing scope. Defaults to one workspace per user. */
@@ -1166,10 +1294,12 @@ export type Agent = {
   code_environment_ids?: string[];
   /** Default attached workspace for new chats; empty means no agent default. */
   code_workspace_id?: string;
+  /** Additional roots on the default workspace’s machine, preselected for new chats. */
+  code_additional_workspace_ids?: string[];
   repositoryInstructions?: 'prefer' | 'defer' | 'off';
   /** Non-secret Git authorship injected into this agent's sandboxed commands. */
   git_identity?: AgentGitIdentity | null;
-  artifacts?: ArtifactModes;
+  artifacts?: ArtifactModes | '';
   recursion_limit?: number;
   isPublic?: boolean;
   /**
@@ -1191,6 +1321,8 @@ export type Agent = {
   owner_contact?: AgentOwnerContact;
   /** Per-tool configuration options (deferred loading, allowed callers, etc.) */
   tool_options?: AgentToolOptions;
+  /** The tools and MCP servers that use one of its secrets. The server keeps this list. */
+  secret_tools?: string[];
   /** Attached action registrations, each `${encodedDomain}${actionDelimiter}${action_id}` */
   actions?: string[];
   /** Optional allowlist of skill ObjectIds. Only applies when `skills_enabled`. */
@@ -1206,7 +1338,146 @@ export type Agent = {
   subagents?: AgentSubagentsConfig;
   /** Memory partition: `agent` isolates memories per (user, agent); default shared pool */
   memory_scope?: MemoryScope;
+  /** `read` or `none`; unset leaves it to the entry point. The memory tool adds writing. */
+  memory_access?: MemoryAccess | null;
+  /** In lists only: what the agent runs on, when that is not a model set up here. */
+  runtime?: AgentRuntimeKind;
 };
+
+/** Who may use a secret of an agent. */
+export interface AgentSecretUses {
+  /** Commands on connected computers, which find it in the variable of its name. */
+  coding: boolean;
+  /** The fields of built-in tools and MCP servers that it fills. */
+  fields?: AgentSecretFieldUse[];
+}
+
+export interface AgentSecretFieldUse {
+  /** A built-in tool by its key, or an MCP server with its prefix. */
+  tool: string;
+  field: string;
+  /** The server has another address or other headers now, so it does not get the value. */
+  changed?: true;
+}
+
+/** Something that a tool asks for, and that a secret can fill. */
+export interface AgentSecretField {
+  name: string;
+  title?: string;
+  required: boolean;
+  /** Whether the value is a secret. An address or an index name is not. */
+  sensitive: boolean;
+}
+
+/** A tool or MCP server of the agent, and what a secret can do for it. */
+export interface AgentSecretTool {
+  tool: string;
+  kind: 'mcp' | 'builtin';
+  name?: string;
+  icon?: string;
+  /** Whether the agent still has the tool. One without it stays listed while a secret is on. */
+  attached: boolean;
+  fields: AgentSecretField[];
+  /** Whether a field without a secret is filled by each person. Otherwise it stays empty. */
+  combines: boolean;
+  /** Why no secret can be switched on for it. */
+  blocked?: 'signs_in' | 'no_key' | 'unavailable';
+}
+
+/** A secret of an agent, as its editors see it. It never holds the value or a part of it. */
+export interface AgentSecret {
+  name: string;
+  /** The only hosts that receive the value from a command, in a request header. */
+  hosts: string[];
+  uses: AgentSecretUses;
+  /** For people who enter a value of their own, who can all read it. */
+  note?: string;
+  /** Whether a value is there. */
+  saved: boolean;
+  /** Why a value that was saved is gone. */
+  lost?: 'account_deleted';
+  setAt?: string;
+  /** Who saved the value, while that account exists. */
+  setBy?: { id: string; name?: string };
+}
+
+/** Who may run the agent, and so has it use its secrets. */
+export interface AgentSecretAudience {
+  public: boolean;
+  users: number;
+  groups: number;
+  roles: number;
+}
+
+export interface AgentSecretsResponse {
+  secrets: AgentSecret[];
+  tools: AgentSecretTool[];
+  audience: AgentSecretAudience;
+  limits: { maxPerAgent: number; maxNoteLength: number };
+}
+
+export interface AgentSecretRequest {
+  agentId: string;
+  name: string;
+}
+
+/** Without a value, the one that is saved stays. Without `fields`, they stay as they are. */
+export interface SaveAgentSecretRequest extends AgentSecretRequest {
+  hosts: string[];
+  uses: { coding: boolean; fields?: SaveAgentSecretFieldUse[] };
+  note?: string;
+  value?: string;
+}
+
+export interface SaveAgentSecretFieldUse extends Pick<AgentSecretFieldUse, 'tool' | 'field'> {
+  /** Allows the server where it is now, after it changed. */
+  renew?: true;
+}
+
+/** Why a request for a secret was refused. The client has a text for each. */
+export type AgentSecretRefusal =
+  | 'agent_not_found'
+  | 'secret_not_found'
+  | 'secrets_disabled'
+  | 'invalid_request'
+  | 'invalid_name'
+  | 'invalid_value'
+  | 'invalid_hosts'
+  | 'invalid_tool'
+  | 'hosts_needed'
+  | 'note_too_long'
+  | 'name_taken'
+  | 'too_many_secrets'
+  | 'values_too_long'
+  | 'value_needed'
+  | 'internal_error';
+
+/**
+ * A secret of an agent for which this person can save a value of their own. It is used where they
+ * run the agent on their own computer.
+ */
+export interface OwnAgentSecret {
+  agentId: string;
+  /** Missing where the person can no longer open the agent. */
+  agentName?: string;
+  name: string;
+  /** Where the value is sent. With a saved value, only the hosts that were there when it was saved. */
+  hosts: string[];
+  /** Hosts that an editor added since. The value goes there once the person saves it again. */
+  newHosts?: string[];
+  note?: string;
+  setAt?: string;
+}
+
+export interface OwnAgentSecretsResponse {
+  secrets: OwnAgentSecret[];
+}
+
+/** `hosts` are the ones the person was shown. */
+export interface SaveOwnAgentSecretRequest extends AgentSecretRequest {
+  value: string;
+  hosts: string[];
+}
 
 export type TAgentsMap = Record<string, Agent | undefined>;
 
@@ -1235,6 +1506,7 @@ export type AgentCreateParams = {
   | 'code_environment_id'
   | 'code_environment_ids'
   | 'code_workspace_id'
+  | 'code_additional_workspace_ids'
   | 'repositoryInstructions'
   | 'artifacts'
   | 'recursion_limit'
@@ -1248,6 +1520,10 @@ export type AgentCreateParams = {
   | 'skills_scope'
   | 'subagents'
   | 'memory_scope'
+  | 'memory_access'
+  | 'text_only'
+  | 'allow_parameter_overrides'
+  | 'allow_caller_instructions'
 >;
 
 export type AgentUpdateParams = {
@@ -1260,7 +1536,7 @@ export type AgentUpdateParams = {
   /** Links these instructions to a native prompt group revision; `null` removes the link. */
   instructionsPrompt?: AgentInstructionsPrompt | null;
   tools?: Array<FunctionTool | string>;
-  tool_resources?: ToolResources;
+  tool_resources?: AgentToolResources;
   provider?: AgentProvider;
   model?: string | null;
   model_parameters?: AgentModelParameters;
@@ -1276,6 +1552,7 @@ export type AgentUpdateParams = {
   | 'code_environment_ids'
   | 'git_identity'
   | 'code_workspace_id'
+  | 'code_additional_workspace_ids'
   | 'repositoryInstructions'
   | 'artifacts'
   | 'recursion_limit'
@@ -1289,6 +1566,10 @@ export type AgentUpdateParams = {
   | 'skills_scope'
   | 'subagents'
   | 'memory_scope'
+  | 'memory_access'
+  | 'text_only'
+  | 'allow_parameter_overrides'
+  | 'allow_caller_instructions'
 >;
 
 /**
@@ -1330,3 +1611,10 @@ export type AgentFile = {
   object: string;
   purpose: 'fine-tune' | 'fine-tune-results' | 'agents' | 'agents_output';
 };
+
+/** Display identity shared by saved agents and model-spec transcript targets. */
+export type AgentDisplay = Pick<
+  Agent,
+  'id' | 'name' | 'provider' | 'model' | 'avatar' | 'runtime' | 'sdk_runtime'
+>;
+export type ModelSpecHandoffTarget = AgentDisplay;

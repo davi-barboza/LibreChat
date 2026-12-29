@@ -112,30 +112,36 @@ describe('Dropdown compact recipe', () => {
       'transition-none',
       'rounded-lg',
     );
-    expect(trigger).not.toHaveClass('px-3', 'py-2', 'text-sm', 'transition-all');
+    expect(trigger).not.toHaveClass(
+      'px-3',
+      'py-2',
+      'text-sm',
+      'transition-colors',
+      'transition-all',
+    );
   });
 });
 
 describe('Dropdown ink', () => {
-  const trigger = (variant?: 'field') => {
+  const trigger = (variant?: 'field' | 'tray') => {
     render(<Dropdown value="24h" options={OPTIONS} ariaLabel="Clock" variant={variant} />);
     return screen.getByRole('combobox');
   };
 
-  it('keeps the field ink on a field trigger in every state', () => {
-    const field = trigger('field');
-
-    expect(field).toHaveClass('text-field-text');
-    expect(field).not.toHaveClass('text-text-primary');
-    expect(field).not.toHaveClass('hover:text-text-primary');
-    expect(field).not.toHaveClass('disabled:hover:text-text-primary');
-  });
-
   it('keeps the primary ink and its hover on a default trigger', () => {
     const plain = trigger();
 
-    expect(plain).toHaveClass('text-text-primary', 'hover:text-text-primary');
+    expect(plain).toHaveClass('text-text-primary', 'hover:text-text-primary', 'transition-colors');
+    expect(plain).toHaveClass('motion-reduce:transition-none');
+    expect(plain).not.toHaveClass('transition-all');
     expect(plain).not.toHaveClass('text-field-text');
+  });
+
+  it('draws the field of a tray with the border of an Input there', () => {
+    const tray = trigger('tray');
+
+    expect(tray).toHaveClass('text-field-text', 'border-border-medium');
+    expect(tray).not.toHaveClass('border-border-control');
   });
 });
 

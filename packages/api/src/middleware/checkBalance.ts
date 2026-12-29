@@ -7,14 +7,13 @@ import {
 } from 'librechat-data-provider';
 import type {
   BalanceReservationRequest,
+  BalanceReservationTransfer,
   BalanceReservationRenewal,
   BalanceReservationRelease,
   BalanceReservationResult,
   IBalanceUpdate,
   BalanceConfig,
 } from '@librechat/data-schemas';
-import type { Response } from 'express';
-import type { ServerRequest } from '~/types/http';
 import { buildBalanceUpdateFields } from './balance';
 
 interface TxData {
@@ -51,6 +50,11 @@ export interface CheckBalanceDeps {
 export interface BalanceReservation {
   /** Idempotent; stops renewal. A failed release is logged and left to expire. */
   release: () => Promise<void>;
+}
+
+/** A reservation and what it holds, in credits. */
+export interface HeldBalance extends BalanceReservation {
+  credits: number;
 }
 
 /** The balance reservations admitted during one turn. */
@@ -116,9 +120,17 @@ function holdReservation(
     amount,
     ttlMs,
     expiresAt,
-  }: { user: string; reservationId: string; amount: number; ttlMs: number; expiresAt: Date },
+    renewed = true,
+  }: {
+    user: string;
+    reservationId: string;
+    amount: number;
+    ttlMs: number;
+    expiresAt: Date;
+    renewed?: boolean;
+  },
   deps: Pick<CheckBalanceDeps, 'renewBalanceReservation' | 'releaseBalanceReservation'>,
-): BalanceReservation {
+): HeldBalance {
   const retryEveryMs = Math.min(ttlMs / 20, 5_000);
   let timer: NodeJS.Timeout | undefined;
   let released: Promise<void> | undefined;
@@ -144,11 +156,12 @@ function holdReservation(
     );
   }
 
-  if (amount > 0) {
+  if (renewed && amount > 0) {
     scheduleFrom(expiresAt);
   }
 
   return {
+    credits: amount,
     release: () => {
       clearTimeout(timer);
       released ??= deps
@@ -191,15 +204,55 @@ function buildInitialBalance(user: string, config?: BalanceConfig): IBalanceUpda
 }
 
 /**
+ * What a reservation applies to the balance record: its start when the user has none, and the
+ * refills that this deployment grants now.
+ */
+export function getBalanceTerms(
+  user: string,
+  config?: BalanceConfig,
+): Pick<BalanceReservationRequest, 'initialBalance' | 'refillPolicy'> {
+  const initialBalance = buildInitialBalance(user, config);
+  if (config == null) return { initialBalance };
+  // Initialization fields must never restore credits or restart an existing period.
+  const {
+    user: _user,
+    tokenCredits: _credits,
+    allotment: _allotment,
+    allottedAt: _allottedAt,
+    lastRefill: _lastRefill,
+    ...policy
+  } = buildBalanceUpdateFields(config, null, user);
+  return {
+    initialBalance,
+    refillPolicy: { autoRefillEnabled: false, refillMode: config.refillMode ?? 'add', ...policy },
+  };
+}
+
+/**
  * Admits a request against the user's balance and holds its token cost until the returned
  * reservation is released, so concurrent requests are admitted only against credits that no
  * other in-flight request holds. A missing balance record is created from `startBalance`.
  * Throws with the balance info if the credits are insufficient.
  */
 export async function checkBalance(
-  { req, res, txData }: { req: ServerRequest; res: Response; txData: TxData },
+  /** `req` and `res` only reach `logViolation`. */
+  {
+    req,
+    res,
+    txData,
+    handoverId,
+  }: {
+    req: unknown;
+    res: unknown;
+    txData: TxData;
+    /**
+     * Set when another process goes on holding the reservation, with `takeOverBalance` and this
+     * id. It is not renewed here: if nobody takes it over or releases it, it expires.
+     */
+    handoverId?: string;
+  },
   deps: CheckBalanceDeps,
-): Promise<BalanceReservation> {
+): Promise<HeldBalance> {
   const { user, model, endpoint, valueKey, tokenType, amount, endpointTokenConfig } = txData;
   const multiplier = deps.getMultiplier({
     valueKey,
@@ -207,9 +260,11 @@ export async function checkBalance(
     model,
     endpoint,
     endpointTokenConfig,
+    /** A long prompt is charged at its tier's price, so that is the price to hold it at. */
+    inputTokenCount: tokenType === 'prompt' ? amount : undefined,
   });
   const tokenCost = amount * multiplier;
-  const reservationId = randomUUID();
+  const reservationId = handoverId ?? randomUUID();
   const ttlMs = getReservationTtlMs(deps.balanceConfig);
 
   logger.debug('[Balance.check] Reserving token cost', {
@@ -225,34 +280,26 @@ export async function checkBalance(
   });
 
   const expiresAt = new Date(Date.now() + ttlMs);
-  let refillPolicy: BalanceReservationRequest['refillPolicy'];
-  if (deps.balanceConfig != null) {
-    // Initialization fields must never restore credits or restart an existing period.
-    const {
-      user: _user,
-      tokenCredits: _credits,
-      allotment: _allotment,
-      allottedAt: _allottedAt,
-      lastRefill: _lastRefill,
-      ...policy
-    } = buildBalanceUpdateFields(deps.balanceConfig, null, user);
-    refillPolicy = {
-      autoRefillEnabled: false,
-      refillMode: deps.balanceConfig.refillMode ?? 'add',
-      ...policy,
-    };
-  }
   const result = await deps.reserveBalance({
     user,
     reservationId,
     amount: tokenCost,
     expiresAt,
-    initialBalance: buildInitialBalance(user, deps.balanceConfig),
-    ...(refillPolicy != null ? { refillPolicy } : {}),
+    ...getBalanceTerms(user, deps.balanceConfig),
   });
 
   if (result?.reserved) {
-    return holdReservation({ user, reservationId, amount: tokenCost, ttlMs, expiresAt }, deps);
+    return holdReservation(
+      {
+        user,
+        reservationId,
+        amount: tokenCost,
+        ttlMs,
+        expiresAt,
+        renewed: handoverId == null,
+      },
+      deps,
+    );
   }
 
   if (!result) {
@@ -273,4 +320,34 @@ export async function checkBalance(
 
   await deps.logViolation(req, res, type, errorMessage, 0);
   throw new Error(JSON.stringify(errorMessage));
+}
+
+export interface TakeOverBalanceDeps
+  extends Pick<
+    CheckBalanceDeps,
+    'renewBalanceReservation' | 'releaseBalanceReservation' | 'balanceConfig'
+  > {
+  takeBalanceReservation: (params: BalanceReservationTransfer) => Promise<boolean>;
+}
+
+/**
+ * Goes on holding what `checkBalance` reserved for a `handoverId`, in one conditional write.
+ * Resolves to `undefined` when that reservation is gone or was taken over before.
+ */
+export async function takeOverBalance(
+  { user, handoverId, credits }: { user: string; handoverId: string; credits: number },
+  deps: TakeOverBalanceDeps,
+): Promise<HeldBalance | undefined> {
+  const reservationId = randomUUID();
+  const ttlMs = getReservationTtlMs(deps.balanceConfig);
+  const expiresAt = new Date(Date.now() + ttlMs);
+  const taken = await deps.takeBalanceReservation({
+    user,
+    reservationId: handoverId,
+    nextId: reservationId,
+    expiresAt,
+  });
+  return taken
+    ? holdReservation({ user, reservationId, amount: credits, ttlMs, expiresAt }, deps)
+    : undefined;
 }

@@ -5,6 +5,7 @@ import { mathFromMarkdown } from 'mdast-util-math';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { directive } from 'micromark-extension-directive';
 import { directiveFromMarkdown } from 'mdast-util-directive';
+import { artifactDirective } from '../markdown/artifact';
 
 export type MarkdownBlock = {
   /** Exact source slice for this top-level block. */
@@ -17,7 +18,7 @@ export type MarkdownBlock = {
   mermaidCount: number;
 };
 
-type MdastNode = {
+export type MdastNode = {
   type: string;
   name?: string;
   lang?: string | null;
@@ -95,15 +96,20 @@ const countWithin = (
  * supersub, single-dollar math) never cross a top-level block, so they are
  * intentionally omitted.
  */
-const parseToMdast = (content: string): MdastNode =>
+export const parseToMdast = (content: string): MdastNode =>
   fromMarkdown(content, {
-    extensions: [gfm(), directive(), math({ singleDollarTextMath: false })],
+    extensions: [
+      gfm({ singleTilde: false }),
+      directive(),
+      artifactDirective(),
+      math({ singleDollarTextMath: false }),
+    ],
     mdastExtensions: [gfmFromMarkdown(), directiveFromMarkdown(), mathFromMarkdown()],
   }) as MdastNode;
 
 type SplitResult = {
   blocks: MarkdownBlock[];
-  /** Offset where the final two blocks start; the last boundary may still disappear. */
+  /** Start of the tail whose block boundaries may still change. */
   reparseStart: number;
   /** Number of blocks before reparseStart, even after the tail merges into one block. */
   stableBlockCount: number;
@@ -126,6 +132,30 @@ const lineStartOf = (content: string, offset: number): number => {
   return /^[ \t]*$/.test(content.slice(lineStart, offset)) ? lineStart : offset;
 };
 
+const canReusePrevious = (text: string, previous: MdastNode, last: MdastNode): boolean => {
+  const end = previous.position?.end?.offset;
+  const start = last.position?.start?.offset;
+  if (end == null || start == null) {
+    return false;
+  }
+  if (previous.type === 'table') {
+    // Without a blank line a provisional heading like "#" can still become a row.
+    return /^\r?\n[ \t]*\r?\n/.test(text.slice(end, start));
+  }
+
+  // After a blank line an unindented letter cannot continue the previous block.
+  // A digit could still become a list marker ("1" to "1."), even across that gap.
+  return (
+    last.type === 'paragraph' &&
+    (previous.type === 'paragraph' ||
+      previous.type === 'list' ||
+      previous.type === 'blockquote' ||
+      previous.type === 'code') &&
+    /^\r?\n\r?\n$/.test(text.slice(end, start)) &&
+    /[A-Za-z]/.test(text.charAt(start))
+  );
+};
+
 /**
  * Parse `text` and split it into per-node blocks. Returns the parsed nodes
  * instead when the text cannot be rendered block-by-block and must instead
@@ -143,7 +173,11 @@ const splitBlocks = (text: string): SplitResult | WholeMessage => {
   }
 
   const blocks: MarkdownBlock[] = [];
-  const stableBlockCount = Math.max(0, children.length - 2);
+  let stableBlockCount = Math.max(0, children.length - 2);
+  const previous = children[children.length - 2];
+  if (previous && canReusePrevious(text, previous, children[children.length - 1])) {
+    stableBlockCount++;
+  }
   let reparseStart = 0;
 
   for (const node of children) {
@@ -197,7 +231,7 @@ export type MarkdownSplitter = (content: string) => MarkdownBlock[];
 /**
  * Create an isolated splitter cache for one markdown surface. MarkdownBlocks
  * keeps one instance per mounted message so concurrent streams cannot evict
- * one another's active tail. The tail includes the preceding block because an
+ * one another's active tail. The tail usually includes the preceding block because an
  * unfinished marker (such as `***` or `#`) can stop interrupting it when more
  * text arrives. Reusing that block before the boundary settles loses paragraph
  * and lazy list/blockquote continuations.

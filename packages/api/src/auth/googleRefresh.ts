@@ -1,15 +1,16 @@
 import { Types } from 'mongoose';
 import { logger } from '@librechat/data-schemas';
 import type { IUser } from '@librechat/data-schemas';
-import type { FilterQuery } from 'mongoose';
+import type { QueryFilter } from 'mongoose';
 import type { AdminExchangeResponse } from '~/auth/exchange';
 import { SERVICE_REQUEST_TIMEOUT_MS } from '~/utils/timeouts';
 import { serializeUserForExchange } from '~/auth/exchange';
+import { isAuthUserDeletionFenced } from './userDocCache';
 import { AdminRefreshError } from '~/auth/refresh';
+import { JWT_USER_PROJECTION } from './jwt';
 
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const GOOGLE_USERINFO_ENDPOINT = 'https://openidconnect.googleapis.com/v1/userinfo';
-const SAFE_USER_PROJECTION = '-password -__v -totpSecret -backupCodes';
 
 interface GoogleTokenset {
   access_token?: string;
@@ -29,7 +30,7 @@ export interface MintedGoogleAdminToken {
 
 export interface GoogleAdminRefreshDeps {
   findUsers: (
-    filter: FilterQuery<IUser>,
+    filter: QueryFilter<IUser>,
     projection: string,
     options: { sort: Record<string, 1 | -1>; limit: number },
   ) => Promise<IUser[]>;
@@ -183,7 +184,7 @@ async function resolveAdminUser(
   options: GoogleAdminRefreshOptions,
 ): Promise<IUser> {
   if (options.userId && Types.ObjectId.isValid(options.userId)) {
-    const direct = await deps.getUserById(options.userId, SAFE_USER_PROJECTION);
+    const direct = await deps.getUserById(options.userId, JWT_USER_PROJECTION);
     if (direct) {
       if (direct.googleId !== googleId) {
         throw new AdminRefreshError(
@@ -210,10 +211,10 @@ async function resolveAdminUser(
     }
   }
 
-  const filter = (
-    options.tenantId ? { googleId, tenantId: options.tenantId } : { googleId }
-  ) as FilterQuery<IUser>;
-  const matches = await deps.findUsers(filter, SAFE_USER_PROJECTION, {
+  const filter: QueryFilter<IUser> = options.tenantId
+    ? { googleId, tenantId: options.tenantId }
+    : { googleId };
+  const matches = await deps.findUsers(filter, JWT_USER_PROJECTION, {
     sort: { updatedAt: -1 },
     limit: 2,
   });
@@ -270,6 +271,9 @@ export async function applyGoogleAdminRefresh(
   const tokenset = await fetchGoogleTokenset(configured);
   const googleId = await resolveGoogleSub(tokenset, configured.clientId);
   const user = await resolveAdminUser(googleId, deps, options);
+  if (isAuthUserDeletionFenced(user)) {
+    throw new AdminRefreshError('USER_NOT_FOUND', 401, 'No user found for the refreshed identity');
+  }
 
   if (deps.isEmailAllowed && !(await deps.isEmailAllowed(user))) {
     throw new AdminRefreshError(

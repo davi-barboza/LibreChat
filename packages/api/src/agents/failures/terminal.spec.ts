@@ -1,11 +1,22 @@
 import { errors } from 'undici';
-import { ErrorTypes, ViolationTypes } from 'librechat-data-provider';
+import { ProviderTextProtectionError } from '@librechat/agents';
+import {
+  ErrorTypes,
+  ViolationTypes,
+  DEFAULT_MAX_PROVIDER_ERROR_CHARS,
+} from 'librechat-data-provider';
 import {
   getUpstreamModelErrorMetadata,
+  getUserFacingRequestError,
   getUserFacingGenerationError,
   createTerminalRunErrorObserver,
 } from './terminal';
 import { ContentFilterError } from '../../middleware/contentFilter';
+import { RunGrantPolicyError } from '../authority/policy';
+import { validateEndpointURL } from '~/auth/domain';
+import { SdkAgentRuntimeError } from '../sdk';
+import { getHostErrorMessage } from './host';
+import { A2ARunError } from '../a2a/errors';
 
 describe('terminal agent-run error logging', () => {
   it('logs stable upstream metadata and deterministic trace correlation', () => {
@@ -75,7 +86,7 @@ describe('terminal agent-run error logging', () => {
         JSON.stringify({
           type: 'upstream_model_error',
           status: 400,
-          message: '400 Request rejected: this prompt cannot be masked safely',
+          message: 'Request rejected: this prompt cannot be masked safely',
         }),
     );
   });
@@ -285,6 +296,161 @@ describe('terminal agent-run error logging', () => {
     );
   });
 
+  /** A parser reading `parts` off a Vertex candidate that omitted them, as in #18910. */
+  const parserFault = () => new TypeError("Cannot read properties of undefined (reading 'length')");
+
+  it('logs our own runtime fault as a host failure with its call sites and no message', () => {
+    const logger = { error: jest.fn() };
+    const observer = createTerminalRunErrorObserver({
+      logger,
+      responseMessageId: '78847296-b174-4127-a342-78efa427d4a5',
+      source: '[Agent API]',
+      protectionEnabled: true,
+    });
+    const fault = parserFault();
+    observer.modelCallback.handleLLMError(fault);
+
+    observer.log(new Error('graph failed', { cause: fault }));
+
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    const [message, metadata] = logger.error.mock.calls[0];
+    expect(message).toBe('[Agent API] Model call failed in host code');
+    expect(metadata).toEqual({
+      type: 'Error',
+      errorCode: 'MODEL_CALL_INTERNAL_ERROR',
+      errorOrigin: 'host',
+      errorType: 'TypeError',
+      frames: expect.any(Array),
+      traceId: expect.any(String),
+    });
+    expect(metadata.frames.length).toBeGreaterThan(0);
+    expect(metadata.frames.every((frame: string) => frame.startsWith('at '))).toBe(true);
+    expect(metadata.frames[0]).toContain('terminal.spec.ts');
+    expect(JSON.stringify(metadata)).not.toContain('reading');
+  });
+
+  it('keeps a value the fault message quotes out of its logged frames', () => {
+    const logger = { error: jest.fn() };
+    const observer = createTerminalRunErrorObserver({
+      logger,
+      source: '[Agent API]',
+      protectionEnabled: true,
+    });
+    const fault = new TypeError(
+      "Cannot create property 'x' on string 'PRIVATE-VALUE\n    at forged (private.js:1:1)'",
+    );
+    observer.modelCallback.handleLLMError(fault);
+
+    observer.log(fault);
+
+    const [, metadata] = logger.error.mock.calls[0];
+    expect(metadata.errorCode).toBe('MODEL_CALL_INTERNAL_ERROR');
+    expect(JSON.stringify(metadata)).not.toMatch(/PRIVATE-VALUE|forged/);
+    expect(metadata.frames[0]).toContain('terminal.spec.ts');
+  });
+
+  it('logs no frames from a stack that was rewritten', () => {
+    const logger = { error: jest.fn() };
+    const observer = createTerminalRunErrorObserver({
+      logger,
+      source: '[Agent API]',
+      protectionEnabled: true,
+    });
+    const fault = parserFault();
+    fault.stack = 'PRIVATE-VALUE\n    at forged (private.js:1:1)';
+    observer.modelCallback.handleLLMError(fault);
+
+    observer.log(fault);
+
+    const [, metadata] = logger.error.mock.calls[0];
+    expect(metadata).toMatchObject({ errorCode: 'MODEL_CALL_INTERNAL_ERROR', frames: [] });
+  });
+
+  it.each([
+    ['a runtime fault with a status', () => Object.assign(parserFault(), { status: 500 }), '500'],
+    [
+      'a transport failure',
+      () => new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }),
+      '_OTHER',
+    ],
+  ])('still logs %s as an upstream model error', (_label, make, errorType) => {
+    const logger = { error: jest.fn() };
+    const observer = createTerminalRunErrorObserver({
+      logger,
+      source: '[Agent API]',
+      protectionEnabled: true,
+    });
+    const failure = make();
+    observer.modelCallback.handleLLMError(failure);
+
+    observer.log(failure);
+
+    expect(logger.error).toHaveBeenCalledWith(
+      '[Agent API] Upstream model error',
+      expect.objectContaining({ errorCode: 'UPSTREAM_MODEL_ERROR', errorType }),
+    );
+  });
+
+  it.each([
+    [true, { type: 'upstream_model_error', internal: true }],
+    [
+      false,
+      {
+        type: 'upstream_model_error',
+        internal: true,
+        message: "Cannot read properties of undefined (reading 'length')",
+      },
+    ],
+  ])('marks our own runtime fault internal with protection=%s', (protectionEnabled, payload) => {
+    const observer = createTerminalRunErrorObserver({
+      logger: { error: jest.fn() },
+      source: '[Agent API]',
+      protectionEnabled,
+    });
+    const fault = parserFault();
+    observer.modelCallback.handleLLMError(fault);
+
+    expect(observer.getUserFacingError(fault, () => 'fallback')).toBe(
+      'The model provider could not complete this request.\n' + JSON.stringify(payload),
+    );
+  });
+
+  it.each([
+    ['a RangeError', new RangeError('Invalid array length'), { internal: true }],
+    [
+      'a runtime fault with a status',
+      Object.assign(parserFault(), { status: 500 }),
+      { status: 500 },
+    ],
+    ['a bare terminated TypeError', new TypeError('terminated'), {}],
+    [
+      'a connect failure coded in its cause',
+      new TypeError('connect failed', { cause: { code: 'ECONNREFUSED' } }),
+      {},
+    ],
+    [
+      'an AWS SDK rejection without a status',
+      Object.assign(new Error('Duplicate document names'), {
+        name: 'ValidationException',
+        $metadata: { httpStatusCode: 400 },
+      }),
+      {},
+    ],
+    ['a plain provider error', new Error('Something failed upstream'), {}],
+  ])('classifies %s', (_label, failure, fields) => {
+    const observer = createTerminalRunErrorObserver({
+      logger: { error: jest.fn() },
+      source: '[Agent API]',
+      protectionEnabled: true,
+    });
+    observer.modelCallback.handleLLMError(failure);
+
+    expect(observer.getUserFacingError(failure, () => 'fallback')).toBe(
+      'The model provider could not complete this request.\n' +
+        JSON.stringify({ type: 'upstream_model_error', ...fields }),
+    );
+  });
+
   it.each([
     [200, 'stream_stalled', 'model_stream_stalled'],
     [502, '502', 'upstream_model_error'],
@@ -397,6 +563,8 @@ describe('terminal agent-run error logging', () => {
 });
 
 describe('getUserFacingGenerationError', () => {
+  /** A fallback is this host's own sentence, so it carries the mark that names no provider. */
+  const own = (message: string) => JSON.stringify({ type: 'host_error', message });
   const protectedConfig = {
     filters: {
       messages: {
@@ -411,7 +579,7 @@ describe('getUserFacingGenerationError', () => {
   it('replaces a raw exception message with the fallback while a content policy is active', () => {
     const error = new Error('400 Bad Request: prompt "PRIVATE-PROMPT" was rejected');
     expect(getUserFacingGenerationError(error, protectedConfig, 'Generation failed')).toBe(
-      'Generation failed',
+      own('Generation failed'),
     );
   });
 
@@ -421,10 +589,10 @@ describe('getUserFacingGenerationError', () => {
       'request to https://api.example.test/[redacted] failed',
     );
     expect(getUserFacingGenerationError(new Error('  '), undefined, 'Generation failed')).toBe(
-      'Generation failed',
+      own('Generation failed'),
     );
     expect(getUserFacingGenerationError('PRIVATE-STRING', undefined, 'Generation failed')).toBe(
-      'Generation failed',
+      own('Generation failed'),
     );
   });
 
@@ -442,6 +610,21 @@ describe('getUserFacingGenerationError', () => {
     const text = getUserFacingGenerationError(new Error(message), {}, 'Generation failed');
     expect(text).not.toContain(secret);
     expect(text).not.toBe('Generation failed');
+  });
+
+  it('answers every refused base URL of a user alike, in the chat and the agents API', async () => {
+    const urls = ['http://10.0.0.5:11434/v1', 'https://unknown.invalid/v1', 'not-a-url'];
+    const errors = await Promise.all(
+      urls.map((url) => validateEndpointURL(url, 'Mine').catch((error: unknown) => error)),
+    );
+    const type = ErrorTypes.INVALID_BASE_URL;
+    for (const error of errors) {
+      expect(JSON.parse(getUserFacingGenerationError(error, {}, 'x'))).toEqual({
+        type,
+        message: 'The base URL for Mine cannot be used.',
+      });
+      expect(getHostErrorMessage(error)).toBe(JSON.stringify({ type }));
+    }
   });
 
   it('keeps a typed payload the client maps to localized copy under protection', () => {
@@ -480,13 +663,13 @@ describe('getUserFacingGenerationError', () => {
   it('treats JSON with an unknown type as an ordinary message', () => {
     const untyped = JSON.stringify({ type: 'PRIVATE-TYPE', prompt: 'PRIVATE-PROMPT' });
     expect(getUserFacingGenerationError(new Error(untyped), protectedConfig, 'fallback')).toBe(
-      'fallback',
+      own('fallback'),
     );
     expect(getUserFacingGenerationError(new Error('[1,2]'), protectedConfig, 'fallback')).toBe(
-      'fallback',
+      own('fallback'),
     );
     expect(getUserFacingGenerationError(new Error('{not json'), protectedConfig, 'fallback')).toBe(
-      'fallback',
+      own('fallback'),
     );
   });
 
@@ -540,7 +723,7 @@ describe('getUserFacingGenerationError', () => {
     ).toBe(JSON.stringify({ type: ErrorTypes.MODEL_RATE_LIMIT }));
   });
 
-  it('keeps the host-authored message of a content policy block under protection', () => {
+  it('keeps what a content filter found next to its sentence under protection', () => {
     const error = new ContentFilterError({
       detectorId: 'pii-pattern',
       ruleId: 'bearer_header',
@@ -551,8 +734,528 @@ describe('getUserFacingGenerationError', () => {
       fragmentId: 'generated-file',
       fragmentPath: '/content',
     });
+    const text = getUserFacingGenerationError(
+      new Error('wrapped', { cause: error }),
+      protectedConfig,
+      'x',
+    );
+    expect(JSON.parse(text)).toEqual({
+      error: 'content_filter_block',
+      message: 'Submitted content contains a Bearer token. Remove it and try again.',
+      source: 'file',
+      field: 'content',
+      rule: 'bearer_header',
+      started: true,
+    });
+  });
+});
+
+it('preserves the assistant policy decision when the model boundary observed it', () => {
+  const logger = { error: jest.fn() };
+  const observer = createTerminalRunErrorObserver({
+    logger,
+    source: 'test',
+    protectionEnabled: true,
+  });
+  const failure = new ProviderTextProtectionError('blocked');
+  observer.modelCallback.handleLLMError(failure);
+  const error = new Error('test wrapper', { cause: failure });
+  expect(observer.getUserFacingError(error, () => 'fallback')).toBe(
+    '{"type":"assistant_output_withheld"}',
+  );
+  observer.log(error);
+  expect(logger.error).not.toHaveBeenCalledWith(
+    expect.stringContaining('Upstream model error'),
+    expect.anything(),
+  );
+});
+
+it('maps OutputTruncationError to the tool_call_truncated code across request and generation boundaries', () => {
+  const truncationError = Object.assign(
+    new Error(
+      'The model response was truncated at the maximum output token limit before the tool call arguments were complete (tool call: bash_tool).',
+    ),
+    { name: 'OutputTruncationError', stopReason: 'length', toolCallNames: ['bash_tool'] },
+  );
+  const expected = JSON.stringify({ type: ErrorTypes.TOOL_CALL_TRUNCATED });
+  const observer = createTerminalRunErrorObserver({
+    logger: { error: jest.fn() },
+    source: 'test',
+    protectionEnabled: true,
+  });
+
+  expect(observer.getUserFacingError(truncationError, () => 'fallback')).toBe(expected);
+  expect(
+    getUserFacingRequestError('An error occurred while processing the request', truncationError, {
+      messageFilter: { pii: { starterPatterns: ['email'] } },
+    }),
+  ).toBe(expected);
+  expect(
+    getUserFacingGenerationError(
+      truncationError,
+      { messageFilter: { pii: { starterPatterns: ['email'] } } },
+      'Generation failed',
+    ),
+  ).toBe(expected);
+});
+
+it.each([
+  [new A2ARunError(ErrorTypes.A2A_TASK_FAILED), ErrorTypes.A2A_TASK_FAILED],
+  [new SdkAgentRuntimeError('sdk_runtime_forbidden'), ErrorTypes.SDK_RUNTIME_FORBIDDEN],
+  [new SdkAgentRuntimeError('sdk_runtime_unavailable'), ErrorTypes.SDK_RUNTIME_UNAVAILABLE],
+  [new SdkAgentRuntimeError('sdk_runtime_extension_required'), ErrorTypes.SDK_RUNTIME_INVALID],
+])('names the failure of what an agent runs on by a code: %s', (error, type) => {
+  const expected = JSON.stringify({ type });
+  const observer = createTerminalRunErrorObserver({
+    logger: { error: jest.fn() },
+    source: 'test',
+    protectionEnabled: false,
+  });
+  expect(observer.getUserFacingError(error, () => 'fallback')).toBe(expected);
+  expect(getUserFacingRequestError('An error occurred', error, {})).toBe(expected);
+});
+
+it.each([
+  [
+    'refused',
+    Object.assign(new Error('Failed to provision 1 file(s)'), {
+      code: ErrorTypes.CODE_FILES_REFUSED,
+    }),
+    ErrorTypes.CODE_FILES_REFUSED,
+  ],
+  [
+    'turned away by its rate limit',
+    Object.assign(new Error('Code API rate limit reached while uploading "notes.csv"'), {
+      code: 'CODE_API_RATE_LIMITED',
+      status: 429,
+    }),
+    ErrorTypes.CODE_FILES_RATE_LIMITED,
+  ],
+])('names files the code service %s by a code, never by its text', (_label, error, type) => {
+  const expected = JSON.stringify({ type });
+  const observer = createTerminalRunErrorObserver({
+    logger: { error: jest.fn() },
+    source: 'test',
+    protectionEnabled: false,
+  });
+  for (const config of [{}, { messageFilter: { pii: { starterPatterns: ['email'] } } }]) {
+    const message = getUserFacingRequestError('An error occurred', error, config);
+    expect(message).toBe(expected);
+    expect(observer.getUserFacingError(error, () => message)).toBe(expected);
+    expect(getUserFacingGenerationError(error, config, 'Generation failed')).toBe(expected);
+  }
+  expect(getHostErrorMessage(error)).toBe(error.message);
+});
+
+const failure = 'Headers.append: "made-up\nvalue" is an invalid header value.';
+
+it.each([
+  ['whole', new TypeError(failure)],
+  ['cut short', new TypeError('Headers.append: "made-up value')],
+  ['classified', Object.assign(new TypeError(failure), { lc_error_code: 'MODEL_RATE_LIMIT' })],
+])('shows a live request error in its short form: %s', (_name, error) => {
+  const observer = createTerminalRunErrorObserver({
+    logger: { error: jest.fn() },
+    source: 'test',
+    protectionEnabled: false,
+  });
+  observer.modelCallback.handleLLMError(error);
+
+  for (const shown of [
+    observer.getUserFacingError(error, () => 'fallback'),
+    getUserFacingRequestError('An error occurred', error, {}),
+    getUserFacingGenerationError(error, {}, 'Generation failed'),
+  ]) {
+    expect(shown).toContain('[REDACTED]');
+    expect(shown).not.toContain('made-up');
+  }
+});
+
+/** The shapes each provider library throws, captured from the libraries against a local server. */
+describe('provider errors a reader is shown', () => {
+  const rateLimit = ErrorTypes.MODEL_RATE_LIMIT;
+
+  function show(failure: object, protectionEnabled = false): string {
+    const observer = createTerminalRunErrorObserver({
+      logger: { error: jest.fn() },
+      source: '[Agent API]',
+      protectionEnabled,
+    });
+    observer.modelCallback.handleLLMError(failure);
+    return observer.getUserFacingError(
+      new Error('graph failed', { cause: failure }),
+      () => 'fallback',
+    );
+  }
+
+  function payload(text: string): Record<string, unknown> {
+    return JSON.parse(text.slice(text.indexOf('{')));
+  }
+
+  const failure = (message: string, fields: object = {}) =>
+    Object.assign(new Error(message), fields);
+
+  describe('tools refused because the model reasons', () => {
+    const type = ErrorTypes.REASONING_TOOLS_REFUSED;
+    const said =
+      "400 Function tools with reasoning_effort are not supported for gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.";
+    const structured = {
+      status: 400,
+      type: 'invalid_request_error',
+      code: null,
+      param: 'reasoning_effort',
+    };
+
+    it.each([
+      ['with the structured error', failure(said, structured)],
+      [
+        'worded another way',
+        failure('400 Reasoning and tools need /v1/responses for this model.', structured),
+      ],
+      ['through a gateway that keeps only the text', failure(said, { status: 400 })],
+    ])('has a code of its own and none of the provider text, %s', (_case, error) => {
+      for (const protectionEnabled of [false, true]) {
+        const text = show(error, protectionEnabled);
+        expect(payload(text)).toEqual({ type });
+        expect(text).not.toMatch(/gpt-6-luna|\/v1\/|reasoning_effort/);
+      }
+      expect(payload(getUserFacingGenerationError(error, null, 'fallback'))).toEqual({ type });
+    });
+
+    it.each([
+      [
+        'an effort the model does not have',
+        failure("400 Unsupported value: 'minimal' is not supported with this model.", {
+          ...structured,
+          code: 'unsupported_value',
+        }),
+      ],
+      ['another status', failure(said, { ...structured, status: 500 })],
+      [
+        'a refusal about another parameter',
+        failure('400 Invalid tools. See /v1/responses.', { ...structured, param: 'tools' }),
+      ],
+    ])('leaves %s as it was', (_case, error) => {
+      expect(payload(show(error)).type).toBe(ErrorTypes.UPSTREAM_MODEL_ERROR);
+    });
+  });
+  const anthropic = (type: string, message: string) =>
+    JSON.stringify({ type: 'error', error: { type, message }, request_id: 'req_01' });
+
+  it.each([
+    [
+      'Google, which tags nothing',
+      failure('[GoogleGenerativeAI Error]: Resource has been exhausted.', { status: 429 }),
+      'Resource has been exhausted.',
+    ],
+    [
+      'Anthropic, whose message is its whole body',
+      failure(`429 ${anthropic('rate_limit_error', 'Number of requests has exceeded.')}`, {
+        status: 429,
+        lc_error_code: 'MODEL_RATE_LIMIT',
+      }),
+      'Number of requests has exceeded.',
+    ],
+    [
+      'Vertex, which puts the body behind a sentence of its own',
+      failure(
+        'Google request failed with status code 429: {"error":{"code":429,"message":"Quota exceeded.","status":"RESOURCE_EXHAUSTED"}}',
+        { response: { status: 429 } },
+      ),
+      'Quota exceeded.',
+    ],
+    [
+      'Bedrock, which keeps the status elsewhere',
+      failure('Too many requests, please wait before trying again.', {
+        name: 'ThrottlingException',
+        $metadata: { httpStatusCode: 429 },
+      }),
+      'Too many requests, please wait before trying again.',
+    ],
+    [
+      'Bedrock in the middle of an answer, which has no status',
+      failure('Too many requests, mid-stream.', { name: 'ThrottlingException' }),
+      'Too many requests, mid-stream.',
+    ],
+    [
+      'OpenAI in the middle of an answer',
+      failure('Rate limit reached mid-stream.', { code: 'rate_limit_exceeded' }),
+      'Rate limit reached mid-stream.',
+    ],
+    [
+      'a gateway that answers with a bare string',
+      failure('429 "Budget exceeded for this team"', { status: 429 }),
+      'Budget exceeded for this team',
+    ],
+    [
+      'a gateway that names the status and explains beside it',
+      failure('429 {"statusCode":429,"error":"Too Many Requests","message":"Budget spent."}', {
+        status: 429,
+      }),
+      'Budget spent.',
+    ],
+    [
+      'Vertex answering in plain words',
+      failure('Google request failed with status code 429: Slow down.', {
+        response: { status: 429 },
+      }),
+      'Slow down.',
+    ],
+    [
+      'a sentence that starts with a number, with no status',
+      failure('500 requests a minute were sent.', { code: 'rate_limit_exceeded' }),
+      '500 requests a minute were sent.',
+    ],
+    [
+      'a spent quota named by its type alone',
+      failure('You are out of quota.', { type: 'insufficient_quota' }),
+      'You are out of quota.',
+    ],
+  ])('says a rate limit in the provider sentence: %s', (_name, error, sentence) => {
+    expect(payload(show(error))).toEqual({ type: rateLimit, info: sentence });
+  });
+
+  it.each([
+    [
+      'an overloaded Anthropic',
+      failure(`529 ${anthropic('overloaded_error', 'Overloaded')}`, { status: 529 }),
+      'Overloaded',
+    ],
+    [
+      'Anthropic in the middle of an answer',
+      failure(anthropic('overloaded_error', 'Overloaded')),
+      'Overloaded',
+    ],
+    [
+      'a 400 whose sentence is the point',
+      failure(`400 ${anthropic('invalid_request_error', 'Your credit balance is too low.')}`, {
+        status: 400,
+      }),
+      'Your credit balance is too low.',
+    ],
+    [
+      'Google',
+      failure('[GoogleGenerativeAI Error]: API key not valid.', { status: 400 }),
+      'API key not valid.',
+    ],
+    [
+      'Vertex with a list body',
+      failure('Google request failed with status code 500: [{"error":{"message":"Internal."}}]', {
+        response: { status: 500 },
+      }),
+      'Internal.',
+    ],
+    [
+      'a 400 that reports its own deserialization error',
+      failure('400 {"error":{"message":"Deserialization error: stop must be a list"}}', {
+        status: 400,
+      }),
+      'Deserialization error: stop must be a list',
+    ],
+    [
+      'an OpenAI-compatible provider, whose library puts the status in front',
+      failure('400 Stand-in refusal: the 400 is its own.', { status: 400 }),
+      'Stand-in refusal: the 400 is its own.',
+    ],
+  ])('shows only the provider sentence: %s', (_name, error, sentence) => {
+    expect(payload(show(error))).toMatchObject({
+      type: ErrorTypes.UPSTREAM_MODEL_ERROR,
+      message: sentence,
+    });
+  });
+
+  it.each([
+    ['an HTML page', failure('502 <html><head></head></html>', { status: 502 })],
+    [
+      'an HTML page from Vertex',
+      failure('Google request failed with status code 502: <!DOCTYPE html><html></html>', {
+        response: { status: 502 },
+      }),
+    ],
+    [
+      'a placeholder of the AWS library',
+      failure('UnknownError', { $metadata: { httpStatusCode: 429 } }),
+    ],
+    [
+      'no body',
+      failure('429 status code (no body)', { status: 429, lc_error_code: 'MODEL_RATE_LIMIT' }),
+    ],
+    [
+      'a body the AWS library could not parse',
+      failure(
+        "Unexpected token '<' is not valid JSON\n  Deserialization error: to see the raw response, inspect the hidden field {error}.$response on this object.",
+        {
+          $metadata: { httpStatusCode: 502 },
+        },
+      ),
+    ],
+    [
+      'an empty body from Vertex',
+      failure('Google request failed with status code 429: ', { response: { status: 429 } }),
+    ],
+    ['no body and no status', failure('(no status code or body)', { code: 'rate_limit_exceeded' })],
+    [
+      'the sentence Vertex writes when it kept no body',
+      failure('Google request failed with status code 429', { response: { status: 429 } }),
+    ],
+    [
+      'the line Google writes for a gateway page',
+      failure('[GoogleGenerativeAI Error]: Google request failed: 502 Bad Gateway', {
+        status: 502,
+      }),
+    ],
+    ['a very long HTML page', failure(`502 <html>${'a'.repeat(40_000)}</html>`, { status: 502 })],
+    [
+      'a very long HTML page from Vertex',
+      failure(`Google request failed with status code 502: <html>${'a'.repeat(40_000)}</html>`, {
+        response: { status: 502 },
+      }),
+    ],
+  ])('shows no detail for %s', (_name, error) => {
+    const shown = payload(show(error));
+    expect(shown.info).toBeUndefined();
+    expect(shown.message).toBeUndefined();
+  });
+
+  it.each([
+    [
+      'JSON that is not a provider error',
+      '429 {"detail":"Budget exceeded"}',
+      '{"detail":"Budget exceeded"}',
+    ],
+    ['broken JSON', '429 {"error":{"message":"cut', '{"error":{"message":"cut'],
+  ])('keeps %s as it was', (_name, message, detail) => {
+    expect(payload(show(failure(message, { status: 429 })))).toEqual({
+      type: rateLimit,
+      info: detail,
+    });
+  });
+
+  it('bounds a very long body without parsing it', () => {
+    const body = `429 {"error":{"message":"${'x'.repeat(100_000)}"}}`;
+    const info = payload(show(failure(body, { status: 429 }))).info as string;
+    expect(info.length).toBeLessThanOrEqual(DEFAULT_MAX_PROVIDER_ERROR_CHARS);
+    expect(info.startsWith('{')).toBe(true);
+  });
+
+  it('keeps provider text out while a content policy is active', () => {
+    const error = failure(`429 ${anthropic('rate_limit_error', 'Echoed prompt.')}`, {
+      status: 429,
+    });
+    expect(payload(show(error, true))).toEqual({ type: rateLimit });
+  });
+
+  it('redacts the sentence it shows, and nothing else of the body reaches the reader', () => {
+    const error = failure(
+      `401 {"error":{"message":"Rejected key sk-made-up-0000 for this team"},"headers":{"authorization":"Bearer made-up-1111"}}`,
+      { status: 401 },
+    );
+    const text = getUserFacingGenerationError(error, undefined, 'fallback');
+    expect(text).toBe('Rejected key sk-[REDACTED] for this team');
+  });
+
+  it.each([
+    ['an unclassified failure', { status: 400 }],
+    ['a classified failure', { status: 429, lc_error_code: 'MODEL_RATE_LIMIT' }],
+  ])('removes keys from the provider sentence on every path of %s', (_name, fields) => {
+    const said =
+      'Rejected {"x-api-key":"MADEUPVALUE0000"} and AIzaMADEUP-0000000000000 (req_01, gpt-4o).';
+    const error = failure(`${fields.status} ${anthropic('invalid_request_error', said)}`, fields);
+
+    for (const text of [
+      show(error),
+      getUserFacingRequestError('Failed', error as Error),
+      getUserFacingGenerationError(error, undefined, 'fallback'),
+    ]) {
+      expect(text).not.toContain('MADEUPVALUE0000');
+      expect(text).not.toContain('AIzaMADEUP');
+      expect(text).toContain('(req_01, gpt-4o).');
+    }
+  });
+
+  it('removes a key before cutting the sentence to its limit', () => {
+    const observer = createTerminalRunErrorObserver({
+      logger: { error: jest.fn() },
+      source: '[Agent API]',
+      protectionEnabled: false,
+      maxProviderErrorChars: 20,
+    });
+    const error = failure('400 Bad key: AIzaMADEUP-0000000000000', { status: 400 });
+    observer.modelCallback.handleLLMError(error);
+
+    const shown = payload(observer.getUserFacingError(error, () => 'fallback'));
+
+    expect(shown.message).toBe('Bad key: AIza[REDACT');
+  });
+
+  it('does not call a refusal of its own a provider rate limit', () => {
+    const own = failure('Too many shared links', { status: 429 });
+    expect(getUserFacingRequestError('Failed', own as Error)).toBe('Failed: Too many shared links');
+  });
+});
+
+describe('a failure LibreChat raised itself', () => {
+  const message = 'Agent "Helper" is configured to use MCP tools, but none are available.';
+  const own = () =>
+    Object.assign(new Error(message), {
+      code: 'AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE',
+      status: 503,
+    });
+  const typed = { type: 'host_error', code: 'AGENT_EXPECTED_MCP_TOOLS_UNAVAILABLE', message };
+  const protectedConfig = {
+    filters: {
+      messages: {
+        pii: {
+          starterPatterns: [],
+          customPatterns: [{ id: 'private', label: 'private value', regex: 'PRIVATE' }],
+        },
+      },
+    },
+  };
+
+  it('publishes a typed error with its code and message', () => {
+    expect(JSON.parse(getUserFacingGenerationError(own(), {}, 'Generation failed'))).toEqual(typed);
+  });
+
+  it('keeps the sentence of a failed run around the typed error, for older clients', () => {
+    const base = 'An error occurred while processing the request';
+    expect(getUserFacingRequestError(base, own(), {})).toBe(`${base}: ${JSON.stringify(typed)}`);
+  });
+
+  it('keeps only the fallback and the type while a content policy is active', () => {
+    expect(getUserFacingGenerationError(own(), protectedConfig, 'Generation failed')).toBe(
+      '{"type":"host_error","message":"Generation failed"}',
+    );
+  });
+
+  it('names no server or agent of an MCP refusal that writes them into its message', () => {
+    const refusal = new RunGrantPolicyError('consent_revoked', 'internal-jira', 'agent_1');
+    const stored = getUserFacingGenerationError(refusal, {}, 'Generation failed');
+    expect(JSON.parse(stored)).toEqual({
+      type: 'host_error',
+      code: refusal.code,
+      message: refusal.code,
+    });
+  });
+
+  it('leaves a connection failure of a provider client unmarked', () => {
+    class APIConnectionError extends Error {}
     expect(
-      getUserFacingGenerationError(new Error('wrapped', { cause: error }), protectedConfig, 'x'),
-    ).toBe('Submitted content contains a Bearer token. Remove it and try again.');
+      getUserFacingGenerationError(
+        new APIConnectionError('Connection error.'),
+        protectedConfig,
+        'Generation failed',
+      ),
+    ).toBe('Generation failed');
+  });
+
+  it('leaves a provider failure unmarked', () => {
+    const provider = Object.assign(new Error('The server had an error.'), { status: 500 });
+    expect(getUserFacingGenerationError(provider, {}, 'Generation failed')).toBe(
+      'The server had an error.',
+    );
+    expect(getUserFacingGenerationError(provider, protectedConfig, 'Generation failed')).toBe(
+      'Generation failed',
+    );
   });
 });

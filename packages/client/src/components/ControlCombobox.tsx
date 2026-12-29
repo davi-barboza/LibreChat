@@ -12,10 +12,14 @@ import { matchSorter } from 'match-sorter';
 import { Search, ChevronDown } from 'lucide-react';
 import { SelectRenderer } from '@ariakit/react-components/select/select-renderer';
 import type { OptionWithIcon } from '~/common';
-import { usePopoverZIndex } from './OriginalDialog';
+import { useDialogDepth, usePopoverZIndex } from './OriginalDialog';
+import useHeldEscape from '~/hooks/useHeldEscape';
 import useRemScale from '~/hooks/useRemScale';
+import useTopLayer from '~/hooks/useTopLayer';
 import { fieldControl } from './Field';
+import { useLocalize } from '~/hooks';
 import './AnimatePopover.css';
+import './Dropdown.css';
 import { JSX } from 'react/jsx-runtime';
 import { cn, pxToRem, resolveSide } from '~/utils';
 
@@ -30,9 +34,14 @@ interface ControlComboboxProps {
   setValue: (value: string) => void;
   onBlur?: React.FocusEventHandler<HTMLButtonElement>;
   ariaLabel: string;
+  /** External label ID(s) for the trigger button; overrides the internal sr-only SelectLabel on the trigger while preserving the popover's accessible name. */
+  ariaLabelledBy?: string;
   ariaInvalid?: boolean;
   ariaDescribedBy?: string;
+  ariaRequired?: boolean;
   searchPlaceholder?: string;
+  /** Accessible name for the popover's search field; defaults to `searchPlaceholder`, then the localized "Search" label. */
+  searchAriaLabel?: string;
   /** Optional controls beside the search field, outside the option list. */
   searchActions?: React.ReactNode;
   selectPlaceholder?: string;
@@ -47,6 +56,9 @@ interface ControlComboboxProps {
   selectId?: string;
   placement?: Ariakit.SelectStoreProps['placement'];
   popoverClassName?: string;
+  /** The list's edge. `medium` is for a list opening over a surface the default light edge
+   *  matches, such as inside a dialog. */
+  popoverEdge?: 'light' | 'medium';
   matchTriggerWidth?: boolean;
   /** Caps the entire popover, search field included, at this pixel height;
    * the option list becomes the scrolling region. Unset keeps the default
@@ -84,9 +96,12 @@ function ControlCombobox({
   setValue,
   onBlur,
   ariaLabel,
+  ariaLabelledBy,
   ariaInvalid,
   ariaDescribedBy,
+  ariaRequired,
   searchPlaceholder,
+  searchAriaLabel,
   searchActions,
   selectPlaceholder,
   containerClassName,
@@ -100,6 +115,7 @@ function ControlCombobox({
   selectId,
   placement,
   popoverClassName,
+  popoverEdge = 'light',
   matchTriggerWidth = true,
   popoverMaxHeight,
   unsearchedLimit,
@@ -109,7 +125,10 @@ function ControlCombobox({
   portalElement,
   onOpenChange,
 }: ControlComboboxProps): JSX.Element {
+  const localize = useLocalize();
   const [searchValue, setSearchValue] = useState('');
+  const searchLabel =
+    searchAriaLabel?.trim() || searchPlaceholder?.trim() || localize('com_ui_search');
   const remScale = useRemScale();
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [buttonWidth, setButtonWidth] = useState<number | null>(null);
@@ -141,6 +160,11 @@ function ControlCombobox({
     setOpen: onOpenChange,
     placement: resolvedPlacement,
   });
+  /** Inside an `OGDialog`, the first Escape closes the list and the dialog stays open. */
+  useHeldEscape(select);
+  /** In a dialog the list is shown above it, not cut to the box it sits in. */
+  const inDialog = useDialogDepth() > 0;
+  useTopLayer(select, inDialog);
 
   const selectOpen = select.useState('open');
   const selectAnchor = select.useState('anchorElement');
@@ -156,10 +180,23 @@ function ControlCombobox({
   }, [selectOpen]);
 
   const matches = useMemo(() => {
-    const filteredItems = matchSorter(items, searchValue, {
-      keys: ['value', 'label'],
-      baseSort: (a, b) => (a.index < b.index ? -1 : 1),
-    });
+    // Nonempty strings all tie on the first key for an empty query. An empty
+    // key can rank higher even beyond the cap, so check the entire list.
+    const tied =
+      searchValue === '' &&
+      items.findIndex(
+        (item) =>
+          typeof item?.value !== 'string' ||
+          item.value === '' ||
+          typeof item.label !== 'string' ||
+          item.label === '',
+      ) === -1;
+    const filteredItems = tied
+      ? items
+      : matchSorter(items, searchValue, {
+          keys: ['value', 'label'],
+          baseSort: (a, b) => (a.index < b.index ? -1 : 1),
+        });
     const mapped = filteredItems.map(getItem);
     if (unsearchedLimit != null && searchValue.trim() === '') {
       const capped = mapped.slice(0, unsearchedLimit);
@@ -232,14 +269,17 @@ function ControlCombobox({
         id={selectId}
         disabled={disabled}
         onBlur={onBlur}
+        {...(ariaLabelledBy ? { 'aria-labelledby': ariaLabelledBy } : {})}
         aria-invalid={ariaInvalid || undefined}
         aria-describedby={ariaDescribedBy}
+        aria-required={ariaRequired || undefined}
         className={cn(
-          'bg-surface-secondary flex items-center justify-center gap-2 rounded-full',
-          'text-text-primary hover:bg-surface-tertiary',
+          'bg-surface-secondary min-h-theme-target min-w-theme-target flex items-center justify-center gap-2 rounded-full',
+          'text-text-primary hover:bg-surface-tertiary popup-open:bg-surface-tertiary',
           'border-border-control border',
           isCollapsed ? 'h-9 w-9' : 'h-9 w-full rounded-xl px-3 py-2 text-sm',
-          variant === 'field' && cn(fieldControl, 'hover:bg-surface-hover justify-start'),
+          variant === 'field' &&
+            cn(fieldControl, 'hover:bg-surface-hover popup-open:bg-surface-hover justify-start'),
           className,
         )}
       >
@@ -259,7 +299,7 @@ function ControlCombobox({
             {SelectIcon != null && iconSide === 'right' && (
               <div className={selectIconClassName}>{SelectIcon}</div>
             )}
-            {showCarat && <ChevronDown className="text-text-secondary h-4 w-4" />}
+            {showCarat && <ChevronDown className="text-text-secondary size-theme-icon" />}
           </>
         )}
       </Ariakit.Select>
@@ -268,8 +308,11 @@ function ControlCombobox({
         gutter={gutter}
         portal={portal}
         portalElement={portalElement}
+        fixed={inDialog}
+        wrapperProps={inDialog ? { className: 'popover-raised' } : undefined}
         className={cn(
-          'border-border-light bg-surface-secondary rounded-theme-menu-panel overflow-hidden border shadow-lg',
+          'bg-surface-secondary rounded-theme-menu-panel overflow-hidden border shadow-lg',
+          popoverEdge === 'medium' ? 'border-border-medium' : 'border-border-light',
           popoverMaxHeight != null && 'flex flex-col',
           popoverClassName ?? 'animate-popover',
         )}
@@ -293,7 +336,16 @@ function ControlCombobox({
       >
         <div className="flex shrink-0 items-center gap-2 py-1.5">
           <div className="relative min-w-0 flex-1">
-            <Search className="text-text-primary absolute inset-s-3 top-1/2 h-4 w-4 -translate-y-1/2" />
+            <Search
+              className="text-text-primary size-theme-icon pointer-events-none absolute inset-s-3 top-1/2 -translate-y-1/2"
+              aria-hidden="true"
+            />
+            {/* Render the label only while open so hidden closed popovers do not leak into closed-form label queries. */}
+            {selectOpen && (
+              <Ariakit.ComboboxLabel store={combobox} className="sr-only">
+                {searchLabel}
+              </Ariakit.ComboboxLabel>
+            )}
             <Ariakit.Combobox
               store={combobox}
               autoSelect

@@ -10,7 +10,11 @@ function getService() {
   if (service != null) {
     return service;
   }
-  const { createSchedulesService } = require('@librechat/api');
+  const {
+    cancelPausedA2ATasks,
+    createSchedulesService,
+    isShutdownInProgress,
+  } = require('@librechat/api');
   const { getAppConfig } = require('~/server/services/Config/app');
   const {
     enqueueAgentTrigger,
@@ -35,12 +39,16 @@ function getService() {
     // deferred Retry-After) or a dead-letter apart from a genuinely orphaned run.
     getTriggerDelivery: getAgentTriggerDelivery,
     resolveAgentFireAccess,
-    // Chat projects are user-owned, so this scoped read is both the existence and the
-    // authorization check the fire-time destination precheck needs.
-    getChatProject: (userId, projectId) => methods.getChatProject(userId, projectId),
+    // Existence and access in one read, for the fire-time destination precheck.
+    getChatProjectGrant: methods.getChatProjectGrant,
     // Reuse the merged trigger/deletion admission fence. A schedule fire and every
     // generic trigger now fail closed on the same durable principal state.
     isUserDeleting,
+    onAccessLost: (userId) => require('~/server/services/BackgroundSignIn').recheck(userId),
+    isSignInRequired: (userId) =>
+      require('~/server/services/BackgroundSignIn').isBlocked('automations', userId),
+    isShuttingDown: isShutdownInProgress,
+    cancelPausedA2A: cancelPausedA2ATasks,
   });
   return service;
 }
@@ -50,30 +58,10 @@ const invoke =
   (...args) =>
     getService()[method](...args);
 
-/** Host adapter for the generic generation runtime's approval-expiry seam. The
- * callback is intentionally idempotent: a replica relay or schedule reconciliation
- * may re-drive the same retained terminal evidence after a transient failure. */
-async function recordExpiredScheduleApproval(streamId, job) {
-  if (!job?.scheduleId || !job?.scheduledFor) {
-    return;
-  }
-  const recorded = await getService().recordScheduleOutcome({
-    scheduleId: job.scheduleId,
-    scheduledFor: job.scheduledFor,
-    streamId,
-    jobCreatedAt: job.createdAt,
-    status: 'interrupted',
-    conversationId: job.conversationId ?? streamId,
-    error: 'Approval expired before a decision was made',
-  });
-  if (!recorded) {
-    throw new Error(`Failed to settle expired scheduled approval ${job.scheduleId}`);
-  }
-}
-
 module.exports = {
   getLimits: invoke('getLimits'),
   fireScheduleNow: invoke('fireScheduleNow'),
+  wakeSchedules: invoke('wake'),
   recordScheduleOutcome: invoke('recordScheduleOutcome'),
   registerMCPSettlement: invoke('registerMCPSettlement'),
   recordMCPToolAuthFailure: (input) =>
@@ -82,6 +70,10 @@ module.exports = {
       () => getService().recordMCPToolAuthFailure,
       () => getService().getMCPReceiptRetryPolicy(input),
     ),
+  beginFixedScheduleStop: invoke('beginFixedScheduleStop'),
+  releaseFixedScheduleStop: invoke('releaseFixedScheduleStop'),
+  bindFixedScheduleStop: invoke('bindFixedScheduleStop'),
+  acknowledgeFixedScheduleStop: invoke('acknowledgeFixedScheduleStop'),
   beginScheduledStop: invoke('beginScheduledStop'),
   acknowledgeScheduledStopPersistence: invoke('acknowledgeScheduledStopPersistence'),
   claimScheduleResume: invoke('claimScheduleResume'),
@@ -94,7 +86,8 @@ module.exports = {
   restoreUserSchedulesFromDeletion: invoke('restoreUserSchedulesFromDeletion'),
   initializeScheduleEngine: invoke('initializeScheduleEngine'),
   initializeScheduleErasureSweep: invoke('initializeScheduleErasureSweep'),
-  recordExpiredScheduleApproval,
+  recordExpiredScheduleApproval: (streamId, job) =>
+    require('@librechat/api').recordExpiredScheduleApproval(streamId, job, getService),
   isUserDeleting: async (userId) => {
     const methods = require('~/models');
     return !(await methods.isAgentTriggerPrincipalActive(userId));

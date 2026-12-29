@@ -1,15 +1,17 @@
 const fs = require('fs');
 const path = require('path');
-const { Calculator } = require('@librechat/agents');
 const { logger } = require('@librechat/data-schemas');
 const { Tool } = require('@librechat/agents/langchain/tools');
 const { Tools, ImageVisionTool } = require('librechat-data-provider');
 const {
   getToolkitKey,
   getGitHubCompareCatalogTools,
+  getSessionSendCatalogTools,
+  getSessionStartCatalogTools,
   isToolModuleFile,
   oaiToolkit,
   geminiToolkit,
+  BoundedCalculator,
   createAskUserQuestionTool,
   toToolParameters,
 } = require('@librechat/api');
@@ -83,18 +85,18 @@ function loadAndFormatTools({ directory, adminFilter = [], adminIncluded = [] })
       continue;
     }
 
-    const formattedTool = formatToOpenAIAssistantTool(toolInstance);
+    const formattedTool = formatFunctionTool(toolInstance);
     tools.push(formattedTool);
   }
 
   const basicToolInstances = [
-    new Calculator(),
+    new BoundedCalculator(),
     createAskUserQuestionTool(),
     ...Object.values(oaiToolkit),
     ...Object.values(geminiToolkit),
   ];
   for (const toolInstance of basicToolInstances) {
-    const formattedTool = formatToOpenAIAssistantTool(toolInstance);
+    const formattedTool = formatFunctionTool(toolInstance);
     let toolName = formattedTool[Tools.function].name;
     toolName = getToolkitKey({ toolkits, toolName }) ?? toolName;
     if (filter.has(toolName) && included.size === 0) {
@@ -107,7 +109,12 @@ function loadAndFormatTools({ directory, adminFilter = [], adminIncluded = [] })
     tools.push(formattedTool);
   }
 
-  tools.push(ImageVisionTool, ...getGitHubCompareCatalogTools(adminIncluded, adminFilter));
+  tools.push(
+    ImageVisionTool,
+    ...getGitHubCompareCatalogTools(adminIncluded, adminFilter),
+    ...getSessionSendCatalogTools(adminIncluded, adminFilter),
+    ...getSessionStartCatalogTools(adminIncluded, adminFilter),
+  );
 
   return tools.reduce((map, tool) => {
     map[tool.function.name] = tool;
@@ -121,9 +128,9 @@ function loadAndFormatTools({ directory, adminFilter = [], adminIncluded = [] })
  * `StructuredTool` into the JSON schema used as the function parameters.
  *
  * @param {StructuredTool} tool - The StructuredTool to format.
- * @returns {FunctionTool} The OpenAI Assistant Tool.
+ * @returns {FunctionTool} An OpenAI-style function tool.
  */
-function formatToOpenAIAssistantTool(tool) {
+function formatFunctionTool(tool) {
   const parameters = toToolParameters(tool.schema);
   return {
     type: Tools.function,

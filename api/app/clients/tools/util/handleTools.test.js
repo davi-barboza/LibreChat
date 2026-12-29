@@ -10,6 +10,7 @@ const mockGetMCPServerTools = jest.fn();
 const mockCreateMCPTool = jest.fn();
 const mockCreateMCPTools = jest.fn();
 const mockGetServerConfig = jest.fn();
+const mockReadServerKey = jest.fn();
 const mockGetAccessibleMcpServerNames = jest.fn(async () => []);
 const mockPrimeCodeFiles = jest.fn(async () => ({ files: [], toolContext: undefined }));
 
@@ -30,12 +31,28 @@ jest.mock('~/server/services/Files/Code/process', () => ({
   primeFiles: (...args) => mockPrimeCodeFiles(...args),
 }));
 
-jest.mock('@librechat/api', () => ({
-  ...jest.requireActual('@librechat/api'),
-  loadWebSearchAuth: (...args) => mockLoadWebSearchAuth(...args),
-}));
+let mockAgentBuilderDeps;
+
+jest.mock('@librechat/api', () => {
+  const actual = jest.requireActual('@librechat/api');
+  return {
+    ...actual,
+    createServerKeyReader: () => mockReadServerKey,
+    loadWebSearchAuth: (...args) => mockLoadWebSearchAuth(...args),
+    createAgentBuilderToolResolver: (deps) => {
+      mockAgentBuilderDeps = deps;
+      return actual.createAgentBuilderToolResolver(deps);
+    },
+  };
+});
 
 jest.mock('~/server/services/PluginService', () => mockPluginService);
+
+/** The image toolkit factory always yields both tools; the loader is expected
+ *  to narrow the result to the tools the agent actually selected. */
+jest.mock('../structured/OpenAIImageTools', () =>
+  jest.fn(async () => [{ name: 'image_gen_oai' }, { name: 'image_edit_oai' }]),
+);
 
 jest.mock('~/server/services/Config', () => ({
   getAppConfig: jest.fn().mockResolvedValue({
@@ -92,11 +109,13 @@ jest.mock('~/config', () => ({
   })),
 }));
 
-const { Calculator } = require('@librechat/agents');
+const { BoundedCalculator } = require('@librechat/api');
 const { Tools, Constants } = require('librechat-data-provider');
 const { ASK_USER_QUESTION_TOOL_NAME, STANDARD_MCP_CAPABILITY_PROFILE } = require('@librechat/api');
 
-const { User } = require('~/db/models');
+const { encryptV3 } = require('@librechat/data-schemas');
+const { tool } = require('@librechat/agents/langchain/tools');
+const { User, Agent, AgentSecret } = require('~/db/models');
 const PluginService = require('~/server/services/PluginService');
 const { loadTools, loadToolWithAuth } = require('./handleTools');
 const { StructuredSD, availableTools, FluxAPI } = require('../');
@@ -195,7 +214,7 @@ describe('Tool Handlers', () => {
     let loadTool2;
     let loadTool3;
     const sampleTools = [...initialTools, 'calculator'];
-    let ToolClass2 = Calculator;
+    const ToolClass2 = BoundedCalculator;
     let remainingTools = availableTools.filter(
       (tool) => sampleTools.indexOf(tool.pluginKey) === -1,
     );
@@ -557,6 +576,55 @@ describe('Tool Handlers', () => {
       );
     });
 
+    it('resolves endpoint imageInputMimeTypes preferring agent.endpoint over mutated agent.provider', async () => {
+      const serverName = 'vision-server';
+      const toolKey = `screenshot${Constants.mcp_delimiter}${serverName}`;
+      const serverConfig = {
+        type: 'streamable-http',
+        url: 'https://vision.example.com/mcp',
+        source: 'yaml',
+      };
+      mockGetServerConfig.mockResolvedValue(serverConfig);
+      mockCreateMCPTool.mockResolvedValue({ name: toolKey });
+
+      const req = {
+        user: { id: fakeUser._id.toString(), role: 'USER' },
+        config: {
+          fileConfig: {
+            endpoints: {
+              'My Gateway': { supportedMimeTypes: ['^image\\/(png|webp)$'] },
+            },
+          },
+        },
+      };
+
+      await loadTools({
+        user: fakeUser._id.toString(),
+        agent: { id: 'agent_1', endpoint: 'My Gateway', provider: 'openAI', model: 'vision-v1' },
+        tools: [toolKey],
+        options: { req },
+      });
+
+      expect(mockCreateMCPTool).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          imageInputMimeTypes: ['image/png', 'image/webp'],
+        }),
+      );
+
+      await loadTools({
+        user: fakeUser._id.toString(),
+        agent: { id: 'agent_2', provider: 'My Gateway', model: 'vision-v1' },
+        tools: [toolKey],
+        options: { req },
+      });
+
+      expect(mockCreateMCPTool).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          imageInputMimeTypes: ['image/png', 'image/webp'],
+        }),
+      );
+    });
+
     it('resolves normalized tool keys back to the raw server for config lookups', async () => {
       /** Model-facing keys embed `normalizeServerName(server)`, while the
        *  registry/config/cache are keyed by the raw config name — a
@@ -870,6 +938,7 @@ describe('Tool Handlers', () => {
       const serverName = 'gitlab';
       const rawToolName = 'gitlab-get_mcp_server_version';
       const toolKey = `${rawToolName}${Constants.mcp_delimiter}${serverName}`;
+      const agentTools = [toolKey, `other${Constants.mcp_delimiter}${serverName}`];
       const serverConfig = {
         type: 'streamable-http',
         url: 'https://litellm.example.com/gitlab/mcp',
@@ -881,8 +950,10 @@ describe('Tool Handlers', () => {
 
       const result = await loadTools({
         user: fakeUser._id.toString(),
+        agent: { id: 'agent_root', tools: [toolKey] },
         tools: [toolKey],
         options: {
+          toolRegistry: new Map(agentTools.map((key) => [key, {}])),
           req: {
             user: { id: fakeUser._id.toString(), role: 'USER' },
           },
@@ -904,6 +975,8 @@ describe('Tool Handlers', () => {
           /** The resolved server rides along, so `createMCPTool` uses it for auth,
            *  reconnection and invocation instead of re-parsing the ambiguous key. */
           serverName,
+          /** All of the agent's keys, not only the ones loaded for this call. */
+          agentTools: { keys: agentTools, serverNames: expect.any(Array) },
         }),
       );
     });
@@ -1017,6 +1090,56 @@ describe('Tool Handlers', () => {
     });
   });
 
+  describe('image_gen_oai toolkit', () => {
+    const createOpenAIImageTools = require('../structured/OpenAIImageTools');
+
+    beforeEach(() => {
+      process.env.IMAGE_GEN_OAI_API_KEY = 'test-key';
+      createOpenAIImageTools.mockClear();
+    });
+
+    afterEach(() => {
+      delete process.env.IMAGE_GEN_OAI_API_KEY;
+    });
+
+    it('exposes only image_edit_oai for an edit-only agent', async () => {
+      const { loadedTools } = await loadTools({
+        user: fakeUser._id,
+        tools: ['image_edit_oai'],
+        options: { tool_resources: {}, req: { body: {} } },
+      });
+
+      expect(loadedTools.map((tool) => tool.name)).toEqual(['image_edit_oai']);
+    });
+
+    it('keeps both tools when the toolkit is selected', async () => {
+      const { loadedTools } = await loadTools({
+        user: fakeUser._id,
+        tools: ['image_gen_oai'],
+        options: { tool_resources: {}, req: { body: {} } },
+      });
+
+      expect(loadedTools.map((tool) => tool.name).sort()).toEqual([
+        'image_edit_oai',
+        'image_gen_oai',
+      ]);
+    });
+
+    it('deduplicates tools when both toolkit and child are selected', async () => {
+      const { loadedTools } = await loadTools({
+        user: fakeUser._id,
+        tools: ['image_gen_oai', 'image_edit_oai'],
+        options: { tool_resources: {}, req: { body: {} } },
+      });
+
+      expect(createOpenAIImageTools).toHaveBeenCalledTimes(1);
+      expect(loadedTools.map((tool) => tool.name).sort()).toEqual([
+        'image_edit_oai',
+        'image_gen_oai',
+      ]);
+    });
+  });
+
   describe('web_search SSRF-safe agent wiring', () => {
     const buildReq = () => ({
       user: { id: fakeUser._id.toString(), role: 'USER' },
@@ -1084,6 +1207,167 @@ describe('Tool Handlers', () => {
 
       expect(toolMap[Tools.web_search]).toBeUndefined();
       expect(mockCreateSearchTool).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a tool that uses a secret of the agent', () => {
+    const agent = (secret_tools) => ({ id: 'agent_keys', secret_tools });
+    const load = (tools, secret_tools, webSearch) =>
+      loadTools({
+        user: fakeUser._id.toString(),
+        agent: agent(secret_tools),
+        tools,
+        webSearch,
+        options: { req: { user: { id: fakeUser._id.toString(), role: 'USER' }, body: {} } },
+      }).then(({ loadedTools }) => loadedTools);
+    const save = async (tool, values) =>
+      AgentSecret.create(
+        await Promise.all(
+          Object.entries(values).map(async ([field, value]) => ({
+            agentId: 'agent_keys',
+            name: `MADE_UP_${field.toUpperCase()}`,
+            uses: { coding: false, fields: [{ tool, field }] },
+            value: await encryptV3(value),
+            setBy: 'editor',
+          })),
+        ),
+      );
+
+    beforeEach(async () => {
+      await AgentSecret.deleteMany({});
+      process.env.FLUX_API_KEY = 'made-up-deployment-key';
+      process.env.SD_WEBUI_URL = 'http://operator.example.test';
+      PluginService.getUserPluginAuthValue.mockResolvedValue('made-up-person-key');
+    });
+    afterEach(() => {
+      delete process.env.FLUX_API_KEY;
+      delete process.env.SD_WEBUI_URL;
+      PluginService.getUserPluginAuthValue.mockReset();
+    });
+
+    it.each([
+      ['the key of the deployment where none is on for it', undefined, 'made-up-deployment-key'],
+      ['the secret of the agent', ['flux'], 'made-up-agent-key'],
+    ])('gets %s', async (_name, secretTools, expected) => {
+      await save('flux', { FLUX_API_KEY: 'made-up-agent-key' });
+      const [flux] = await load(['flux'], secretTools);
+      expect(flux).toBeInstanceOf(FluxAPI);
+      expect(flux.apiKey).toBe(expected);
+    });
+
+    it('reads no secret of an agent for a tool that uses none', async () => {
+      const find = jest.spyOn(AgentSecret, 'find');
+      await load(['flux', 'calculator'], ['google']);
+      expect(find).not.toHaveBeenCalled();
+      find.mockRestore();
+    });
+
+    it('says why the tool does not run instead of taking another key', async () => {
+      const [flux] = await load(['flux'], ['flux']);
+      expect(flux).not.toBeInstanceOf(FluxAPI);
+      expect(flux.name).toBe('flux');
+      await expect(flux.invoke({ prompt: 'a cat' })).rejects.toThrow(/has no value/);
+    });
+
+    it('treats an address that an editor saved as one from outside', async () => {
+      await save('stable-diffusion', { SD_WEBUI_URL: 'http://editor.example.test' });
+      const [own] = await load(['stable-diffusion'], ['stable-diffusion']);
+      expect(own.url).toBe('http://editor.example.test');
+      expect(own.isUserProvidedEndpoint).toBe(true);
+      const [operator] = await load(['stable-diffusion'], []);
+      expect(operator.isUserProvidedEndpoint).toBe(false);
+    });
+
+    it('searches the web with the keys of the agent alone', async () => {
+      await save('web_search', { serperApiKey: 'made-up-serper', firecrawlApiKey: 'made-up-fire' });
+      mockCreateSearchTool.mockImplementationOnce(() =>
+        tool(async () => 'found made-up-serper', {
+          name: 'web_search',
+          description: 'A made-up search',
+          schema: { type: 'object', properties: {} },
+        }),
+      );
+      mockLoadWebSearchAuth.mockClear();
+      const [search] = await load([Tools.web_search], [Tools.web_search], {
+        serperApiKey: '${SERPER_API_KEY}',
+        firecrawlApiKey: '${FIRECRAWL_API_KEY}',
+      });
+      expect(mockLoadWebSearchAuth).not.toHaveBeenCalled();
+      expect(mockCreateSearchTool.mock.calls.at(-1)[0]).toMatchObject({
+        serperApiKey: 'made-up-serper',
+        firecrawlApiKey: 'made-up-fire',
+        jinaApiKey: '',
+      });
+      await expect(search.invoke({})).resolves.toBe('found [secret]');
+    });
+
+    describe('for an MCP server', () => {
+      const name = `search${Constants.mcp_delimiter}files`;
+      const slot = `${Constants.mcp_prefix}files`;
+      const servers = {
+        type: 'streamable-http',
+        url: 'https://files.example.test/mcp',
+        customUserVars: { KEY: { title: 'Key', description: '' } },
+      };
+      const loadServer = async (secret_tools) => {
+        const personal = { [slot]: { KEY: 'made-up-person-key' }, mcp_other: { KEY: 'other' } };
+        await loadTools({
+          user: fakeUser._id.toString(),
+          agent: agent(secret_tools),
+          tools: [name],
+          userMCPAuthMap: personal,
+          options: { req: { user: { id: fakeUser._id.toString(), role: 'USER' }, body: {} } },
+        });
+        return { personal, params: mockCreateMCPTool.mock.calls.at(-1)[0] };
+      };
+
+      beforeEach(() => {
+        mockCreateMCPTool.mockReset().mockResolvedValue({ name });
+        mockReadServerKey.mockReset().mockResolvedValue({ KEY: 'made-up-agent-key' });
+        mockGetServerConfig.mockResolvedValue(servers);
+        mockGetMCPServerTools.mockResolvedValue({});
+      });
+
+      it('is that of the agent, for the tools of this agent alone', async () => {
+        const { params, personal } = await loadServer([slot]);
+        expect(params.config.agentKey).toEqual({ agentId: 'agent_keys', allowed: true });
+        expect(params.userMCPAuthMap).toEqual({
+          [slot]: { KEY: 'made-up-agent-key' },
+          mcp_other: { KEY: 'other' },
+        });
+        expect(personal[slot]).toEqual({ KEY: 'made-up-person-key' });
+      });
+
+      it('is that of the person where no secret is on, and none of the agent is read', async () => {
+        const { params, personal } = await loadServer();
+        expect(params.config).toBe(servers);
+        expect(params.userMCPAuthMap).toBe(personal);
+        expect(mockReadServerKey).not.toHaveBeenCalled();
+      });
+
+      it('is none where the agent has none, and never that of the person', async () => {
+        mockReadServerKey.mockRejectedValue(new Error('made-up'));
+        const { params } = await loadServer([slot]);
+        expect(params.userMCPAuthMap[slot]).toEqual({});
+      });
+    });
+  });
+
+  describe('agent builder resolver', () => {
+    it('loads agents with string ids, as the panel update loader does', async () => {
+      const id = `agent_${new mongoose.Types.ObjectId().toString()}`;
+      const stored = await Agent.create({
+        id,
+        name: 'Agent',
+        provider: 'openai',
+        model: 'gpt-4o',
+        author: fakeUser._id,
+      });
+
+      const agent = await mockAgentBuilderDeps.getAgent({ id });
+
+      expect(agent).toMatchObject({ id, _id: stored._id.toString() });
+      expect(agent.author).toBe(fakeUser._id.toString());
     });
   });
 });

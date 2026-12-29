@@ -13,6 +13,7 @@ import {
   applyIntentLabels,
   sanitizeIntentLabels,
   synthesizeIntentToolOptions,
+  collectSemanticIntentToolNames,
 } from './intent';
 import { applyBackgroundToolCalls, CHECK_BACKGROUND_TASK_NAME } from './background';
 import { mergeSynthesizedToolOptions, TOOL_SELECTION_WILDCARD } from './selection';
@@ -67,6 +68,17 @@ describe('isIntentEligibleToolName', () => {
     ]) {
       expect(isIntentEligibleToolName(name)).toBe(true);
     }
+  });
+});
+
+describe('collectSemanticIntentToolNames', () => {
+  it('takes the names of all agents, but none that another agent has with its own schema', () => {
+    const agents = [
+      { semanticIntentToolNames: ['search', 'lookup'] },
+      { semanticIntentToolNames: ['read'], semanticIntentBlockedToolNames: ['lookup'] },
+      {},
+    ];
+    expect(collectSemanticIntentToolNames(agents)).toEqual(new Set(['search', 'read']));
   });
 });
 
@@ -178,6 +190,27 @@ describe('applyIntentLabels', () => {
     });
     expect(intentToolNames).toEqual(['web_search']);
     expect(toolDefinitions.find((d) => d.name === 'set_memory')).toBe(setMemory);
+  });
+
+  it('labels create_agent by default as a native tool', () => {
+    expect(NATIVE_INTENT_TOOL_NAMES.has('create_agent')).toBe(true);
+    const { toolDefinitions, intentToolNames } = applyIntentLabels({
+      toolDefinitions: [{ ...mcpDef('create_agent'), allowed_callers: ['direct'] }],
+      toolRegistry: undefined,
+      toolOptions: undefined,
+    });
+    expect(intentToolNames).toEqual(['create_agent']);
+    expect(Object.keys(toolDefinitions[0].parameters?.properties ?? {})[0]).toBe(INTENT_ARG);
+  });
+
+  it('labels update_agent by default as a native tool', () => {
+    expect(NATIVE_INTENT_TOOL_NAMES.has('update_agent')).toBe(true);
+    const { intentToolNames } = applyIntentLabels({
+      toolDefinitions: [{ ...mcpDef('update_agent'), allowed_callers: ['direct'] }],
+      toolRegistry: undefined,
+      toolOptions: undefined,
+    });
+    expect(intentToolNames).toEqual(['update_agent']);
   });
 
   it('covers every advertised native tool name', () => {

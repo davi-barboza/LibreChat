@@ -10,7 +10,9 @@ import {
 import { GENERATION_PROTOCOL_VERSION, supportsGenerationProtocolV2 } from '../protocol';
 import { MAX_RETRIES, getReconnectDelay, getRecoverySteerId } from './start';
 import { settleAfterRetryCeiling } from './ceiling';
+import { restoreReleasedSource } from './steers';
 import { recoverMissingStream } from './missing';
+import { closePendingPause } from '../pending';
 
 /**
  * Server-sent error event (event: error with data) - no responseCode.
@@ -38,6 +40,12 @@ async function handleServedError(
   host.cache.removeActiveJob(currentStreamId);
   clearAttachedGenerationCreatedAt(ctx);
   clearPendingApprovalForTerminal(ctx, recoveryConvoId);
+  /** The error card below is built from what is on screen, and no pause outlives its run. */
+  const shown = host.messages.get();
+  const closed = shown && closePendingPause(shown);
+  if (closed && closed !== shown) {
+    host.messages.set(closed);
+  }
   host.events.resetLive(sub.liveSubmission());
   if (!run.createdStreamIds.has(currentStreamId) && run.optimisticStreamIds.has(currentStreamId)) {
     host.cache.removeConversation(currentStreamId);
@@ -64,7 +72,11 @@ async function handleServedError(
   host.logger.log('ResumableSSE', 'Error type check:', { isKnownError, errorString });
 
   // Display the error to user via errorHandler
-  host.events.showError(errorString, sub.submission);
+  if (typeof data === 'object' && data.conversation?.conversationId === recoveryConvoId) {
+    host.events.showError(errorString, sub.submission, data.conversation);
+  } else {
+    host.events.showError(errorString, sub.submission);
+  }
 
   host.pane.setIsSubmitting(false);
   host.pane.setShowStopButton(false);
@@ -83,19 +95,13 @@ async function handleServedError(
       if (!sub.isCurrent()) {
         return;
       }
-      const releasedSource = terminalStatus.unrecoveredSteers?.find(
-        (steer) => steer.steerId === recoverySteerId,
+      restoreReleasedSource(
+        host.steers,
+        recoveryConvoId,
+        recoverySteerId,
+        terminalStatus,
+        generationProtocolVersion,
       );
-      if (
-        terminalStatus.active === false &&
-        supportsGenerationProtocolV2(terminalStatus) &&
-        releasedSource != null
-      ) {
-        host.steers.convertToQueued(recoveryConvoId, [releasedSource], {
-          generationProtocolVersion,
-          allowPreviouslyConvertedIds: [recoverySteerId],
-        });
-      }
     } catch (error) {
       if (!sub.isCurrent()) {
         return;

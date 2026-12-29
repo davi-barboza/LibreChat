@@ -23,6 +23,11 @@ describe('buildPreLoginInterface', () => {
     });
   });
 
+  it('tells the signed-out pages that the update notice is off, and nothing while it is on', () => {
+    expect(buildPreLoginInterface({ updateNotice: false })).toEqual({ updateNotice: false });
+    expect(buildPreLoginInterface({ updateNotice: true })).toBeUndefined();
+  });
+
   it('drops a policy link that would run script, keeping the safe link and the rest', () => {
     expect(
       buildPreLoginInterface({
@@ -35,6 +40,11 @@ describe('buildPreLoginInterface', () => {
       termsOfService: { externalUrl: '/terms' },
       buildInfo: false,
     });
+  });
+
+  it('carries the logo so the signed-out pages can show it', () => {
+    const logo = { url: 'https://example.com/logo.svg', darkUrl: '/dark.svg' };
+    expect(buildPreLoginInterface({ logo, modelSelect: true })).toEqual({ logo });
   });
 
   it('carries a bundled theme name', () => {

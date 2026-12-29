@@ -1,8 +1,10 @@
 import { AgentCapabilities } from 'librechat-data-provider';
 import type { TPlugin, TSkillSummary, Action } from 'librechat-data-provider';
-import type { AgentItem, SkillItem, BuiltinId } from './types';
+import type { AgentItem, McpItem, SkillItem, BuiltinId } from './types';
 import type { MCPServerInfo } from '~/common';
+import { compareMCPServerNames } from '~/components/MCP/mcpServerUtils';
 import { pluginNeedsAuth } from './auth';
+import { builtinNames } from './names';
 
 /** Maps skill summaries to catalog items, flagging the current user's own skills. */
 export function buildSkillItems(skills: TSkillSummary[], currentUserId?: string): SkillItem[] {
@@ -34,6 +36,14 @@ export interface BuildCatalogInputs {
     webSearch: boolean;
     runCode: boolean;
     fileSearch: boolean;
+    /** `AGENTS.CREATE`, which the Agent Builder card needs on top of its capability. */
+    agentBuilder: boolean;
+    /** `ARTIFACTS.USE`, which the artifact library card needs on top of its capability. */
+    artifacts: boolean;
+    /** `SCHEDULES.USE`, which the schedule card needs on top of its capability. */
+    schedules: boolean;
+    /** `AGENT_EVENTS.USE`, which the subscriptions card needs on top of its capability. */
+    events: boolean;
   };
   /**
    * Id of the signed-in user. When provided, skills authored by this user are
@@ -75,25 +85,25 @@ const BUILTIN_DEFINITIONS: BuiltinDef[] = [
   {
     id: AgentCapabilities.execute_code,
     iconKey: 'execute_code',
-    nameKey: 'com_ui_run_code',
+    nameKey: builtinNames.execute_code,
     descriptionKey: 'com_agents_run_code_info',
   },
   {
     id: AgentCapabilities.web_search,
     iconKey: 'web_search',
-    nameKey: 'com_ui_web_search',
+    nameKey: builtinNames.web_search,
     descriptionKey: 'com_agents_search_info',
   },
   {
     id: AgentCapabilities.artifacts,
     iconKey: 'artifacts',
-    nameKey: 'com_ui_artifacts',
+    nameKey: builtinNames.artifacts,
     descriptionKey: 'com_ui_artifacts_subtext',
   },
   {
     id: AgentCapabilities.file_search,
     iconKey: 'file_search',
-    nameKey: 'com_assistants_file_search',
+    nameKey: builtinNames.file_search,
     descriptionKey: 'com_agents_file_search_info',
   },
 ];
@@ -124,7 +134,7 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
       kind: 'builtin',
       id: 'handoffs',
       iconKey: 'handoffs',
-      name: 'com_ui_agent_handoffs',
+      name: builtinNames.handoffs,
       description: 'com_ui_agent_handoffs_subtitle',
     },
   ];
@@ -135,8 +145,17 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
       kind: 'builtin',
       id: AgentCapabilities.subagents,
       iconKey: 'subagents',
-      name: 'com_ui_agent_subagents',
+      name: builtinNames.subagents,
       description: 'com_ui_agent_subagents_subtitle',
+    });
+  }
+  if (enabled.has(AgentCapabilities.subagent_graphs)) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.subagent_graphs,
+      iconKey: 'subagent_graphs',
+      name: builtinNames.subagent_graphs,
+      description: 'com_ui_agent_graphs_hint',
     });
   }
   for (const def of BUILTIN_DEFINITIONS) {
@@ -175,8 +194,48 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
       kind: 'builtin',
       id: 'ask_user_question',
       iconKey: 'ask_user_question',
-      name: 'com_ui_ask_user',
+      name: builtinNames.ask_user_question,
       description: 'com_agents_ask_user_info',
+    });
+  }
+
+  if (enabled.has(AgentCapabilities.agent_builder) && inputs.permissions.agentBuilder) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.agent_builder,
+      iconKey: 'agent_builder',
+      name: builtinNames.agent_builder,
+      description: 'com_agents_agent_builder_info',
+    });
+  }
+
+  if (enabled.has(AgentCapabilities.artifact_tools) && inputs.permissions.artifacts) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.artifact_tools,
+      iconKey: 'artifact_tools',
+      name: builtinNames.artifact_tools,
+      description: 'com_agents_artifact_library_info',
+    });
+  }
+
+  if (enabled.has(AgentCapabilities.schedule) && inputs.permissions.schedules) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.schedule,
+      iconKey: 'schedule',
+      name: builtinNames.schedule,
+      description: 'com_agents_schedule_info',
+    });
+  }
+
+  if (enabled.has(AgentCapabilities.subscribe) && inputs.permissions.events) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.subscribe,
+      iconKey: 'subscribe',
+      name: builtinNames.subscribe,
+      description: 'com_agents_subscribe_info',
     });
   }
 
@@ -185,22 +244,23 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
       kind: 'builtin',
       id: AgentCapabilities.memory,
       iconKey: 'memory',
-      name: 'com_ui_memory',
+      name: builtinNames.memory,
       description: 'com_agents_memory_info',
     });
   }
 
   if (inputs.permissions.mcp) {
+    const mcpItems: McpItem[] = [];
     for (const [name, server] of inputs.mcpServersMap) {
       /** Consume-only servers are provided to chat by the deployment and can't
        * be attached to an agent, so they never belong in the catalog. */
       if (server.consumeOnly === true) {
         continue;
       }
-      items.push({
+      mcpItems.push({
         kind: 'mcp',
         id: name,
-        name: server.metadata?.name ?? name,
+        name: server.metadata?.name || name,
         description: server.metadata?.description ?? '',
         iconKey: 'mcp',
         server,
@@ -208,6 +268,8 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
         status: server.isConfigured === false ? 'needs_setup' : undefined,
       });
     }
+    mcpItems.sort((a, b) => compareMCPServerNames(a.name, a.id, b.name, b.id));
+    items.push(...mcpItems);
   }
 
   if (enabled.has(AgentCapabilities.tools)) {

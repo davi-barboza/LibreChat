@@ -1,0 +1,224 @@
+{
+  "caller": {
+    "accepted": {
+      "body": {
+        "background": true,
+        "completed_at": null,
+        "created_at": "<time>",
+        "error": null,
+        "frequency_penalty": 0,
+        "id": "<resp:1>",
+        "incomplete_details": null,
+        "instructions": null,
+        "max_output_tokens": null,
+        "max_tool_calls": null,
+        "metadata": {},
+        "model": "<agent main>",
+        "object": "response",
+        "output": [],
+        "parallel_tool_calls": true,
+        "presence_penalty": 0,
+        "previous_response_id": null,
+        "prompt_cache_key": null,
+        "reasoning": null,
+        "safety_identifier": null,
+        "service_tier": "default",
+        "status": "queued",
+        "store": true,
+        "temperature": 1,
+        "text": {
+          "format": {
+            "type": "text"
+          }
+        },
+        "tool_choice": "auto",
+        "tools": [],
+        "top_logprobs": 0,
+        "top_p": 1,
+        "truncation": "disabled",
+        "usage": null,
+        "user": null
+      },
+      "status": 202,
+      "type": "application/json"
+    },
+    "read": {
+      "body": {
+        "background": true,
+        "completed_at": "<time>",
+        "created_at": "<time>",
+        "error": {
+          "code": "execution_failed",
+          "message": "400 The provider said no (Response id: <resp:1>)",
+          "type": "server_error"
+        },
+        "frequency_penalty": 0,
+        "id": "<resp:1>",
+        "incomplete_details": null,
+        "instructions": null,
+        "max_output_tokens": null,
+        "max_tool_calls": null,
+        "metadata": {},
+        "model": "<agent main>",
+        "object": "response",
+        "output": [],
+        "parallel_tool_calls": true,
+        "presence_penalty": 0,
+        "previous_response_id": null,
+        "prompt_cache_key": null,
+        "reasoning": null,
+        "safety_identifier": null,
+        "service_tier": "default",
+        "status": "failed",
+        "store": true,
+        "temperature": 1,
+        "text": {
+          "format": {
+            "type": "text"
+          }
+        },
+        "tool_choice": "auto",
+        "tools": [],
+        "top_logprobs": 0,
+        "top_p": 1,
+        "truncation": "disabled",
+        "usage": null,
+        "user": null
+      },
+      "status": 200,
+      "type": "application/json"
+    }
+  },
+  "mcp": [],
+  "provider": [
+    {
+      "messages": [
+        {
+          "content": "Hi",
+          "role": "user"
+        }
+      ],
+      "model": "golden-main",
+      "outcome": "refused",
+      "stream": true,
+      "tools": []
+    }
+  ],
+  "stored": {
+    "conversations": [
+      {
+        "agent_id": "<agent main>",
+        "chatProjectId": null,
+        "codeEnvironmentMode": "without_attached",
+        "conversationId": "<id:1>",
+        "createdAt": "<time>",
+        "endpoint": "agents",
+        "files": [],
+        "fixedScheduleClaim": "<id:2>",
+        "initial_agent_id": "<agent main>",
+        "isArchived": false,
+        "isMarkedUnread": false,
+        "isTemporary": false,
+        "lastResponseAt": "<time>",
+        "lastResponseMessageId": "<resp:1>",
+        "lastSeenAt": "<time>",
+        "messages": ["<object:1>", "<object:2>"],
+        "model": "golden-main",
+        "tags": [],
+        "title": "Golden main",
+        "updatedAt": "<time>",
+        "user": "<user>"
+      }
+    ],
+    "keyRuns": [
+      {
+        "agentId": "<agent main>",
+        "background": true,
+        "endedAt": "<time>",
+        "entry": "responses",
+        "expiresAt": "<time>",
+        "inputTokens": 0,
+        "keyId": "<object:3>",
+        "outputTokens": 0,
+        "reason": "golden_refused",
+        "runId": "<resp:1>",
+        "startedAt": "<time>",
+        "state": "failed",
+        "user": "<user>"
+      }
+    ],
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "Hi",
+            "type": "text"
+          }
+        ],
+        "conversationId": "<id:1>",
+        "createdAt": "<time>",
+        "endpoint": "agents",
+        "error": false,
+        "isCreatedByUser": true,
+        "isTemporary": false,
+        "isUserSubmitted": true,
+        "messageId": "<id:3>",
+        "metadata": {
+          "responseInputRole": "user"
+        },
+        "model": "<agent main>",
+        "parentMessageId": "00000000-0000-0000-0000-000000000000",
+        "sender": "User",
+        "text": "Hi",
+        "unfinished": false,
+        "updatedAt": "<time>",
+        "user": "<user>"
+      },
+      {
+        "content": [
+          {
+            "error": "400 The provider said no (Response id: <resp:1>)",
+            "type": "error"
+          }
+        ],
+        "conversationId": "<id:1>",
+        "createdAt": "<time>",
+        "endpoint": "agents",
+        "error": true,
+        "finish_reason": "failed",
+        "isCreatedByUser": false,
+        "isTemporary": false,
+        "isUserSubmitted": false,
+        "langfuseCentralTraceExportEnabled": true,
+        "langfuseDestinationIds": [],
+        "langfuseSampled": true,
+        "messageId": "<resp:1>",
+        "metadata": {
+          "responseReceipt": {
+            "background": true,
+            "completedAt": "<time>",
+            "createdAt": "<time>",
+            "error": {
+              "code": "execution_failed",
+              "message": "400 The provider said no (Response id: <resp:1>)",
+              "type": "server_error"
+            },
+            "keyId": "<object:3>",
+            "outputLayout": [],
+            "previousResponseId": null,
+            "status": "failed",
+            "usage": null
+          }
+        },
+        "model": "<agent main>",
+        "parentMessageId": "<id:3>",
+        "sender": "Agent",
+        "text": "",
+        "unfinished": false,
+        "updatedAt": "<time>",
+        "user": "<user>"
+      }
+    ],
+    "usage": []
+  }
+}

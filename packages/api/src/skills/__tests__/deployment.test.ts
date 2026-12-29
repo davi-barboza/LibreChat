@@ -18,6 +18,14 @@ import {
 
 const DESCRIPTION = 'Use this skill when the deployment needs a shared testing fixture.';
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** One clock for file timestamps and DB fixtures, so ordering never follows today's date. */
+const CLOCK_ORIGIN = Date.parse('2026-12-01T00:00:00.000Z');
+
+function atDay(offset: number): Date {
+  return new Date(CLOCK_ORIGIN + offset * DAY_MS);
+}
+
 let tempRoots: string[] = [];
 
 async function makeTempRoot(): Promise<string> {
@@ -34,16 +42,19 @@ async function writeDeploymentSkill(
     name?: string;
     alwaysApply?: boolean;
     frontmatter?: string;
+    /** Pins the SKILL.md modification time, which becomes the skill's `updatedAt`. */
+    modifiedAt?: Date;
   } = {},
 ): Promise<string> {
   const skillsDir = options.skillsDir ?? 'skill';
   const folder = options.folder ?? options.name ?? 'analysis-kit';
   const name = options.name ?? folder;
   const skillDir = path.join(root, skillsDir, folder);
+  const skillMdPath = path.join(skillDir, 'SKILL.md');
   await fs.promises.mkdir(path.join(skillDir, 'references'), { recursive: true });
   await fs.promises.mkdir(path.join(skillDir, 'assets'), { recursive: true });
   await fs.promises.writeFile(
-    path.join(skillDir, 'SKILL.md'),
+    skillMdPath,
     options.frontmatter ??
       [
         '---',
@@ -63,6 +74,9 @@ async function writeDeploymentSkill(
   );
   await fs.promises.writeFile(path.join(skillDir, 'references', 'guide.txt'), 'reference notes');
   await fs.promises.writeFile(path.join(skillDir, 'assets', 'pixel.bin'), Buffer.from([0, 1, 2]));
+  if (options.modifiedAt) {
+    await fs.promises.utimes(skillMdPath, options.modifiedAt, options.modifiedAt);
+  }
   return skillDir;
 }
 
@@ -344,6 +358,46 @@ describe('loadDeploymentSkillsFromDirectory', () => {
 });
 
 describe('createDeploymentSkillMethods', () => {
+  it('puts deployment skills into the model list, and counts them against its limit', async () => {
+    const root = await makeTempRoot();
+    await writeDeploymentSkill(root, {
+      skillsDir: 'config/skills',
+      name: 'kit-one',
+      frontmatter: `---\nname: kit-one\ndescription: ${DESCRIPTION}\n---\n\nKit body`,
+    });
+    await initializeDeploymentSkills({
+      projectRoot: root,
+      env: { [DEPLOYMENT_SKILLS_DIR_ENV]: 'config/skills' },
+    });
+    const stored = {
+      _id: new Types.ObjectId(),
+      name: 'db-skill',
+      description: 'A persisted skill.',
+      author: new Types.ObjectId(),
+      version: 1,
+      fileCount: 0,
+    };
+    const methods = createDeploymentSkillMethods({
+      listSkillsByAccess: async (
+        _params: Parameters<NonNullable<DeploymentSkillBaseMethods['listSkillsByAccess']>>[0],
+      ) => ({
+        skills: [stored],
+        has_more: false,
+        after: null,
+      }),
+    });
+    const accessibleIds = mergeDeploymentSkillIds([stored._id]);
+    const listed = { on: [], off: [], allOn: true };
+
+    const whole = await methods.listSkillsByAccess?.({ accessibleIds, limit: 2, listed });
+    const cut = await methods.listSkillsByAccess?.({ accessibleIds, limit: 1, listed });
+
+    expect(whole?.skills.map((skill) => skill.name)).toEqual(['kit-one', 'db-skill']);
+    expect(whole?.has_more).toBe(false);
+    expect(cut?.skills.map((skill) => skill.name)).toEqual(['kit-one']);
+    expect(cut?.has_more).toBe(true);
+  });
+
   it('merges deployment skills into read paths while stripping them from DB calls', async () => {
     const root = await makeTempRoot();
     await writeDeploymentSkill(root, {
@@ -688,6 +742,7 @@ describe('createDeploymentSkillMethods', () => {
       skillsDir: 'config/skills',
       name: 'analysis-kit',
       alwaysApply: false,
+      modifiedAt: atDay(-1),
     });
     await initializeDeploymentSkills({
       projectRoot: root,
@@ -705,7 +760,7 @@ describe('createDeploymentSkillMethods', () => {
       author: dbAuthor,
       version: 1,
       fileCount: 0,
-      updatedAt: new Date('2026-12-03T00:00:00.000Z'),
+      updatedAt: atDay(2),
     };
     const visibleSkill = {
       _id: visibleId,
@@ -714,7 +769,7 @@ describe('createDeploymentSkillMethods', () => {
       author: dbAuthor,
       version: 1,
       fileCount: 0,
-      updatedAt: new Date('2026-12-02T00:00:00.000Z'),
+      updatedAt: atDay(1),
     };
     const nextSkill = {
       _id: nextId,
@@ -723,7 +778,7 @@ describe('createDeploymentSkillMethods', () => {
       author: dbAuthor,
       version: 1,
       fileCount: 0,
-      updatedAt: new Date('2026-12-01T00:00:00.000Z'),
+      updatedAt: atDay(0),
     };
     const visibleCursor = encodeTestCursor({
       _id: visibleId,
@@ -764,6 +819,7 @@ describe('createDeploymentSkillMethods', () => {
       cursor: first?.after,
     });
     expect(second?.skills.map((skill) => skill.name)).toEqual(['db-next', 'analysis-kit']);
+    expect(second?.skills.map((skill) => skill.updatedAt)).toEqual([atDay(0), atDay(-1)]);
     expect(second?.has_more).toBe(false);
     warnSpy.mockRestore();
   });

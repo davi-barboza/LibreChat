@@ -1,20 +1,27 @@
 const fs = require('fs');
+const { createRequire } = require('module');
 const LdapStrategy = require('passport-ldapauth');
-const { logger } = require('@librechat/data-schemas');
+const { logger, getTenantId } = require('@librechat/data-schemas');
 const { ErrorTypes } = require('librechat-data-provider');
 const {
   isEnabled,
   findLdapUser,
+  finishLdapLogin,
+  createLdapVerify,
   getBalanceConfig,
+  enableLdapUpgrade,
   provisionLdapUser,
-  isEmailDomainAllowed,
+  isLdapDomainAllowed,
+  shouldVerifyLdapCertificate,
   resolvePreAuthAppConfig,
   resolveAppConfigForUser,
 } = require('@librechat/api');
+const accountIsBanned = require('~/cache/accountBan');
 const {
   findUser,
-  updateUser,
-  countUsers,
+  updateProviderUser: updateUser,
+  countUsersForBootstrap,
+  withUserBootstrapLock,
   findBalanceByUser,
   createUserIfAbsent,
 } = require('~/models');
@@ -64,7 +71,6 @@ if (LDAP_USERNAME) {
 if (LDAP_EMAIL) {
   searchAttributes.push(LDAP_EMAIL);
 }
-const rejectUnauthorized = isEnabled(LDAP_TLS_REJECT_UNAUTHORIZED);
 const startTLS = isEnabled(LDAP_STARTTLS);
 
 const ldapOptions = {
@@ -77,7 +83,7 @@ const ldapOptions = {
     searchAttributes: [...new Set(searchAttributes)],
     ...(LDAP_CA_CERT_PATH && {
       tlsOptions: {
-        rejectUnauthorized,
+        rejectUnauthorized: shouldVerifyLdapCertificate(LDAP_TLS_REJECT_UNAUTHORIZED),
         ca: (() => {
           try {
             return [fs.readFileSync(LDAP_CA_CERT_PATH)];
@@ -88,49 +94,19 @@ const ldapOptions = {
         })(),
       },
     }),
-    ...(startTLS && { starttls: true }),
+    ...enableLdapUpgrade(startTLS, createRequire(require.resolve('passport-ldapauth'))),
   },
   usernameField: 'email',
   passwordField: 'password',
 };
 
-const ldapLogin = new LdapStrategy(ldapOptions, async (userinfo, done) => {
-  if (!userinfo) {
-    return done(null, false, { message: 'Invalid credentials' });
-  }
-
+const login = async (profile, ldapId, done) => {
   try {
-    const ldapId =
-      (LDAP_ID && userinfo[LDAP_ID]) || userinfo.uid || userinfo.sAMAccountName || userinfo.mail;
-
-    const fullNameAttributes = LDAP_FULL_NAME && LDAP_FULL_NAME.split(',');
-    const fullName =
-      fullNameAttributes && fullNameAttributes.length > 0
-        ? fullNameAttributes.map((attr) => userinfo[attr]).join(' ')
-        : userinfo.cn || userinfo.name || userinfo.commonname || userinfo.displayName;
-
-    const username =
-      (LDAP_USERNAME && userinfo[LDAP_USERNAME]) || userinfo.givenName || userinfo.mail;
-
-    let mail = (LDAP_EMAIL && userinfo[LDAP_EMAIL]) || userinfo.mail || username + '@ldap.local';
-    mail = Array.isArray(mail) ? mail[0] : mail;
-
-    if (!userinfo.mail && !(LDAP_EMAIL && userinfo[LDAP_EMAIL])) {
-      logger.warn(
-        '[ldapStrategy]',
-        `No valid email attribute found in LDAP userinfo. Using fallback email: ${username}@ldap.local`,
-        `LDAP_EMAIL env var: ${LDAP_EMAIL || 'not set'}`,
-        `Available userinfo attributes: ${Object.keys(userinfo).join(', ')}`,
-        'Full userinfo:',
-        JSON.stringify(userinfo, null, 2),
-      );
-    }
-
     // Domain check before findUser for two-phase fast-fail (consistent with SAML/OpenID/social).
     // This means cross-provider users from blocked domains get 'Email domain not allowed'
     // instead of AUTH_FAILED — both deny access.
     const baseConfig = await resolvePreAuthAppConfig(getAppConfig);
-    if (!isEmailDomainAllowed(mail, baseConfig?.registration?.allowedDomains)) {
+    if (!isLdapDomainAllowed(profile, baseConfig?.registration?.allowedDomains)) {
       logger.error(`[LDAP Strategy] Authentication blocked - email domain not allowed`);
       return done(null, false, { message: 'Email domain not allowed' });
     }
@@ -140,11 +116,15 @@ const ldapLogin = new LdapStrategy(ldapOptions, async (userinfo, done) => {
       return done(null, false, { message: ErrorTypes.AUTH_FAILED });
     }
 
+    if (found.user && (await accountIsBanned(found.user._id))) {
+      return done(null, false, { message: ErrorTypes.AUTH_BANNED });
+    }
+
     const appConfig = found.user
       ? await resolveAppConfigForUser(getAppConfig, found.user)
       : baseConfig;
 
-    if (!isEmailDomainAllowed(mail, appConfig?.registration?.allowedDomains)) {
+    if (!isLdapDomainAllowed(profile, appConfig?.registration?.allowedDomains)) {
       logger.error(`[LDAP Strategy] Authentication blocked - email domain not allowed`);
       return done(null, false, { message: 'Email domain not allowed' });
     }
@@ -152,14 +132,15 @@ const ldapLogin = new LdapStrategy(ldapOptions, async (userinfo, done) => {
     const provisioned = await provisionLdapUser({
       user: found.user,
       ldapId,
-      email: mail,
-      username,
-      name: fullName,
+      ...profile,
+      baseConfig,
       appConfig,
       getBalanceConfig,
       getAppConfig,
       findUser,
-      countUsers,
+      tenant: getTenantId,
+      countUsersForBootstrap,
+      withUserBootstrapLock,
       createUserIfAbsent,
       findBalanceByUser,
     });
@@ -167,12 +148,21 @@ const ldapLogin = new LdapStrategy(ldapOptions, async (userinfo, done) => {
       return done(null, false, { message: provisioned.error });
     }
 
-    const user = await updateUser(provisioned.user._id, provisioned.user);
-    done(null, user);
+    await finishLdapLogin(provisioned.user, profile, updateUser, done);
   } catch (err) {
     logger.error('[ldapStrategy]', err);
     done(err);
   }
-});
+};
+
+const ldapLogin = new LdapStrategy(
+  ldapOptions,
+  createLdapVerify(login, {
+    id: LDAP_ID,
+    fullName: LDAP_FULL_NAME,
+    username: LDAP_USERNAME,
+    email: LDAP_EMAIL,
+  }),
+);
 
 module.exports = ldapLogin;

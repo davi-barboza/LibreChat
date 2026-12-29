@@ -1,4 +1,6 @@
 export * from './service';
+export { checkStoredAddresses } from './stored';
+export * from './strict';
 export * from './allowlist';
 export * from './rebinding';
 export * from './overrides';
@@ -12,9 +14,13 @@ export * from './permissions';
 export * from './cdn';
 export * from './checks';
 export * from './resolve';
+export { createBannerHandler } from './banner';
 export * from './shutdown';
+export * from './uncaught';
 export * from './server';
 export * from './readiness';
+export * from './revision';
+export { buildStartupSettings } from './startup';
 export * from './origin';
 export * from './agents';
 export { applyLoadedConfig, recordLoadedConfig } from './runtime';
@@ -26,3 +32,4 @@ export * from './migrations';
 export * from './persistence';
 
 export * from './postgres';
+export * from './logo';

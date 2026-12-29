@@ -2,7 +2,6 @@ import React, { useMemo, useState } from 'react';
 import { getDefaultStore, useAtom } from 'jotai';
 import { filesFamily, isSubmittingFamily } from '@librechat/chat/react';
 import '@testing-library/jest-dom';
-import axios from 'axios';
 import { RecoilRoot } from 'recoil';
 import { DndProvider } from 'react-dnd';
 import { useForm } from 'react-hook-form';
@@ -16,26 +15,13 @@ import type { TMessage, TFile, TConversation } from 'librechat-data-provider';
 import type { ChatFormValues } from '~/common';
 import { createMessageCache } from '~/Providers/ChatHostContext';
 import { ChatContext, ChatFormProvider } from '~/Providers';
+import { startupConfig, stubRequests } from 'test/requests';
 import { AuthContextProvider } from '~/hooks/AuthContext';
 import { SteerHostTestProvider } from 'test/steerHost';
 import { startupConfigKey } from '~/data-provider';
 import ChatForm from '../ChatForm';
 
-const startupConfig = { interface: { contextUsage: true }, modelSpecs: { list: [] } };
-const originalAdapter = axios.defaults.adapter;
-
-beforeEach(() => {
-  axios.defaults.adapter = async (config) => {
-    if (config.url === '/api/config') {
-      return { data: startupConfig, status: 200, statusText: 'OK', headers: {}, config };
-    }
-    throw new Error('Composer fixture blocks external API requests');
-  };
-});
-
-afterEach(() => {
-  axios.defaults.adapter = originalAdapter;
-});
+stubRequests();
 
 const conversation = {
   conversationId: 'new',
@@ -215,8 +201,8 @@ describe('ChatForm textarea identity', () => {
     await userEvent.type(textarea, 'one{Shift>}{Enter}{/Shift}two');
     expect(textarea).toHaveValue('one\ntwo');
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Collapse Chat' }));
-    expect(await screen.findByRole('button', { name: 'Expand Chat' })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: 'Collapse chat' }));
+    expect(await screen.findByRole('button', { name: 'Expand chat' })).toBeInTheDocument();
     expect(screen.getByTestId('text-input')).toBe(textarea);
 
     act(() => {

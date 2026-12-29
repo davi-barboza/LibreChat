@@ -3,14 +3,22 @@ import {
   replaceSpecialVars,
   resolveModelSpecEndpoint,
   resolveSpecSkillsEnabled,
-  type EModelEndpoint,
-  type TConversation,
-  type TModelSpec,
-  type TModelSpecPreset,
-  type TPreset,
-  type TSpecsConfig,
-  type TUser,
+  extractResolvedUserVarValues,
 } from 'librechat-data-provider';
+import type {
+  TPreset,
+  TModelSpec,
+  TSpecsConfig,
+  TCustomConfig,
+  TConversation,
+  EModelEndpoint,
+  SpecialVarsUser,
+  TModelSpecPreset,
+} from 'librechat-data-provider';
+import type { ContentInspectionConfig } from '~/protection/runtime';
+import type { ProtectionFinding } from '~/protection/types';
+import { extractChatContent } from '~/protection/adapters/chat';
+import { inspectContent } from '~/protection/runtime';
 
 export const PRIVATE_MODEL_SPEC_PRESET_FIELDS: readonly [
   'promptPrefix',
@@ -121,10 +129,10 @@ function mergeModelSpecPreset(
   return { parsedBody: merged, appliedPrivateFields };
 }
 
-export function findModelSpecByName(
-  modelSpecs: Pick<TSpecsConfig, 'list'> | undefined,
+export function findModelSpecByName<Spec extends { name?: string }>(
+  modelSpecs: { list?: readonly Spec[] } | undefined,
   spec: string | null | undefined,
-): TModelSpec | undefined {
+): Spec | undefined {
   if (!spec) {
     return undefined;
   }
@@ -209,7 +217,7 @@ export function applyModelSpecPreset({
 
 export function resolveModelSpecPromptPrefixVariables<T extends { promptPrefix?: string | null }>(
   parsedBody: T,
-  user?: TUser | null,
+  user?: SpecialVarsUser | null,
   now?: string | number | Date,
 ): T {
   if (typeof parsedBody.promptPrefix !== 'string') {
@@ -227,12 +235,39 @@ export function resolveModelSpecPromptPrefixVariables<T extends { promptPrefix?:
 }
 
 /**
+ * Inspects only the user-sourced values substituted for `{{current_user}}` and
+ * `{{LIBRECHAT_USER_*}}` in a model-spec prompt prefix. The surrounding prompt
+ * is administrator-authored, so inspecting only substituted values preserves
+ * content-policy coverage for user fields without applying user policy to
+ * static deployment configuration.
+ */
+export function inspectModelSpecPromptPrefixUserVariables(
+  promptPrefixTemplate: unknown,
+  user?: SpecialVarsUser | null,
+  filters?: ContentInspectionConfig['filters'],
+): ProtectionFinding | null {
+  if (typeof promptPrefixTemplate !== 'string' || !user) {
+    return null;
+  }
+
+  const values = extractResolvedUserVarValues({ text: promptPrefixTemplate, user });
+  for (const value of values) {
+    const finding = inspectContent(extractChatContent({ promptPrefix: value }), { filters });
+    if (finding != null) {
+      return finding;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Drops specs marked `showInMenu: false` so they are not advertised to clients
  * (the model selector menu and the startup config). Such specs remain resolvable
  * server-side by name, so a caller that sets `spec: "<name>"` can still use them.
  * Returns the config unchanged when there is no list. Apply before `sanitizeModelSpecs`.
  */
-export function excludeHiddenModelSpecs<T extends Partial<TSpecsConfig> | null | undefined>(
+export function excludeHiddenModelSpecs<T extends TCustomConfig['modelSpecs'] | null>(
   modelSpecs: T,
 ): T {
   if (!modelSpecs?.list || !Array.isArray(modelSpecs.list)) {
@@ -245,9 +280,7 @@ export function excludeHiddenModelSpecs<T extends Partial<TSpecsConfig> | null |
   } as T;
 }
 
-export function sanitizeModelSpecs<T extends Partial<TSpecsConfig> | null | undefined>(
-  modelSpecs: T,
-): T {
+export function sanitizeModelSpecs<T extends TCustomConfig['modelSpecs'] | null>(modelSpecs: T): T {
   if (!modelSpecs?.list || !Array.isArray(modelSpecs.list)) {
     return modelSpecs;
   }

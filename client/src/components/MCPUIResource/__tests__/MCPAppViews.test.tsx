@@ -1,11 +1,13 @@
 import React from 'react';
 import { Tools } from 'librechat-data-provider';
+import { SecretInput } from '@librechat/client';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { TAttachment, TStartupConfig, UIResource } from 'librechat-data-provider';
 import type { MCPAppFrameState } from '~/hooks/MCP';
 import { MCPAppsPolicyProvider } from '~/Providers/MCPAppsPolicyContext';
 import { MCPAppSuppressionContext, MCPAppViews } from '../MCPAppViews';
 import { useAppBridge } from '~/hooks/MCP/useAppBridge';
+import LiveAnnouncer from '~/a11y/LiveAnnouncer';
 import { useMCPAppFrame } from '~/hooks/MCP';
 
 jest.mock('~/hooks', () => ({
@@ -86,13 +88,22 @@ const frames = (root: ParentNode) => root.querySelectorAll('iframe[data-sandbox-
 describe('MCPAppViews', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockUseAppBridge.mockReset();
     mockUseMCPAppFrame.mockImplementation((resource, options) =>
       makeFrameState(resource as UIResource, options.toolArgs),
     );
   });
 
   it('keeps the Close control and shows the loading view while the bridge module loads', async () => {
-    /** The lazy bridge keeps its module once resolved, so only the first Open in this file sees it pending. */
+    // Hold the render after the bridge hook runs so the fallback stays committed.
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let ready = false;
+    mockUseAppBridge.mockImplementation(() => {
+      if (!ready) throw pending;
+    });
     const attachments = [
       attachment({ toolCallId: 'pending', agentId: 'agent', stepId: 'step' }, [app({})]),
     ];
@@ -112,10 +123,46 @@ describe('MCPAppViews', () => {
     expect(mockUseAppBridge).not.toHaveBeenCalled();
 
     await waitForBridges(1);
-    expect(view.queryByText('com_ui_loading_interactive_view')).not.toBeInTheDocument();
-    expect(frames(view.container)).toHaveLength(1);
+    expect(loading).toBeInTheDocument();
+    expect(frames(view.container)).toHaveLength(0);
+    ready = true;
+    release();
+    await waitFor(() => {
+      expect(view.queryByText('com_ui_loading_interactive_view')).not.toBeInTheDocument();
+      expect(frames(view.container)).toHaveLength(1);
+    });
     expect(view.getByRole('button', { name: /com_ui_mcp_app_close_named/ })).toBe(close);
     expect(close).toHaveFocus();
+  });
+
+  it('ends an open view from the focus in a field for a secret until that field is gone', async () => {
+    const ended = jest.fn();
+    mockUseAppBridge.mockImplementation(() => React.useEffect(() => ended, []));
+    const attachments = [
+      attachment({ toolCallId: 'open', agentId: 'agent', stepId: 'step' }, [app({})]),
+    ];
+    const page = (hasField: boolean) => (
+      <LiveAnnouncer>
+        <MCPAppsPolicyProvider startupConfig={enabledConfig} ready userId="user-1">
+          <MCPAppViews attachments={attachments} />
+        </MCPAppsPolicyProvider>
+        {hasField && <SecretInput aria-label="Key" />}
+      </LiveAnnouncer>
+    );
+    const view = render(page(true));
+    fireEvent.click(view.getByRole('button', { name: /com_ui_mcp_app_open_named/ }));
+    await waitFor(() => expect(frames(view.container)).toHaveLength(1));
+
+    act(() => view.getByLabelText('Key').focus());
+    expect(frames(view.container)).toHaveLength(0);
+    expect(ended).toHaveBeenCalledTimes(1);
+    expect(view.getByText('The interactive view is closed for now')).toBeInTheDocument();
+    expect(view.getByLabelText('Key')).toHaveFocus();
+
+    view.rerender(page(false));
+    await waitFor(() => expect(frames(view.container)).toHaveLength(1));
+    expect(view.queryByText('The interactive view is closed for now')).not.toBeInTheDocument();
+    expect(view.getByRole('button', { name: /com_ui_mcp_app_close_named/ })).toBeInTheDocument();
   });
 
   it('does not create frame or bridge hooks without both policy and host identity', () => {

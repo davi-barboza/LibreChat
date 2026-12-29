@@ -1,7 +1,6 @@
 import { useAtomValue, useStore } from 'jotai';
 import { DynamicQueryKeys, MutationKeys, QueryKeys, dataService } from 'librechat-data-provider';
 import {
-  useIsFetching,
   useIsMutating,
   useMutation,
   useQueries,
@@ -28,15 +27,20 @@ import {
 } from '~/utils';
 import { codeEnvironmentReconciliationsAtom } from '~/store/codeEnvironmentReconciliation';
 import { hasSameCodeDecision } from '~/hooks/Agents/codeDecision';
+import { mergeDraftApproval } from '~/utils/draftApproval';
 import { retryTransientQuery } from './retry';
+import { useAnyFetching } from './fetching';
 
 export type CodeEnvironmentPairingResponse = TCodeEnvironmentPairingResponse;
 
-export function useCodeEnvironmentsQuery(enabled = true) {
+export function useCodeEnvironmentsQuery(
+  enabled = true,
+  options?: Pick<UseQueryOptions<TCodeEnvironmentsResponse>, 'refetchInterval'>,
+) {
   return useQuery<TCodeEnvironmentsResponse>(
     [QueryKeys.codeEnvironments],
     () => dataService.getCodeEnvironments(),
-    { enabled },
+    { enabled, ...options },
   );
 }
 
@@ -76,7 +80,7 @@ const isWorkspaceDiscovery: NonNullable<QueryFilters['predicate']> = ({ queryKey
 
 export function useCodeWorkspaceRefresh() {
   const queryClient = useQueryClient();
-  const isRefreshing = useIsFetching({ predicate: isWorkspaceDiscovery }) > 0;
+  const isRefreshing = useAnyFetching({ predicate: isWorkspaceDiscovery });
   return {
     isRefreshing,
     refresh: () => queryClient.invalidateQueries({ predicate: isWorkspaceDiscovery }),
@@ -224,14 +228,16 @@ export function useReconcileConversationCodeEnvironmentMutation(
       await queryClient.cancelQueries({ queryKey });
       return queryClient.fetchQuery(
         queryKey,
-        async () => {
+        async (request) => {
           const persisted = await dataService.getConversationById(conversationId);
           if (persisted?.conversationId !== conversationId) {
             throw new Error(
               'Conversation decision reconciliation returned a different conversation',
             );
           }
-          return persisted;
+          // Let the recovery read finish across navigation, but ignore explicitly canceled reads.
+          request.signal?.throwIfAborted();
+          return mergeDraftApproval(queryClient, persisted);
         },
         { staleTime: 0 },
       );

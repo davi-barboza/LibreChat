@@ -9,17 +9,18 @@
  * the per-file seconds recorded in the timings file. A file with no recorded time is
  * estimated from its test count at the recorded average per test, so new specs still spread.
  *
- * Every shard computes the same partition from the same inputs (Playwright's own `--list` of
- * the config, the timings file and the reservations), and the shards are disjoint and cover
- * every listed file, so the union is exactly the suite `--shard` would have run.
+ * Every shard computes the same partition from the same inputs (either Playwright's own `--list`
+ * JSON or fast static discovery over `e2e/specs/mock` using `e2e/setup/serial.ts`,
+ * `e2e/setup/tooling.ts` and the config's `testMatch`, plus the timings file and reservations),
+ * and the shards are disjoint and cover every selected file, so the union is exactly the suite.
  *
- *   plan    --list <list.json> --timings <timings.json> --shard <i/n>
- *           [--reserve <i:seconds>[,<i:seconds>...]] [--skip "<specs/mock/a.spec.ts> ..."]
+ *   plan    (--list <list.json|-> | --dir <specs-dir> [--project <chrome|chrome-serial|all>] [--config <config.ts>])
+ *           --timings <timings.json> --shard <i/n>
+ *           [--reserve <i:seconds>[,<i:seconds>...]]
  *           --out <test-list.txt>
  *     Writes the shard's files as a Playwright `--test-list` and prints the plan.
  *     `--reserve` charges a shard for work it does outside this run (extra steps), so the
- *     partition gives it less. `--skip` drops files (paths relative to e2e/) before
- *     partitioning; a skip that would drop every file is ignored.
+ *     partition gives it less.
  *
  *   record  --out <timings.json> <dir-or-results.json>...
  *     Rebuilds the timings file from Playwright JSON reports (`results.json`, written beside
@@ -28,11 +29,10 @@
  *     file found in several reports was measured by several runs, and its time is their mean.
  */
 import { readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-/** Paths in a skip list are relative to `e2e/`; Playwright lists them relative to the testDir. */
-const SKIP_PREFIX = 'specs/mock/';
+const VALID_PROJECTS = new Set(['all', 'chrome', 'chromium', 'chrome-serial', 'chromium-serial']);
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
@@ -77,6 +77,119 @@ function parseReserve(value, total) {
   return reserve;
 }
 
+function assertExpressible(file) {
+  if (/[>›#]/.test(file) || file !== file.trim()) {
+    throw new Error(`cannot express ${JSON.stringify(file)} in a Playwright test list`);
+  }
+}
+
+function toPosix(filePath) {
+  return sep === '/' ? filePath : filePath.split(sep).join('/');
+}
+
+function walkSpecs(dir, files = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkSpecs(full, files);
+    } else if (entry.name.endsWith('.spec.ts')) {
+      files.push(full);
+    }
+  }
+  return files;
+}
+
+/**
+ * Reads a top-level `testMatch: [ /.../ ]` array from a Playwright config file, or returns `null`
+ * when the config defines no unconditional `testMatch` array (matching all specs in `testDir`).
+ */
+export function configTestMatch(configPath) {
+  const source = readFileSync(configPath, 'utf8');
+  const blockMatch = /^\s*testMatch:\s*\[([\s\S]*?)^\s*\]/m.exec(source);
+  if (!blockMatch) {
+    return null;
+  }
+  const body = blockMatch[1]
+    .split('\n')
+    .filter((line) => !/^\s*\/\//.test(line))
+    .join('\n');
+  const matchers = [];
+  for (const match of body.matchAll(/\/((?:[^/\\]|\\.)+)\/([a-z]*)/g)) {
+    matchers.push(new RegExp(match[1], match[2]));
+  }
+  if (matchers.length === 0) {
+    throw new Error(`config ${configPath} defines an empty or unreadable testMatch array`);
+  }
+  return matchers;
+}
+
+/**
+ * Static spec file discovery for `e2e/specs/mock`: mirrors `serialProjects()` in
+ * `e2e/setup/serial.ts`, excludes `e2e/setup/tooling.ts`, and optionally filters by the config's
+ * `testMatch` array (such as `e2e/playwright.config.redis.ts`). Counts `\btest\s*\(` only when
+ * needed to estimate unrecorded files.
+ */
+export async function discoverFiles({
+  dir,
+  project = 'all',
+  config,
+  timings,
+  serialModule,
+  toolingModule,
+}) {
+  if (!VALID_PROJECTS.has(project)) {
+    throw new Error(`--project must be one of ${[...VALID_PROJECTS].join(', ')}; got ${project}`);
+  }
+  const testDir = resolve(dir);
+  const serialPath = resolve(serialModule ?? join(testDir, '../../setup/serial.ts'));
+  const toolingPath = resolve(toolingModule ?? join(testDir, '../../setup/tooling.ts'));
+  const [{ serialSpecs }, { specs: toolingSpecs }] = await Promise.all([
+    import(pathToFileURL(serialPath).href),
+    import(pathToFileURL(toolingPath).href),
+  ]);
+
+  const toolingSet = new Set(toolingSpecs.map((file) => toPosix(file)));
+  const serialSet = new Set(serialSpecs(testDir).map((file) => toPosix(relative(testDir, file))));
+  const matchers = config ? configTestMatch(resolve(config)) : null;
+
+  const isSerialProject = project.endsWith('-serial');
+  const selected = [];
+  for (const full of walkSpecs(testDir)) {
+    const rel = toPosix(relative(testDir, full));
+    if (toolingSet.has(rel)) {
+      continue;
+    }
+    if (project !== 'all') {
+      const isSerial = serialSet.has(rel);
+      if (isSerialProject ? !isSerial : isSerial) {
+        continue;
+      }
+    }
+    if (matchers) {
+      const posixFull = toPosix(full);
+      if (!matchers.some((re) => re.test(posixFull))) {
+        continue;
+      }
+    }
+    assertExpressible(rel);
+    selected.push(rel);
+  }
+  selected.sort();
+
+  const needsCounts = timings == null || selected.some((file) => typeof timings[file] !== 'number');
+  const counts = new Map();
+  for (const file of selected) {
+    if (!needsCounts) {
+      counts.set(file, 1);
+      continue;
+    }
+    const source = readFileSync(join(testDir, file), 'utf8');
+    const count = (source.match(/\btest\s*\(/g) ?? []).length;
+    counts.set(file, Math.max(1, count));
+  }
+  return counts;
+}
+
 /** Test count per file from `playwright test --list --reporter=json`, in listing order. */
 export function listedFiles(report) {
   if (report.errors?.length) {
@@ -99,9 +212,7 @@ export function listedFiles(report) {
     walk(suite, suite.file);
   }
   for (const file of counts.keys()) {
-    if (/[>›#]/.test(file) || file !== file.trim()) {
-      throw new Error(`cannot express ${JSON.stringify(file)} in a Playwright test list`);
-    }
+    assertExpressible(file);
   }
   return counts;
 }
@@ -149,50 +260,44 @@ export function partition(estimates, total, reserve = new Array(total).fill(0)) 
   return { shards, loads };
 }
 
-export function applySkip(counts, skip) {
-  const names = new Set(
-    (skip ?? '')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((path) => (path.startsWith(SKIP_PREFIX) ? path.slice(SKIP_PREFIX.length) : path)),
-  );
-  if (names.size === 0) {
-    return { counts, dropped: 0 };
-  }
-  const kept = new Map([...counts].filter(([file]) => !names.has(file)));
-  const dropped = counts.size - kept.size;
-  if (dropped === 0 || kept.size === 0) {
-    return { counts, dropped: 0 };
-  }
-  return { counts: kept, dropped };
-}
-
-function plan(options) {
+async function plan(options) {
   const { index, total } = parseShard(options.shard);
-  if (!options.list || !options.timings || !options.out) {
-    throw new Error('plan needs --list, --timings and --out');
-  }
-  const listed = listedFiles(JSON.parse(readFileSync(options.list, 'utf8')));
-  if (listed.size === 0) {
-    throw new Error('playwright --list found no spec files');
+  if ((!options.list && !options.dir) || !options.timings || !options.out) {
+    throw new Error('plan needs (--list or --dir), --timings and --out');
   }
   const timings = JSON.parse(readFileSync(options.timings, 'utf8')).files ?? {};
-  const { counts, dropped } = applySkip(listed, options.skip);
+  let counts;
+  if (options.list) {
+    const raw = options.list === '-' ? readFileSync(0, 'utf8') : readFileSync(options.list, 'utf8');
+    counts = listedFiles(JSON.parse(raw));
+    if (counts.size === 0) {
+      throw new Error('playwright --list found no spec files');
+    }
+  } else {
+    counts = await discoverFiles({
+      dir: options.dir,
+      project: options.project ?? 'all',
+      config: options.config,
+      timings,
+      serialModule: options['serial-module'],
+      toolingModule: options['tooling-module'],
+    });
+    if (counts.size === 0) {
+      throw new Error('static discovery found no spec files');
+    }
+  }
   const estimates = estimate(counts, timings);
   const { shards, loads } = partition(estimates, total, parseReserve(options.reserve, total));
   const mine = shards[index - 1];
   mkdirSync(dirname(options.out), { recursive: true });
   writeFileSync(options.out, mine.map((file) => `${file}\n`).join(''));
   const unrecorded = [...counts.keys()].filter((file) => typeof timings[file] !== 'number');
-  if (dropped) {
-    console.log(`codegraph-e2e-skip: dropped ${dropped} graduated specs from this shard's pool`);
-  }
   console.log(
     `playwright-shards: shard ${index}/${total} runs ${mine.length} of ${counts.size} files ` +
       `(~${Math.round(loads[index - 1])}s estimated)`,
   );
   if (mine.length === 0) {
-    console.log('::warning::this shard drew no spec files; the suite has fewer files than shards');
+    console.log('::warning::this shard drew no spec files, so it runs no tests');
   }
   console.log(`playwright-shards: estimated seconds per shard: ${loads.map(Math.round).join(' ')}`);
   if (unrecorded.length) {
@@ -258,7 +363,7 @@ function record(options) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const { command, options } = parseArgs(process.argv.slice(2));
   if (command === 'plan') {
-    plan(options);
+    await plan(options);
   } else if (command === 'record') {
     record(options);
   } else {

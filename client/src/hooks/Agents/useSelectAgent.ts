@@ -1,14 +1,20 @@
 import { useCallback } from 'react';
-import { Constants, EModelEndpoint, isAssistantsEndpoint } from 'librechat-data-provider';
-import type { TConversation, TPreset, Agent } from 'librechat-data-provider';
+import { useSetAtom } from 'jotai';
+import { useQueryClient } from '@tanstack/react-query';
+import { Constants, EModelEndpoint, isRetiredEndpoint } from 'librechat-data-provider';
+import type { TConversation, TStartupConfig, TPreset, Agent } from 'librechat-data-provider';
+import { logger, resolveAgentSpec, getModelSpecPreset, specDisplayFieldReset } from '~/utils';
+import { guardPlaygroundNavigation } from '~/components/Chat/Playground/state';
 import useGetConversation from '~/hooks/Conversations/useGetConversation';
 import useDefaultConvo from '~/hooks/Conversations/useDefaultConvo';
 import { useAgentsMapContext } from '~/Providers/AgentsMapContext';
 import { activateCatalog } from '~/hooks/useCatalogWarmup';
-import { logger, specDisplayFieldReset } from '~/utils';
+import { startupConfigKey } from '~/data-provider';
 import useNewConvo from '~/hooks/useNewConvo';
 
 export default function useSelectAgent() {
+  const guard = useSetAtom(guardPlaygroundNavigation);
+  const queryClient = useQueryClient();
   const agentsMap = useAgentsMapContext();
   const getDefaultConversation = useDefaultConvo();
   const { newConversation } = useNewConvo();
@@ -18,10 +24,14 @@ export default function useSelectAgent() {
     async (agent: Partial<Agent>, template: Partial<TPreset | TConversation>) => {
       const conversation = await getConversation();
       logger.log('conversation', 'Updating conversation with agent', agent);
-      if (isAssistantsEndpoint(conversation?.endpoint)) {
+      if (
+        isRetiredEndpoint(conversation?.endpoint) ||
+        isRetiredEndpoint(conversation?.endpointType)
+      ) {
         newConversation({
           template: { ...(template as Partial<TConversation>) },
           preset: template as Partial<TPreset>,
+          retarget: true,
         });
         return;
       }
@@ -35,6 +45,7 @@ export default function useSelectAgent() {
           ...specDisplayFieldReset,
         },
         preset: template,
+        cleanInput: template.spec != null,
       });
       const currentConvo = {
         ...resolvedConvo,
@@ -44,6 +55,7 @@ export default function useSelectAgent() {
       newConversation({
         template: currentConvo,
         preset: template as Partial<TPreset>,
+        retarget: true,
       });
     },
     [getConversation, getDefaultConversation, newConversation],
@@ -58,20 +70,26 @@ export default function useSelectAgent() {
       if (agentsMap != null && agentsMap[value] == null) {
         return;
       }
-      activateCatalog('agents');
 
+      const startupConfig = queryClient.getQueryData?.<TStartupConfig>(startupConfigKey(true));
+      const specPreset = getModelSpecPreset(resolveAgentSpec(startupConfig?.modelSpecs, value));
       const template: Partial<TPreset | TConversation> = {
+        ...specDisplayFieldReset,
+        ...specPreset,
         endpoint: EModelEndpoint.agents,
         agent_id: value,
         conversationId: Constants.NEW_CONVO as string,
         codeEnvironmentMode: undefined,
         codeWorkspaces: undefined,
-        ...specDisplayFieldReset,
       };
 
-      await updateConversation({ id: value }, template);
+      const select = () => {
+        activateCatalog('agents');
+        return updateConversation({ id: value }, template);
+      };
+      if (!guard(null, select)) await select();
     },
-    [agentsMap, updateConversation],
+    [agentsMap, guard, queryClient, updateConversation],
   );
 
   return { onSelect };

@@ -94,11 +94,21 @@ describe('selectQueuedTurnReveal', () => {
     ).toBeNull();
   });
 
-  it('skips rejected server rows and local rows ahead of the admissible successor', () => {
+  it('reveals nothing behind a failed row the server does not go past', () => {
+    const failed = serverRow({
+      id: 'q-failed',
+      clientRequestId: 'client-request-0',
+      server: { id: 'server-queue-0', status: 'rejected', errorCode: 'PREDECESSOR_FAILED' },
+    });
+    expect(selectQueuedTurnReveal(completedEnd(), [failed, serverRow()])).toBeNull();
+    expect(selectQueuedTurnReveal(completedEnd(), [serverRow(), failed])?.id).toBe('q-server');
+  });
+
+  it('skips rows the server never took and local rows ahead of the admissible successor', () => {
     const rejected = serverRow({
       id: 'q-rejected',
       clientRequestId: 'client-request-0',
-      server: { id: 'server-queue-0', status: 'rejected', revision: 0 },
+      server: { status: 'rejected' },
     });
     const local: QueuedMessage = { id: 'q-local', text: 'local first', createdAt: 5 };
     expect(selectQueuedTurnReveal(completedEnd(), [rejected, serverRow()])?.id).toBe('q-server');
@@ -247,6 +257,18 @@ describe('useQueuedTurnReveal', () => {
         manualSkills: ['skill'],
       }),
     );
+  });
+
+  it('records the message sent after a stop as the next user turn, and not one from before it', () => {
+    const stopped = completedEnd({ outcome: 'aborted' });
+    const { result, current } = setup();
+    act(() => result.current(serverRow(), stopped));
+    expect(current()).toBeNull();
+    act(() => result.current(serverRow({ afterStop: true }), stopped));
+    expect(current()).toMatchObject({
+      clientRequestId: 'client-request-1',
+      parentMessageId: RESPONSE_ID,
+    });
   });
 
   it('reveals once per boundary however often the drain re-observes it', () => {
@@ -401,6 +423,173 @@ describe('useQueuedTurnReveal', () => {
     });
     expect(current()?.clientRequestId).toBe('next-request');
   });
+
+  it('settles a claimed turn revealed after its own reply when admission arrives later', () => {
+    const { result, current, queryClient, setReceipts } = setup();
+    const end = completedEnd({ generationCreatedAt: 42, responseMessageId: 'queued-response' });
+    act(() => {
+      setReceipts([receipt({ status: 'claimed', expectedPredecessorCreatedAt: 41 })]);
+      queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+        active: false,
+        status: 'complete',
+        createdAt: 42,
+        resumeState: { responseMessageId: 'queued-response' },
+      });
+      result.current(serverRow(), end);
+    });
+    expect(current()).not.toBeNull();
+
+    act(() => {
+      setReceipts([receipt({ status: 'admitted', effectivePredecessorCreatedAt: 41 })]);
+    });
+    expect(current()).toBeNull();
+    act(() => {
+      result.current(serverRow(), end);
+      setReceipts([]);
+    });
+    expect(current()).toBeNull();
+  });
+
+  it('retires the duplicate after the job expires and only its terminal outcome remains', () => {
+    const { result, current, queryClient, setReceipts } = setup();
+    const end = completedEnd({ generationCreatedAt: 42, responseMessageId: 'queued-response' });
+    act(() => {
+      setReceipts([receipt({ status: 'claimed', expectedPredecessorCreatedAt: 41 })]);
+      result.current(serverRow(), end);
+    });
+    const terminal = { status: 'complete', createdAt: 42, userMessageId: 'queued-user' };
+    act(() => {
+      setReceipts([receipt({ status: 'admitted', effectivePredecessorCreatedAt: 41 })]);
+      queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+        active: false,
+        terminalOutcome: { ...terminal, responseMessageId: 'another-response' },
+      });
+    });
+    expect(current()).not.toBeNull();
+
+    act(() => {
+      queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+        active: false,
+        terminalOutcome: { ...terminal, responseMessageId: 'queued-response' },
+      });
+    });
+    expect(current()).toBeNull();
+  });
+
+  it('settles a turn revealed after its own reply once its admission and the queued sibling leave the projection', () => {
+    const { result, current, queryClient, setReceipts } = setup();
+    const end = completedEnd({ generationCreatedAt: 42, responseMessageId: 'queued-response' });
+    act(() => {
+      setReceipts([receipt({ status: 'claimed', expectedPredecessorCreatedAt: 41 })]);
+      queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+        active: false,
+        status: 'complete',
+        createdAt: 42,
+        resumeState: { responseMessageId: 'queued-response' },
+      });
+      result.current(serverRow(), end);
+    });
+    expect(current()).not.toBeNull();
+    act(() => {
+      setReceipts([
+        receipt({ status: 'admitted', effectivePredecessorCreatedAt: 41 }),
+        receipt({ clientRequestId: 'sibling', status: 'queued', expectedPredecessorCreatedAt: 42 }),
+      ]);
+    });
+    expect(current()).not.toBeNull();
+    act(() => {
+      setReceipts([
+        receipt({ clientRequestId: 'sibling', status: 'queued', expectedPredecessorCreatedAt: 42 }),
+      ]);
+    });
+    expect(current()).not.toBeNull();
+    act(() => {
+      setReceipts([]);
+    });
+    expect(current()).toBeNull();
+  });
+
+  it.each([
+    ['the actual predecessor', { effectivePredecessorCreatedAt: 41 }, RESPONSE_ID],
+    [
+      'another request',
+      { clientRequestId: 'other', effectivePredecessorCreatedAt: 40 },
+      RESPONSE_ID,
+    ],
+    ['another response', { effectivePredecessorCreatedAt: 40 }, 'other-response'],
+    ['no response', { effectivePredecessorCreatedAt: 40 }, undefined],
+    ['an unconfirmed admission boundary', { expectedPredecessorCreatedAt: 40 }, RESPONSE_ID],
+  ] as const)(
+    'keeps admission guarded when terminal evidence describes %s',
+    (_, admitted, responseId) => {
+      const { result, current, queryClient, setReceipts } = setup();
+      act(() => {
+        queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+          active: false,
+          status: 'complete',
+          createdAt: 41,
+          ...(responseId != null && { resumeState: { responseMessageId: responseId } }),
+        });
+        setReceipts([receipt({ status: 'admitted', ...admitted })]);
+        result.current(serverRow(), completedEnd());
+      });
+      expect(current()).not.toBeNull();
+    },
+  );
+
+  it.each([
+    ['a known', { effectivePredecessorCreatedAt: 42 }],
+    ['an unconfirmed', { expectedPredecessorCreatedAt: 41 }],
+  ] as const)(
+    'remembers a sibling admission with %s boundary after its receipt disappears',
+    (_, boundary) => {
+      const { result, current, queryClient, setReceipts } = setup();
+      act(() => {
+        queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+          active: false,
+          status: 'complete',
+          createdAt: 42,
+          resumeState: { responseMessageId: 'queued-response' },
+        });
+        setReceipts([receipt({ status: 'claimed' })]);
+        result.current(
+          serverRow(),
+          completedEnd({ generationCreatedAt: 42, responseMessageId: 'queued-response' }),
+        );
+      });
+      act(() => {
+        setReceipts([
+          receipt({ status: 'admitted', effectivePredecessorCreatedAt: 41 }),
+          receipt({
+            clientRequestId: 'sibling',
+            status: 'queued',
+            expectedPredecessorCreatedAt: 41,
+          }),
+        ]);
+      });
+      expect(current()).not.toBeNull();
+      act(() => {
+        setReceipts([receipt({ clientRequestId: 'sibling', status: 'admitted', ...boundary })]);
+      });
+      expect(current()).not.toBeNull();
+      act(() => {
+        setReceipts([]);
+      });
+      act(() => {
+        setReceipts([receipt({ status: 'admitted', effectivePredecessorCreatedAt: 41 })]);
+      });
+      expect(current()).not.toBeNull();
+      act(() => {
+        queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+          active: false,
+          status: 'complete',
+          createdAt: 43,
+          resumeState: { responseMessageId: 'sibling-response' },
+        });
+      });
+      expect(current()).toBeNull();
+    },
+  );
 
   it('does not register a message fetcher or replace history fetching during invalidation', async () => {
     const { queryClient, getMessages, unmount } = setup();

@@ -12,6 +12,7 @@ import {
   MAX_CONVERSATION_TOOL_ALLOWS,
   buildEffectiveToolApprovalPolicy,
 } from './allow';
+import { LOCKED_CHAT, SEND_MESSAGE, START_SESSION } from '../sessions/contract';
 import { registerToolApprovalHook, clearToolApprovalHooks } from './hooks';
 import { buildToolApprovalPayload } from './__fixtures__/approval';
 import { resolveToolApprovalResume } from './resume';
@@ -131,6 +132,20 @@ describe('markToolApprovalAllowAlways', () => {
     expect(markToolApprovalAllowAlways(payload, { policy, agents: [{}], aliases })).toBe(payload);
   });
 
+  it('does not offer the choice for a tool something else asks about on every use', () => {
+    const payload = payloadFor(GITHUB_SEARCH, GITLAB_SEARCH);
+    const asksEveryUse = jest.fn((names: readonly string[]) =>
+      names.includes('legacy_search_mcp_github'),
+    );
+    const marked = markToolApprovalAllowAlways(payload, {
+      policy: enabled(),
+      aliases: [{ name: GITHUB_SEARCH, aliasName: 'legacy_search_mcp_github' }],
+      asksEveryUse,
+    });
+    // Asked by its other spelling: the tool is matched under every name the run knows it by.
+    expect(marked.review_configs.map((config) => config.allow_always)).toEqual([undefined, true]);
+  });
+
   it('stops offering new tools once the configured cap is reached', () => {
     const payload = payloadFor(GITHUB_SEARCH, GITLAB_SEARCH, GITHUB_SEARCH);
     const policy = enabled({ allowAlwaysMaxTools: 2 });
@@ -200,6 +215,39 @@ describe('resume validation of remembered approvals', () => {
 });
 
 describe('collectToolApprovalAllows', () => {
+  it.each([SEND_MESSAGE, START_SESSION])('never offers or remembers approval for %s', (name) => {
+    const policy = enabled();
+    const payload = payloadFor(name);
+    expect(
+      markToolApprovalAllowAlways(payload, { policy }).review_configs[0].allow_always,
+    ).not.toBe(true);
+    const decision: Agents.ToolApprovalResolution = {
+      tool_call_id: 'call-0',
+      decision: 'approve',
+      scope: 'session',
+    };
+    expect(resolveToolApprovalResume(payload, [decision])).toMatchObject({ status: 403 });
+    const legacy = {
+      ...payload,
+      review_configs: payload.review_configs.map((config) => ({ ...config, allow_always: true })),
+    };
+    expect(collectToolApprovalAllows(legacy, [decision], policy)).toEqual([]);
+  });
+
+  it('offers no lasting approval for a question about a locked chat', () => {
+    const policy = enabled();
+    const payload = payloadFor('inspect');
+    expect(markToolApprovalAllowAlways(payload, { policy }).review_configs[0].allow_always).toBe(
+      true,
+    );
+    const [request] = payload.action_requests;
+    const question = {
+      ...payload,
+      action_requests: [{ ...request, arguments: { [LOCKED_CHAT]: 'sealed' } }],
+    };
+    expect(markToolApprovalAllowAlways(question, { policy })).toBe(question);
+  });
+
   it('re-checks eligibility against the live policy', () => {
     const offered = markToolApprovalAllowAlways(payloadFor(GITHUB_SEARCH), { policy: enabled() });
     const resolutions: Agents.ToolApprovalResolution[] = [
@@ -216,6 +264,25 @@ describe('collectToolApprovalAllows', () => {
 });
 
 describe('buildEffectiveToolApprovalPolicy', () => {
+  describe('for the two names of an action', () => {
+    const older = 'getStock_action_aHR0cHM6Ly';
+    const present = 'getStock_action_YXBpLmV4YW';
+    it.each([
+      [older, present],
+      [present, older],
+    ])('a permission remembered for %s holds for that name only', async (name, other) => {
+      const aliases = [
+        { name, aliasName: other, present },
+        { name: other, aliasName: name, present },
+      ];
+      const policy = buildEffectiveToolApprovalPolicy(enabled(), aliases, [name]);
+      expect(await decide(policy, name)).toBe('allow');
+      expect(await decide(policy, other)).toBe('ask');
+      const denied = buildEffectiveToolApprovalPolicy(enabled({ deny: [other] }), aliases, [name]);
+      expect(await decide(denied, name)).toBe('deny');
+    });
+  });
+
   const alias = { name: GITHUB_SEARCH, aliasName: 'legacy_search_mcp_github' };
 
   it('heals ask rules before folding remembered tools, so a healed ask still wins', async () => {
@@ -292,6 +359,29 @@ describe('recordToolApprovalAllows', () => {
       max: MAX_CONVERSATION_TOOL_ALLOWS,
     });
     expect(request.resolvedConversation.toolApprovalAllows).toEqual(['other_tool', GITHUB_SEARCH]);
+  });
+
+  it('approves once a tool that is asked about on every use by the time of the resume', async () => {
+    const addConvoToolApprovalAllows = jest.fn().mockResolvedValue(true);
+    const input = {
+      userId: 'u1',
+      conversationId: 'c1',
+      policy: enabled(),
+      pendingAction: { payload: offered },
+      resolutions,
+      request: {},
+      addConvoToolApprovalAllows,
+    };
+    expect(
+      await recordToolApprovalAllows({
+        ...input,
+        asksEveryUse: (names) => names.includes(GITHUB_SEARCH),
+      }),
+    ).toEqual([]);
+    expect(addConvoToolApprovalAllows).not.toHaveBeenCalled();
+    expect(await recordToolApprovalAllows({ ...input, asksEveryUse: () => false })).toEqual([
+      GITHUB_SEARCH,
+    ]);
   });
 
   it('passes the configured cap to storage and rechecks against healed rules', async () => {

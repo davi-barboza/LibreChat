@@ -1,4 +1,11 @@
+import type { FixedScheduleWrites } from './fixedSchedule';
+import type { AgentKeyRunMethods } from './agentKeyRun';
+import type { RunBudgetMethods } from './runBudget';
 import { createPermissionPrincipalMethods, type PermissionPrincipalStorage } from './provisioning';
+import { createAgentKeyRunMethods } from './agentKeyRun';
+import { createPlaygroundMethods } from './playground';
+import { createRunBudgetMethods } from './runBudget';
+import { settleWrites } from '~/utils/writes';
 export type {
   PermissionPrincipalStorage,
   PermissionPrincipalChange,
@@ -7,6 +14,7 @@ export type {
 } from './provisioning';
 import { runAfterTransaction } from '~/utils/postCommit';
 export type { ResponseTurnWrites } from './responseTurn';
+export type { CreatePendingSkillRevisionInput, CreateSkillSuggestionInput } from './skillRevision';
 import type { ChannelStorageConfig } from 'librechat-data-provider';
 import { createSubagentContentMethods, type SubagentContentMethods } from './subagentContent';
 export type {
@@ -17,21 +25,39 @@ export type {
   SubagentContentAppendResult,
 } from './subagentContent';
 import type { ToolApprovalGrantStorage } from 'librechat-data-provider';
-import type { ScheduleMCPConsentStorage } from './scheduleConsent';
 import type { ClearFileCodeEnvRefsParams } from '~/types/file';
 import type { FileStorageMethods } from './fileStorage';
 import { createToolApprovalGrantMethods } from './toolApprovalGrant';
-import { createScheduleMCPConsentStorage } from './scheduleConsent';
-export { createScheduleMCPConsentStorage } from './scheduleConsent';
-export type { ScheduleMCPConsentStorage, ScheduleConsentSnapshot } from './scheduleConsent';
+import {
+  createIntegrationAccountMethods,
+  type IntegrationAccountMethods,
+} from './integrationAccount';
+import type { SessionReadStorage } from './sessionReads';
+import { createSessionReadMethods } from './sessionReads';
+
+export {
+  createScheduleMCPConsentStorage,
+  createAgentKeyMCPConsentStorage,
+  createSubscriptionGrantStorage,
+} from './runGrant';
+export type {
+  RunGrantStorage,
+  RunGrantSnapshot,
+  ScheduleMCPConsentStorage,
+  ScheduleConsentSnapshot,
+  OwnedRunGrant,
+  SubscriptionGrantStorage,
+} from './runGrant';
 import type {
   FileMethods,
   FileOwnerScope,
   ClearFileEmbeddingsParams,
+  FileEmbeddingRecovery,
   AvailableProjectFileRecord,
   AvailableProjectFilesOptions,
   AvailableProjectFilesResult,
   ProjectFileRecord,
+  OwnedFileRecord,
   ProjectFilesOptions,
 } from './file';
 import type { RoleMethods, RoleDeps } from './role';
@@ -40,6 +66,8 @@ import {
   type OpenIDRefreshFlightMethods,
 } from './openidRefreshFlight';
 import { createResourceLockMethods, type ResourceLockMethods } from './resourceLock';
+import { createProcessPresenceMethods, type ProcessPresenceMethods } from './processPresence';
+export type { ProcessPresenceMethods };
 export {
   createMCPAuthorizationFenceRetryStorage,
   type MCPAuthorizationFenceRetryStorage,
@@ -48,16 +76,30 @@ import {
   createRefreshTokenBridgeMethods,
   type RefreshTokenBridgeMethods,
 } from './refreshTokenBridge';
-import { createSessionMethods, DEFAULT_REFRESH_TOKEN_EXPIRY, type SessionMethods } from './session';
+import {
+  createSessionMethods,
+  REFRESH_TOKEN_ROTATED,
+  DEFAULT_REFRESH_TOKEN_EXPIRY,
+  type SessionMethods,
+} from './session';
+import { createUserTextKeyMethods, type UserTextKeyMethods } from './textKey';
 import { createPasskeyMethods, type PasskeyMethods } from './passkey';
-import { createUserMethods, DEFAULT_SESSION_EXPIRY, type UserMethods } from './user';
+import {
+  createUserMethods,
+  UserNotDeletedError,
+  DEFAULT_SESSION_EXPIRY,
+  type UserMethods,
+} from './user';
 import { createTokenMethods, type TokenMethods } from './token';
 import { createTokenListMethods, type TokenListMethods } from './tokenList';
 import { createRoleMethods, RoleConflictError, RoleDeletionError } from './role';
-import { createKeyMethods, type KeyMethods } from './key';
+import { createKeyMethods, type KeyDeps, type KeyMethods } from './key';
 import { createFileStorageMethods } from './fileStorage';
 import { createFileMethods } from './file';
 export { createFileStorageMethods } from './fileStorage';
+export type { FileClaims, FileClaimsQuery } from './fileStorage';
+export type { ArtifactLinkBasis, LinkPublisher } from './exhibit/link';
+export type { ServedArtifact, ServedArtifactKey, ServedArtifactFile } from './exhibit/serve';
 /* Memories */
 import { createMemoryMethods, type MemoryMethods } from './memory';
 /* Tool Favorites */
@@ -72,9 +114,9 @@ import { createAgentCategoryMethods, type AgentCategoryMethods } from './agentCa
 import { createAgentApiKeyMethods, type AgentApiKeyMethods } from './agentApiKey';
 import { createAgentChannelMethods, type AgentChannelMethods } from './channel';
 export { createChannelIdentityStorage } from './channelIdentity';
-export type { ChannelIdentityStorage } from './channelIdentity';
+export type { ChannelIdentityStorage, WorkspaceIdentityLookup } from './channelIdentity';
 export type { AgentChannelDeletionResult } from './channel';
-export type { ChannelIdentityRecord } from '~/models/channelIdentity';
+export type { ChannelIdentityPendingPrompt, ChannelIdentityRecord } from '~/models/channelIdentity';
 export {
   createChannelFeedbackStorage,
   ChannelFeedbackAuthorityError,
@@ -85,7 +127,12 @@ export {
 } from './channelFeedback';
 export type { ChannelFeedbackStorage, ChannelFeedbackReplySource } from './channelFeedback';
 export type { ChannelFeedbackEventRecord, ChannelFeedbackLedger } from '~/models/channelFeedback';
-export { createChannelRunStorage, ChannelRunConflict } from './channelRun';
+export {
+  createChannelRunStorage,
+  ChannelRunConflict,
+  buildChannelResponseInput,
+  channelResponseInputsEqual,
+} from './channelRun';
 export { createChannelSummaryStorage, CHANNEL_SUMMARY_MAX_PRIOR_ROWS } from './channelSummary';
 export type {
   ChannelSummaryStorage,
@@ -93,10 +140,20 @@ export type {
   ChannelSummaryRow,
 } from './channelSummary';
 export type {
+  AgentKeyRunIdentity,
+  AgentKeyRunEnd,
+  AgentKeyRunMethods,
+  ProcessKeyRun,
+} from './agentKeyRun';
+export type {
   ChannelRunStorage,
+  ChannelExecutionContext,
+  ChannelInboundFileLimits,
+  ChannelInboundFileOutcome,
   ChannelRunEnrollment,
   ChannelLaneScope,
   ChannelRunRecord,
+  ChannelRunInboundFiles,
   ChannelLaneRecord,
 } from './channelRun';
 /* MCP Servers */
@@ -104,6 +161,7 @@ import { createMCPServerMethods, type MCPServerMethods } from './mcpServer';
 import { createCodeEnvironmentMethods, type CodeEnvironmentMethods } from './codeEnvironment';
 /* Plugin Auth */
 import { createPluginAuthMethods, type PluginAuthMethods } from './pluginAuth';
+import { createAgentSecretMethods, type AgentSecretMethods } from './agentSecret';
 /* Permissions */
 import { createAccessRoleMethods, type AccessRoleMethods } from './accessRole';
 import { createUserGroupMethods, type UserGroupMethods, type UserGroupDeps } from './userGroup';
@@ -122,10 +180,16 @@ import {
   MAX_AUDIT_VERIFY_ROWS,
   type AuditLogMethods,
 } from './auditLog';
-import { createShareMethods, type ShareMethods } from './share';
+import {
+  createShareMethods,
+  type ShareMethods,
+  type ChooseSharedArtifacts,
+  type SharedLinkAccessRecord,
+} from './share';
 /* Tier 1 — Simple CRUD */
 import { createActionMethods, type ActionMethods } from './action';
-import { createAssistantMethods, type AssistantMethods } from './assistant';
+import { createHandoffMethods, type HandoffMethods } from './handoff';
+import { createLegacyMethods, type LegacyMethods } from './legacy';
 import { createBannerMethods, type BannerMethods } from './banner';
 import { createToolCallMethods, type ToolCallMethods } from './toolCall';
 import { createCategoriesMethods, type CategoriesMethods } from './categories';
@@ -153,6 +217,11 @@ import {
   type ParentSubagentThreadRecord,
 } from './conversation';
 import { createChatProjectMethods, type ChatProjectMethods } from './chatProject';
+import { createChatProjectAccessMethods } from './chatProjectAccess';
+import { createProjectChatMethods, type ProjectChatMethods } from './projectChats';
+import type { ChatProjectAccessMethods } from './chatProjectAccess';
+import { createConversationMetadataMethods } from './conversationMetadata';
+import type { ConversationMetadataMethods } from './conversationMetadata';
 export type {
   AssignConversationToProjectResult,
   ChatProjectSortBy,
@@ -166,6 +235,7 @@ export type {
 /* Tier 3 — Complex (heavier injection) */
 import {
   createTxMethods,
+  getEndpointTokenConfigEntry,
   type TxMethods,
   type TxDeps,
   tokenValues,
@@ -173,7 +243,8 @@ import {
   premiumTokenValues,
   defaultRate,
 } from './tx';
-import { createTransactionMethods, type TransactionMethods } from './transaction';
+import { createRunStorageMethods, type RunStorageMethods } from './runStorage';
+import { createTransactionMethods, type ChargeDeps, type TransactionMethods } from './transaction';
 import { createSpendTokensMethods, type SpendTokensMethods } from './spendTokens';
 import {
   createPromptMethods,
@@ -187,6 +258,7 @@ import {
   validateSkillName,
   validateSkillBody,
   validateRelativePath,
+  PACKAGE_PATH_CHARS,
   validateSkillFrontmatter,
   getCanonicalSkillFrontmatterKey,
   normalizeSkillFrontmatterKeys,
@@ -207,7 +279,11 @@ import {
   type DeleteSkillCleanupStep,
   type DeleteSkillResult,
 } from './skill';
-import { createScheduleMethods, type ScheduleMethods } from './schedule';
+import {
+  createScheduleMethods,
+  type ScheduleMethods,
+  type UpdateScheduleOptions,
+} from './schedule';
 import {
   createAgentQueuedTurnMethods,
   AgentQueuedTurnCapacityError,
@@ -224,9 +300,20 @@ import {
   type AgentTriggerProducerLeaseStatus,
   type AgentEventActorReceiptMetric,
   type AgentEventActorReceiptStorageMetrics,
+  type AgentEventItemDelivery,
 } from './triggerDelivery';
 import { createSkillSyncMethods, type SkillSyncMethods } from './skillSync';
+import { createListingMethods, type ListingMethods } from './listing';
+import { createListingModerationMethods, type ListingModerationMethods } from './listingModeration';
+import { createListingBrowseMethods, type ListingBrowseMethods } from './listingBrowse';
+import { createListingInstallMethods, type ListingInstallMethods } from './listingInstall';
 import { createSkillLifecycleMethods, type SkillLifecycleMethods } from './skillLifecycle';
+import {
+  createSkillRevisionMethods,
+  type SkillRevisionMethods,
+  type SkillSuggestionOutcome,
+} from './skillRevision';
+import { createExhibitMethods, type ExhibitMethods } from './exhibit';
 import type {
   SkillSyncStatusInput,
   SkillSyncCredentialSummary,
@@ -259,14 +346,18 @@ import {
   type MCPAuthorityCredentialSourceDocument,
 } from './mcpAuthority';
 /* Insights */
+import type { UsageMethods } from './usage';
+import { createUsageMethods } from './usage';
 import { createInsightsMethods, type InsightsMethods } from './insights';
 
 export {
   runAfterTransaction,
   RoleConflictError,
   RoleDeletionError,
+  UserNotDeletedError,
   MCPAuthorityProofError,
   MAX_MCP_AUTHORITY_TARGETS,
+  REFRESH_TOKEN_ROTATED,
   DEFAULT_REFRESH_TOKEN_EXPIRY,
   DEFAULT_SESSION_EXPIRY,
   createMCPAuthorityBootRevision,
@@ -275,7 +366,14 @@ export {
   createMCPAuthorityDatabaseSourceRevision,
   digestMCPAuthorityValue,
 };
-export { tokenValues, cacheTokenValues, premiumTokenValues, defaultRate, createTxMethods };
+export {
+  tokenValues,
+  cacheTokenValues,
+  premiumTokenValues,
+  defaultRate,
+  createTxMethods,
+  getEndpointTokenConfigEntry,
+};
 export { permissionBitSupersets, PERM_BITS_WRITE_ATTEMPTS };
 export { CLIENT_MESSAGE_SELECT, SUBAGENT_TRANSCRIPT_SOURCE_BYTE_LIMIT };
 export {
@@ -283,6 +381,7 @@ export {
   validateSkillName,
   validateSkillBody,
   validateRelativePath,
+  PACKAGE_PATH_CHARS,
   validateSkillFrontmatter,
   getCanonicalSkillFrontmatterKey,
   normalizeSkillFrontmatterKeys,
@@ -309,17 +408,24 @@ export {
   AgentQueuedTurnLaneRetiredError,
 };
 
-export type AllMethods = PermissionPrincipalStorage &
+export type AllMethods = {
+  withRoleRecovery: (invalidate: (tenantId?: string) => Promise<void>) => RoleMethods;
+} & PermissionPrincipalStorage &
   SubagentContentMethods &
   ToolApprovalGrantStorage &
+  IntegrationAccountMethods &
   UserMethods &
   SessionMethods &
   TokenMethods &
   TokenListMethods &
   RefreshTokenBridgeMethods &
   OpenIDRefreshFlightMethods &
+  RunBudgetMethods &
+  AgentKeyRunMethods &
   ResourceLockMethods &
+  ProcessPresenceMethods &
   PasskeyMethods &
+  UserTextKeyMethods &
   RoleMethods &
   KeyMethods &
   FileMethods &
@@ -338,36 +444,50 @@ export type AllMethods = PermissionPrincipalStorage &
   ShareMethods &
   AccessRoleMethods &
   PluginAuthMethods &
+  AgentSecretMethods &
   ActionMethods &
-  AssistantMethods &
+  LegacyMethods &
+  HandoffMethods &
   BannerMethods &
   ToolCallMethods &
   CategoriesMethods &
   PresetMethods &
   ConversationTagMethods &
   ConversationImportMethods &
+  ReturnType<typeof createPlaygroundMethods> &
   MessageMethods &
   ConversationMethods &
+  ConversationMetadataMethods &
   ChatProjectMethods &
+  ChatProjectAccessMethods &
+  ProjectChatMethods &
   TxMethods &
   TransactionMethods &
+  RunStorageMethods &
   SpendTokensMethods &
   PromptMethods &
   SkillMethods &
   SkillSyncMethods &
   SkillLifecycleMethods &
+  SkillRevisionMethods &
+  ExhibitMethods &
+  ListingMethods &
+  ListingModerationMethods &
+  ListingBrowseMethods &
+  ListingInstallMethods &
   AgentTriggerDeliveryMethods &
   AgentQueuedTurnMethods &
-  ScheduleMCPConsentStorage &
   ScheduleMethods &
   AgentMethods &
   ConfigMethods &
   PrincipalMethods &
   MCPAuthorityMethods &
-  InsightsMethods;
+  UsageMethods &
+  InsightsMethods &
+  SessionReadStorage;
 
 /** Dependencies injected from the api layer into createMethods */
-export interface CreateMethodsDeps {
+export interface CreateMethodsDeps extends FixedScheduleWrites, KeyDeps, ChargeDeps {
   toolFavorites?: ToolFavoriteMethods;
   getChannelStorageConfig?: () => Promise<Partial<ChannelStorageConfig>>;
   /** Matches a model name to a canonical key. From @librechat/api. */
@@ -385,6 +505,8 @@ export interface CreateMethodsDeps {
   getMCPAppMessageBudget?: () => Promise<number | undefined>;
   /** Recognizes agent skill IDs supplied by an external, non-database registry. */
   isExternalSkillId?: AgentDeps['isExternalSkillId'];
+  /** Whether the deployment serves shared links; omitted means enabled. */
+  allowSharedLinks?: boolean;
 }
 
 /**
@@ -404,10 +526,14 @@ export function createMethods(
   const txMethods = createTxMethods(mongoose, txDeps);
 
   // Tier 3: transaction methods need tx's getMultiplier/getCacheMultiplier
-  const transactionMethods = createTransactionMethods(mongoose, {
-    getMultiplier: txMethods.getMultiplier,
-    getCacheMultiplier: txMethods.getCacheMultiplier,
-  });
+  const transactionMethods = createTransactionMethods(
+    mongoose,
+    {
+      getMultiplier: txMethods.getMultiplier,
+      getCacheMultiplier: txMethods.getCacheMultiplier,
+    },
+    deps,
+  );
 
   // Tier 3: spendTokens methods need transaction methods
   const spendTokensMethods = createSpendTokensMethods(mongoose, {
@@ -415,7 +541,12 @@ export function createMethods(
     createStructuredTransaction: transactionMethods.createStructuredTransaction,
   });
 
+  const { claimFixedScheduleWrite } = deps;
+  const playground = createPlaygroundMethods(mongoose, deps);
   const messageMethods = createMessageMethods(mongoose, {
+    claimFixedScheduleWrite,
+    readPlaygroundHistory: playground.readPlaygroundHistory,
+    readPlaygroundMessage: playground.readPlaygroundMessage,
     getMCPAppMessageBudget: deps.getMCPAppMessageBudget,
   });
 
@@ -428,7 +559,18 @@ export function createMethods(
       }),
   });
 
+  /** Called only once every method exists; the conversation methods are built before the others. */
+  const projectAccess = createChatProjectAccessMethods(mongoose, {
+    getUserPrincipals: (...args) => userGroupMethods.getUserPrincipals(...args),
+    getEffectivePermissionsForResources: (...args) =>
+      aclEntryMethods.getEffectivePermissionsForResources(...args),
+    findAccessibleResources: (...args) => aclEntryMethods.findAccessibleResources(...args),
+  });
+
   const conversationMethods = createConversationMethods(mongoose, {
+    projectAccess,
+    allowSharedLinks: deps.allowSharedLinks,
+    claimFixedScheduleWrite,
     getMessages: messageMethods.getMessages,
     deleteMessages: messageMethods.deleteMessages,
     searchMessages: messageMethods.searchMessages,
@@ -518,12 +660,19 @@ export function createMethods(
   // are created before prompt methods so prompt methods can resolve ACL principals.
   // The membership hook is late-bound: prompt methods do not exist yet here.
   const promptAccessInvalidator: { current?: () => Promise<void> } = {};
-  const roleDeps: RoleDeps = { getCache: deps.getCache };
+  function withRoleRecovery(invalidate?: (tenantId?: string) => Promise<void>): RoleMethods {
+    return createRoleMethods(mongoose, {
+      getCache: deps.getCache,
+      async invalidateRecoveredRole(tenantId) {
+        await settleWrites([invalidate?.(tenantId), promptAccessInvalidator.current?.()]);
+      },
+    });
+  }
   const userGroupDeps: UserGroupDeps = {
     getCache: deps.getCache,
     onMemberGroupsInvalidated: () => promptAccessInvalidator.current?.(),
   };
-  const roleMethods = createRoleMethods(mongoose, roleDeps);
+  const roleMethods = withRoleRecovery();
   const userGroupMethods = createUserGroupMethods(mongoose, userGroupDeps);
 
   const promptDeps: PromptDeps = {
@@ -563,16 +712,22 @@ export function createMethods(
       getChannelStorageConfig: deps.getChannelStorageConfig,
     }),
     ...createToolApprovalGrantMethods(mongoose),
+    ...createIntegrationAccountMethods(mongoose),
     ...createSessionMethods(mongoose),
     ...createTokenMethods(mongoose),
     ...createTokenListMethods(mongoose),
     ...createRefreshTokenBridgeMethods(mongoose),
     ...createOpenIDRefreshFlightMethods(mongoose),
     ...createResourceLockMethods(mongoose),
+    ...createProcessPresenceMethods(mongoose),
+    ...createRunBudgetMethods(mongoose),
+    ...createAgentKeyRunMethods(mongoose),
     ...createSubagentContentMethods(mongoose),
     ...createPasskeyMethods(mongoose),
+    ...createUserTextKeyMethods(mongoose),
+    withRoleRecovery,
     ...roleMethods,
-    ...createKeyMethods(mongoose),
+    ...createKeyMethods(mongoose, deps),
     ...createFileMethods(mongoose),
     ...createFileStorageMethods(mongoose),
     ...createMemoryMethods(mongoose),
@@ -592,9 +747,11 @@ export function createMethods(
     ...createAuditLogMethods(mongoose),
     ...createShareMethods(mongoose),
     ...createPluginAuthMethods(mongoose),
+    ...createAgentSecretMethods(mongoose),
     /* Tier 1 */
     ...actionMethods,
-    ...createAssistantMethods(mongoose),
+    ...createLegacyMethods(mongoose),
+    ...createHandoffMethods(mongoose),
     ...createBannerMethods(mongoose),
     ...createToolCallMethods(mongoose),
     ...createCategoriesMethods(mongoose),
@@ -603,22 +760,40 @@ export function createMethods(
     ...createConversationTagMethods(mongoose),
     ...createConversationImportMethods(mongoose),
     ...messageMethods,
+    ...playground,
     ...conversationMethods,
-    ...createChatProjectMethods(mongoose),
+    ...createConversationMetadataMethods(mongoose),
+    ...createChatProjectMethods(mongoose, projectAccess, aclEntryMethods),
+    ...projectAccess,
+    ...createProjectChatMethods(mongoose),
     /* Tier 3 */
     ...txMethods,
     ...transactionMethods,
+    ...createRunStorageMethods(mongoose),
     ...spendTokensMethods,
     ...promptMethods,
     ...skillMethods,
     ...createSkillSyncMethods(mongoose),
     ...createSkillLifecycleMethods(mongoose),
+    ...createSkillRevisionMethods(mongoose),
+    ...createExhibitMethods(mongoose, aclEntryMethods),
+    ...createListingMethods(mongoose),
+    ...createListingModerationMethods(mongoose),
+    ...createListingBrowseMethods(mongoose, {
+      findAccessibleResources: aclEntryMethods.findAccessibleResources,
+    }),
+    ...createListingInstallMethods(mongoose, {
+      findAccessibleResources: aclEntryMethods.findAccessibleResources,
+    }),
     ...agentTriggerDeliveryMethods,
     ...agentQueuedTurnMethods,
     ...createScheduleMethods(mongoose),
-    ...createScheduleMCPConsentStorage(mongoose),
     /* Tier 5 */
     ...agentMethods,
+    createSessionReader: createSessionReadMethods(mongoose, {
+      getUserPrincipals: userGroupMethods.getUserPrincipals,
+      findAccessibleResources: aclEntryMethods.findAccessibleResources,
+    }),
     /* Config */
     ...createConfigMethods(mongoose),
     ...createPrincipalMethods(mongoose),
@@ -626,9 +801,60 @@ export function createMethods(
     ...createMCPAuthorityMethods(mongoose),
     /* Insights */
     ...createInsightsMethods(mongoose),
+    ...createUsageMethods(mongoose),
   };
 }
 
+export { ChatProjectError } from './chatProject';
+export { parseProjectChatCursor } from './projectChats';
+export { projectChatRoot } from './share';
+export type {
+  SharedForkSnapshot,
+  SharedMessagesPreflight,
+  GetSharedMessagesOptions,
+  SharedLinkContentPreflight,
+} from './share';
+export type {
+  ProjectChat,
+  ProjectChatFile,
+  ProjectChatCursor,
+  ProjectChatStatus,
+  ShareProjectChatInput,
+  ShareProjectChatResult,
+  ShareProjectChatErrorCode,
+} from './projectChats';
+export type { ChatProjectViewer, ChatProjectGrant } from './chatProjectAccess';
+export { deriveListingVisibility } from './listing';
+export { MAX_LISTING_JOB_ATTEMPTS, LISTING_JOB_RETRY_DELAYS_MS } from './listingModeration';
+export type {
+  AudienceRequest,
+  PendingVersion,
+  ReviewQueueItem,
+  ReviewQueuePage,
+  ModerationResult,
+  ListingJobRecord,
+  ListingJobView,
+} from './listingModeration';
+export type { ListingShareView } from './listing';
+export { COUNTED_INSTALL_STATES } from './installs';
+export type {
+  InstallableListing,
+  InstallableResult,
+  InstallStatusRecord,
+  InstallRecord,
+  InstalledRef,
+  ListingInstallMethods,
+} from './listingInstall';
+export type {
+  ListingRow,
+  ListingBrowseMethods,
+  ListingViewer,
+  BrowseListingsParams,
+  BrowseListingsResult,
+  ListingDetailRecord,
+  ListingDetailResult,
+} from './listingBrowse';
+export type { ChatProjectErrorCode } from './chatProject';
 export {
   InvalidAvailableProjectFilesCursorError,
   parseAvailableProjectFilesCursor,
@@ -639,6 +865,7 @@ export {
 export type {
   UserMethods,
   PasskeyMethods,
+  UserTextKeyMethods,
   SessionMethods,
   TokenMethods,
   RefreshTokenBridgeMethods,
@@ -653,9 +880,11 @@ export type {
   AvailableProjectFileRecord,
   ClearFileCodeEnvRefsParams,
   ClearFileEmbeddingsParams,
+  FileEmbeddingRecovery,
   AvailableProjectFilesOptions,
   AvailableProjectFilesResult,
   ProjectFileRecord,
+  OwnedFileRecord,
   ProjectFilesOptions,
   ToolFavoriteMethods,
   AgentCategoryMethods,
@@ -668,10 +897,14 @@ export type {
   SystemGrantMethods,
   AuditLogMethods,
   ShareMethods,
+  ChooseSharedArtifacts,
+  SharedLinkAccessRecord,
   AccessRoleMethods,
   PluginAuthMethods,
+  AgentSecretMethods,
   ActionMethods,
-  AssistantMethods,
+  LegacyMethods,
+  HandoffMethods,
   BannerMethods,
   ToolCallMethods,
   CategoriesMethods,
@@ -690,8 +923,11 @@ export type {
   ConversationMethods,
   AgentEventActorReconciliationStorageMetrics,
   ChatProjectMethods,
+  ChatProjectAccessMethods,
+  ProjectChatMethods,
   TxMethods,
   TransactionMethods,
+  RunStorageMethods,
   SpendTokensMethods,
   PromptMethods,
   SkillMethods,
@@ -711,12 +947,17 @@ export type {
   UpsertSkillSyncCredentialInput,
   SkillSyncMethods,
   SkillLifecycleMethods,
+  SkillRevisionMethods,
+  SkillSuggestionOutcome,
+  ExhibitMethods,
   AgentTriggerDeliveryMethods,
   AgentQueuedTurnMethods,
   AgentTriggerProducerLeaseStatus,
   AgentEventActorReceiptMetric,
+  AgentEventItemDelivery,
   AgentEventActorReceiptStorageMetrics,
   ScheduleMethods,
+  UpdateScheduleOptions,
   AgentMethods,
   AgentGraphNode,
   AgentGraphAccess,
@@ -727,9 +968,24 @@ export type {
   MCPAuthorityMethodHooks,
   MCPAuthorityConfigSourceDocument,
   MCPAuthorityCredentialSourceDocument,
+  UsageMethods,
   InsightsMethods,
 };
 
 export { recordAgentEventActorReceiptMetric, setAgentEventActorReceiptMetricObserver };
 
+export {
+  InvalidFileCursorError,
+  encodeFileCursor,
+  decodeFileCursor,
+  buildCursorPredicate,
+  FILE_LIST_SORT_FIELDS,
+  TRASH_SORT_FIELDS,
+  SORT_ORDERS,
+} from './fileCursor';
+export type { CursorSortField, DecodedFileCursor } from './fileCursor';
+export type { ListFilesPageOptions } from './file';
+export type { ListTrashedFilesOptions } from './fileTrash';
 export { createToolFavoriteMethods } from './favorite';
+export { defaultAgentCategories } from './agentCategory';
+export type { AgentCategoryCount, DefaultAgentCategory } from './agentCategory';

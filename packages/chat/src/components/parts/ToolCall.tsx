@@ -1,13 +1,15 @@
 import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { Button } from '@librechat/client';
+import { Button, useLanguage, TooltipAnchor } from '@librechat/client';
 import {
   Constants,
   actionDelimiter,
   actionDomainSeparator,
   splitToolCallName,
+  getPendingToolInput,
 } from 'librechat-data-provider';
-import type { PartMetadata, TAttachment } from 'librechat-data-provider';
+import type { Agents, PartMetadata, TAttachment } from 'librechat-data-provider';
 import type { CSSProperties, ReactNode } from 'react';
+import type { ToolInfo, ToolInfoMatcher } from '../partTypes';
 import {
   LoneGroupContext,
   SoleToolContext,
@@ -16,78 +18,121 @@ import {
   GeneratedToolLabelContext,
   toolPanelSpacingClassName,
 } from '../../react/parts/disclosure';
-import { isError, firstErrorLine, hasRenderableOutput } from '../../core/parts/output';
+import {
+  isError,
+  imageVerdict,
+  firstErrorLine,
+  hasRenderableOutput,
+} from '../../core/parts/output';
 import useLazyCollapseBody from '../../react/parts/useLazyCollapseBody';
 import { resolveToolCallPhase } from '../../core/parts/toolCallPhase';
 import { isToolCallPreparing } from '../../core/parts/preparation';
 import { getToolDisplayLabel } from '../../core/parts/toolLabels';
+import { useToolProgress } from '../../react/stream/progress';
+import { describeProgress } from '../../core/parts/progress';
 import { useToolCallIntent } from '../../react/parts/intent';
+import { useToolInputs } from '../../react/parts/inputs';
 import useProgress from '../../react/parts/useProgress';
 import { hasToolParams } from '../../core/parts/params';
 import { useMessagePartsHost } from '../../react/host';
+import ToolIcon, { getToolIconType } from './ToolIcon';
 import useRowHandoff from '../../react/parts/handoff';
+import { isDeclined } from '../../core/parts/inputs';
 import useExpandCollapse from './useExpandCollapse';
 import { useToolPreparation } from './preparation';
+import { AttachmentGroup } from './Attachment';
+import AnsweredInputs from './input/Answers';
 import { useFailedReveal } from './reveal';
+import ToolCallInfo from './ToolCallInfo';
+import ProgressText from './ProgressText';
 import { TOOL_ROW_CLASSES } from './rows';
 import { ToolAuthWarning } from './auth';
+import InputNote from './input/Note';
+import { RowNote } from './rating';
 
 const INFO_PANEL_CLASS = `${toolPanelSpacingClassName} border-border-light bg-surface-secondary overflow-hidden rounded-lg border`;
 
 export type ToolCallProps = {
   initialProgress: number;
+  clientToolCall?: true;
   isLast?: boolean;
   isSubmitting: boolean;
   toolCallId?: string;
   stepId?: string;
   name: string;
+  /** For a call that somebody else's agent made. Shown in place of the name, which is then not
+   *  read for a server, an action or a label, and the output is shown as the data it is. */
+  title?: string;
+  /** What the row says beside a title, also when the call failed. */
+  subtitle?: string;
+  /** A line of ours below the parameters and output. */
+  note?: string;
   args: string | Record<string, unknown>;
   output?: string | null;
+  /** What the tool asked the reader during the call. */
+  inputs?: Agents.ToolInputRecord[];
   attachments?: TAttachment[];
   auth?: string;
   hideAttachments?: boolean;
   onExpand?: () => void;
+  /** The reviewer rejected the call or answered in its place, so the output is not the tool's. */
+  notRun?: boolean;
   runStepStatus?: PartMetadata['runStepStatus'];
   runStepDurationMs?: PartMetadata['runStepDurationMs'];
   toolPreparationStartedAt?: PartMetadata['toolPreparationStartedAt'];
   toolDispatchedAt?: PartMetadata['toolDispatchedAt'];
   toolPreparationDurationMs?: PartMetadata['toolPreparationDurationMs'];
   toolExecutionDurationMs?: PartMetadata['toolExecutionDurationMs'];
+  /** Draws the expanded body in place of the parameters and output. */
+  info?: ToolInfo;
+  /** Finds such a body from the tool's name and server. `info` wins over it. */
+  matchInfo?: ToolInfoMatcher;
 };
 
 export default function ToolCall({
   initialProgress = 0.1,
+  clientToolCall,
   isLast = false,
   isSubmitting,
   toolCallId,
   stepId,
   name,
+  title,
+  subtitle: ownSubtitle,
+  note,
   args: _args = '',
   output,
+  inputs: asked,
   attachments,
   auth,
   hideAttachments = false,
   onExpand,
+  notRun = false,
   runStepStatus,
   runStepDurationMs,
   toolPreparationStartedAt,
   toolDispatchedAt,
   toolPreparationDurationMs,
   toolExecutionDurationMs,
+  info,
+  matchInfo,
 }: ToolCallProps): ReactNode {
+  const host = useMessagePartsHost();
   const {
     localize,
     mcpServerNames,
     mcpIconUrl: iconUrlForServer,
+    mcpServerTitle: titleForServer,
     bindMCPOAuth,
     bindActionOAuth,
     openUrl,
     logError,
-    renderProgress,
-    renderInfo,
-    renderIcon,
     renderAttachments,
-  } = useMessagePartsHost().useToolCallChrome();
+  } = host.useToolCallChrome();
+  const { messageId } = host.useMessage();
+  const language = useLanguage();
+  const progress = useToolProgress(messageId, toolCallId ?? '');
+  const inputs = useToolInputs(asked, toolCallId ?? '');
   const [oauthError, setOAuthError] = useState<string | null>(null);
   const [oauthBinding, setOAuthBinding] = useState<'pending' | 'bound' | 'failed'>('pending');
 
@@ -105,6 +150,14 @@ export default function ToolCall({
   const { function_name, domain, isMCPToolCall, mcpServerName } = useMemo(() => {
     if (typeof name !== 'string') {
       return { function_name: '', domain: null, isMCPToolCall: false, mcpServerName: '' };
+    }
+    if (title != null || clientToolCall) {
+      return {
+        function_name: title ?? name,
+        domain: null,
+        isMCPToolCall: false,
+        mcpServerName: '',
+      };
     }
     if (name.includes(Constants.mcp_delimiter)) {
       const [func, server = ''] = splitToolCallName(name, mcpServerNames);
@@ -139,7 +192,13 @@ export default function ToolCall({
       isMCPToolCall: false,
       mcpServerName: '',
     };
-  }, [name, parsedAuthUrl, mcpServerNames]);
+  }, [name, title, clientToolCall, parsedAuthUrl, mcpServerNames]);
+
+  const Info = useMemo(
+    () =>
+      info ?? matchInfo?.({ name, functionName: function_name ?? '', domain: domain || undefined }),
+    [info, matchInfo, name, function_name, domain],
+  );
 
   const displayFunctionName = useMemo(
     () =>
@@ -147,8 +206,10 @@ export default function ToolCall({
        *  above, so re-parsing it would classify an MCP function that happens to
        *  share a built-in's name (`read_file`, `set_memory`) as that native
        *  tool and show, and announce, an unrelated label. */
-      isMCPToolCall ? function_name : getToolDisplayLabel(function_name, localize, mcpServerNames),
-    [function_name, isMCPToolCall, localize, mcpServerNames],
+      title != null || isMCPToolCall || clientToolCall
+        ? function_name
+        : getToolDisplayLabel(function_name, localize, mcpServerNames),
+    [function_name, title, isMCPToolCall, clientToolCall, localize, mcpServerNames],
   );
   const mcpIconUrl = isMCPToolCall ? iconUrlForServer(mcpServerName) : undefined;
 
@@ -179,7 +240,8 @@ export default function ToolCall({
     })();
   }, [isMCPToolCall, mcpServerName, actionId, bindMCPOAuth, bindActionOAuth]);
 
-  const hasError = (typeof output === 'string' && isError(output)) || runStepStatus === 'failed';
+  const hasError =
+    !notRun && ((typeof output === 'string' && isError(output)) || runStepStatus === 'failed');
   /**
    * The step's own terminal status wins when the run emitted one. The
    * `isSubmitting` heuristic below it is a whole-message inference: it cannot
@@ -192,7 +254,8 @@ export default function ToolCall({
    * `hasError`, so output parsing cannot demote a stopped step back into an
    * in-flight state.
    */
-  const isClosed = runStepStatus != null;
+  const clientToolPending = clientToolCall === true && output == null;
+  const isClosed = runStepStatus != null || clientToolPending;
 
   const args = useMemo(() => {
     if (typeof _args === 'string') {
@@ -210,8 +273,12 @@ export default function ToolCall({
   }, [_args, logError]) as string | undefined;
 
   const hasInfo = useMemo(
-    () => (args?.length ?? 0) > 0 || (output?.length ?? 0) > 0,
-    [args, output],
+    () =>
+      (args?.length ?? 0) > 0 ||
+      (output?.length ?? 0) > 0 ||
+      note != null ||
+      inputs?.some(({ answer }) => answer != null) === true,
+    [args, output, note, inputs],
   );
   /** The preference opens a card once it has output; a sole call opens on
    *  its arguments too, so a call that returned nothing still shows them. */
@@ -219,6 +286,26 @@ export default function ToolCall({
   const authDomain = useMemo(() => {
     return parsedAuthUrl?.hostname ?? '';
   }, [parsedAuthUrl]);
+  const mcpServerDisplayName = useMemo(() => {
+    if (!isMCPToolCall || !mcpServerName) {
+      return '';
+    }
+    const titled = titleForServer?.(mcpServerName)?.trim();
+    if (titled) {
+      return titled;
+    }
+    let decoded = mcpServerName;
+    try {
+      decoded = decodeURIComponent(mcpServerName);
+    } catch {
+      // Keep the raw segment when malformed percent-encoding appears.
+    }
+    if (decoded !== mcpServerName) {
+      return titleForServer?.(decoded)?.trim() || decoded;
+    }
+    return mcpServerName;
+  }, [isMCPToolCall, mcpServerName, titleForServer]);
+  const signInTarget = mcpServerDisplayName || authDomain;
 
   /**
    * Both halves are load-bearing: passing 1 in stops `useProgress` scheduling
@@ -234,24 +321,40 @@ export default function ToolCall({
    */
   const phase = resolveToolCallPhase({
     runStepStatus,
+    clientToolPending,
     displayProgress: rawProgress,
     reportedProgress: initialProgress,
     isSubmitting,
     hasError,
   });
   const showOAuth = Boolean(auth) && phase === 'running';
+  const question =
+    phase === 'running' ? getPendingToolInput({ inputs, output })?.form.questions[0] : undefined;
+  let waitingText = '';
+  if (question) {
+    waitingText = localize(
+      question.kind === 'link' ? 'com_ui_tool_input_waiting' : 'com_ui_tool_input_waiting_answer',
+    );
+  }
+  const lastInput = inputs?.[inputs.length - 1];
+  const declined = phase !== 'running' && lastInput != null && isDeclined(lastInput);
+  const progressText =
+    phase === 'running' && !question ? describeProgress(progress, localize, language) : '';
+  const canOpen = hasInfo || progressText !== '';
 
-  const [expandedInfo, setShowInfo] = useToolExpansion(
+  const [expandedInfo, setShowInfo, closed] = useToolExpansion(
     soleTool ? hasInfo : (output?.length ?? 0) > 0,
   );
   /** A generated title can replace even a named MCP or action row. */
   const generatedLabel = useContext(GeneratedToolLabelContext);
-  const intent = useToolCallIntent(_args);
+  const intent = useToolCallIntent(title == null ? _args : undefined);
   const isActionCall = domain != null && domain !== '';
   const loneGroup = useContext(LoneGroupContext);
   /** The cheap, identity and phase checks run first: a streaming call re-renders
    *  on every argument delta, and the panel check parses its payload. */
   const bare =
+    !closed &&
+    title == null &&
     (phase === 'completed' || (generatedLabel && phase === 'failed')) &&
     (generatedLabel ||
       ((soleTool || loneGroup) && !isMCPToolCall && !isActionCall && intent == null)) &&
@@ -352,7 +455,17 @@ export default function ToolCall({
   /** A failed row spends its subtitle on the error's first line: what went
    *  wrong is the fact the reader needs from that slot, ahead of which server
    *  the call went through. */
+  const verdict = imageVerdict(output, localize);
   const subtitle = useMemo(() => {
+    if (title != null) {
+      return ownSubtitle;
+    }
+    if (waitingText !== '') {
+      return waitingText;
+    }
+    if (declined) {
+      return localize('com_ui_tool_input_declined');
+    }
     const errorLine = phase === 'failed' ? firstErrorLine(output) : '';
     if (errorLine.length > 0) {
       return errorLine;
@@ -364,7 +477,18 @@ export default function ToolCall({
       return localize('com_ui_via_server', { 0: domain });
     }
     return undefined;
-  }, [phase, output, isMCPToolCall, mcpServerName, domain, localize]);
+  }, [
+    phase,
+    output,
+    title,
+    ownSubtitle,
+    isMCPToolCall,
+    mcpServerName,
+    domain,
+    localize,
+    waitingText,
+    declined,
+  ]);
 
   /** Model-authored live label, streamed as the first args key (injected by
    *  the `tool_intents` capability); persists as the settled label.
@@ -372,6 +496,7 @@ export default function ToolCall({
   const preparationText = useToolPreparation();
   const preparing = useMemo(
     () =>
+      title == null &&
       isToolCallPreparing({
         args: _args,
         output,
@@ -380,14 +505,22 @@ export default function ToolCall({
         toolDispatchedAt,
         runStepStatus,
       }),
-    [_args, output, initialProgress, toolPreparationStartedAt, toolDispatchedAt, runStepStatus],
+    [
+      title,
+      _args,
+      output,
+      initialProgress,
+      toolPreparationStartedAt,
+      toolDispatchedAt,
+      runStepStatus,
+    ],
   );
   const subject = intent ?? displayFunctionName;
   let inProgressText =
     intent ??
     (displayFunctionName
-      ? localize('com_assistants_running_var', { 0: displayFunctionName })
-      : localize('com_assistants_running_action'));
+      ? localize('com_ui_running_var', { 0: displayFunctionName })
+      : localize('com_ui_running_action'));
   if (toolDispatchedAt != null) {
     inProgressText = localize('com_ui_tool_calling', { 0: subject });
   } else if (preparing) {
@@ -395,7 +528,7 @@ export default function ToolCall({
       preparationText ??
       (displayFunctionName
         ? localize('com_ui_tool_preparing', { 0: displayFunctionName })
-        : localize('com_assistants_preparing_action'));
+        : localize('com_ui_preparing_action'));
   }
 
   const getFinishedText = () => {
@@ -416,17 +549,32 @@ export default function ToolCall({
         ? localize('com_ui_failed_subject', { 0: failedSubject })
         : localize('com_ui_failed');
     }
+    if (notRun && phase === 'completed') {
+      return localize('com_ui_not_run_subject', { 0: subject || localize('com_ui_tool_call') });
+    }
+    if (phase === 'delegated') {
+      return localize('com_ui_client_tool_requested', { 0: displayFunctionName });
+    }
     if (intent != null) {
       return intent;
     }
+    /** Nothing says that it ran: a remote agent can report a call that still waits for approval. */
+    if (title != null && output == null) {
+      return title;
+    }
     if (isMCPToolCall === true) {
-      return localize('com_assistants_completed_function', { 0: displayFunctionName });
+      return localize('com_ui_completed_function', { 0: displayFunctionName });
     }
     if (domain != null && domain && domain.length !== Constants.ENCODED_DOMAIN_LENGTH) {
-      return localize('com_assistants_completed_action', { 0: domain });
+      return localize('com_ui_completed_action', { 0: domain });
     }
-    return localize('com_assistants_completed_function', { 0: displayFunctionName });
+    return localize('com_ui_completed_function', { 0: displayFunctionName });
   };
+
+  /** A failed row says so once, in its own suffix: the label only names the work.
+   *  The live region has no suffix, so it keeps the sentence that says it failed. */
+  const finishedText =
+    phase === 'failed' ? subject || localize('com_ui_tool_call') : getFinishedText();
 
   if (!isLast && (!function_name || function_name.length === 0) && !output) {
     return null;
@@ -441,6 +589,9 @@ export default function ToolCall({
       <span className="sr-only" aria-live="polite" aria-atomic="true">
         {(() => {
           if (phase === 'running') {
+            if (question) {
+              return `${displayFunctionName}: ${waitingText}`;
+            }
             if (toolDispatchedAt != null) {
               return localize('com_ui_tool_calling', { 0: displayFunctionName });
             }
@@ -448,8 +599,8 @@ export default function ToolCall({
               return inProgressText;
             }
             return displayFunctionName
-              ? localize('com_assistants_running_var', { 0: displayFunctionName })
-              : localize('com_assistants_running_action');
+              ? localize('com_ui_running_var', { 0: displayFunctionName })
+              : localize('com_ui_running_action');
           }
           return getFinishedText();
         })()}
@@ -463,31 +614,36 @@ export default function ToolCall({
           data-task-tool-call={toolCallId}
           data-task-step={stepId}
         >
-          {renderProgress({
-            phase,
-            onClick: handleToggleInfo,
-            inProgressText,
-            authText:
+          <ProgressText
+            phase={phase}
+            onClick={handleToggleInfo}
+            inProgressText={inProgressText}
+            authText={
               phase === 'running' && authDomain.length > 0
                 ? localize('com_ui_requires_auth')
-                : undefined,
-            finishedText: getFinishedText(),
-            subtitle,
-            durationMs: runStepDurationMs,
-            toolPreparationDurationMs,
-            toolExecutionDurationMs,
-            phaseStartAt: toolDispatchedAt ?? toolPreparationStartedAt,
-            phaseStepId: stepId,
-            icon: renderIcon({
-              name,
-              iconUrl: mcpIconUrl,
-              isAnimating: phase === 'running',
-            }),
-            hasInput: hasInfo,
-            isExpanded: showInfo,
-          })}
+                : undefined
+            }
+            finishedText={finishedText}
+            subtitle={verdict ? undefined : progressText || subtitle}
+            verdict={verdict}
+            durationMs={runStepDurationMs}
+            toolPreparationDurationMs={toolPreparationDurationMs}
+            toolExecutionDurationMs={toolExecutionDurationMs}
+            phaseStartAt={toolDispatchedAt ?? toolPreparationStartedAt}
+            phaseStepId={stepId}
+            icon={
+              <ToolIcon
+                type={getToolIconType(title != null || clientToolCall ? '' : name)}
+                iconUrl={mcpIconUrl}
+                isAnimating={phase === 'running'}
+              />
+            }
+            hasInput={canOpen}
+            isExpanded={showInfo}
+          />
         </div>
       )}
+      <RowNote open={showInfo && phase === 'completed'} />
       <div
         className="tool-call-expand"
         style={
@@ -501,23 +657,60 @@ export default function ToolCall({
         data-tool-call-output-id={toolCallId}
       >
         <div className="min-h-0 overflow-hidden" ref={expandRef}>
-          {hasInfo && shouldRenderBody && (
-            <div className={INFO_PANEL_CLASS}>{renderInfo({ input: args ?? '', output })}</div>
+          {canOpen && shouldRenderBody && (
+            <div className={INFO_PANEL_CLASS}>
+              {/* The row cuts a long text off. Here it is whole. */}
+              {progressText && (
+                <p className="text-text-primary px-3 pt-3 text-xs break-words">{progressText}</p>
+              )}
+              {inputs && <AnsweredInputs inputs={inputs} server={mcpServerDisplayName} />}
+              {Info ? (
+                <Info
+                  name={name}
+                  args={args ?? ''}
+                  output={output}
+                  functionName={function_name}
+                  domain={domain || undefined}
+                />
+              ) : (
+                <ToolCallInfo
+                  input={args ?? ''}
+                  output={output}
+                  variant={title != null ? 'data' : 'default'}
+                />
+              )}
+              {note && <p className="text-text-secondary px-3 pb-3 text-xs">{note}</p>}
+            </div>
           )}
         </div>
       </div>
+      {declined && (
+        <InputNote>
+          {localize('com_ui_tool_input_declined_server', { 0: mcpServerDisplayName })}
+        </InputNote>
+      )}
       {showOAuth && (
         <div className="flex w-full flex-col gap-2.5">
           <div className="mt-2 mb-1">
-            <Button
-              variant="default"
-              rel="noopener noreferrer"
-              disabled={oauthBinding === 'pending'}
-              aria-busy={oauthBinding === 'pending'}
-              onClick={handleOAuthClick}
-            >
-              {localize('com_ui_sign_in_to_domain', { 0: authDomain })}
-            </Button>
+            <TooltipAnchor
+              description={authDomain}
+              side="top"
+              enabled={Boolean(
+                mcpServerDisplayName && authDomain && authDomain !== mcpServerDisplayName,
+              )}
+              render={
+                <Button
+                  variant="default"
+                  rel="noopener noreferrer"
+                  className="h-auto min-h-10 max-w-full text-start whitespace-normal"
+                  disabled={oauthBinding === 'pending'}
+                  aria-busy={oauthBinding === 'pending'}
+                  onClick={handleOAuthClick}
+                >
+                  {localize('com_ui_sign_in_to_domain', { 0: signInTarget })}
+                </Button>
+              }
+            />
           </div>
           {oauthError && (
             <p role="alert" className="text-text-destructive text-sm">
@@ -530,7 +723,11 @@ export default function ToolCall({
       {!hideAttachments &&
         attachments != null &&
         attachments.length > 0 &&
-        renderAttachments(attachments)}
+        (renderAttachments ? (
+          renderAttachments(attachments)
+        ) : (
+          <AttachmentGroup attachments={attachments} />
+        ))}
     </>
   );
 }

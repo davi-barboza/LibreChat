@@ -63,7 +63,7 @@ async function openBatch(page: Page, agent: AgentDetail, label: string) {
   await form.getByRole('combobox', { name: 'Agent', exact: true }).click();
   await page.getByRole('option', { name: agent.name }).click();
   await expect(form.getByLabel('Agent name')).toHaveValue(agent.name ?? '');
-  await form.getByRole('button', { name: 'Select Agent' }).click();
+  await form.getByRole('button', { name: 'Select agent' }).click();
 
   const response = await sendMessage(page, `E2E_ASK_USER_QUESTIONS:${label}`);
   expect(response.ok()).toBeTruthy();
@@ -97,6 +97,21 @@ const optionRow = (scope: Scope, name: string) =>
   scope.getByRole('button', { name: new RegExp(`${escapeRegExp(name)}$`) });
 
 const uniqueLabel = () => `${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
+
+/**
+ * Answers a batch still waiting in the chat with Skip and waits for the resumed turn to end. A
+ * run left waiting stays among the user's active jobs after its agent is deleted; once a later
+ * spec deletes its conversation, the next page that sees that job end asks for a conversation
+ * that no longer exists, and the browser logs the 404 as a console error.
+ */
+async function settleBatch(page: Page) {
+  const skip = messagesView(page).getByRole('button', { name: 'Skip', exact: true });
+  if (!(await skip.isVisible())) {
+    return;
+  }
+  await Promise.all([page.waitForRequest(isResumeRequest), skip.click()]);
+  await expect(page.getByTestId('stop-generation-button')).toBeHidden({ timeout: 30000 });
+}
 
 test.describe('ask question keyboard control', () => {
   test('a batch is answered and submitted from the keyboard alone @scenario:ask-batch-completes-from-keyboard', async ({
@@ -191,6 +206,7 @@ test.describe('ask question keyboard control', () => {
       await expect(composer).toBeFocused();
       expect(resumes).toEqual([]);
     } finally {
+      await settleBatch(page);
       await cleanupAgent(page, agentId);
     }
   });

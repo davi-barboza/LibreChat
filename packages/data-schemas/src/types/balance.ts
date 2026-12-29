@@ -1,5 +1,6 @@
 import type { BalanceRefillMode, RefillIntervalUnit } from 'librechat-data-provider';
 import type { Document, Types } from 'mongoose';
+import type { TransactionData } from './transaction';
 
 /** Whole credits held against a balance while the request that reserved them is in flight */
 export interface IBalanceReservation {
@@ -15,6 +16,12 @@ export interface IBalancePendingRefill {
   context?: 'autoRefill' | 'balanceReset';
 }
 
+/** A debit that its sender may repeat until `until`. */
+export interface IBalanceDebit {
+  id: string;
+  until: Date;
+}
+
 export interface IBalance extends Document {
   user: Types.ObjectId;
   tokenCredits: number;
@@ -25,6 +32,7 @@ export interface IBalance extends Document {
   lastRefill: Date;
   refillAmount: number;
   refillMode?: BalanceRefillMode;
+  refillAnchor?: string | null;
   /** Credits granted at the start of the current period, kept when the configured amount changes */
   allotment?: number;
   /** When `allotment` was granted; stale once `lastRefill` is later */
@@ -35,6 +43,8 @@ export interface IBalance extends Document {
   /** Sum of `reservations` amounts, maintained by the same writes */
   reservedCredits?: number;
   pendingRefill?: IBalancePendingRefill;
+  /** Debits that came with an id and may still be sent again, so that none is applied twice */
+  appliedDebits?: IBalanceDebit[];
 }
 
 /** Plain data fields for creating or updating a balance record (no Mongoose Document methods) */
@@ -46,6 +56,7 @@ export interface IBalanceUpdate {
   refillIntervalUnit?: RefillIntervalUnit;
   refillAmount?: number;
   refillMode?: BalanceRefillMode;
+  refillAnchor?: string | null;
   lastRefill?: Date;
   allotment?: number;
   allottedAt?: Date;
@@ -65,7 +76,7 @@ export interface BalanceReservationRequest {
   /** Current request policy; synchronized before existing-record admission without changing credits. */
   refillPolicy?: Pick<
     IBalanceUpdate,
-    'refillAmount' | 'refillIntervalValue' | 'refillIntervalUnit'
+    'refillAmount' | 'refillIntervalValue' | 'refillIntervalUnit' | 'refillAnchor'
   > & {
     autoRefillEnabled: boolean;
     refillMode: BalanceRefillMode;
@@ -78,11 +89,41 @@ export interface BalanceReservationRenewal {
   expiresAt: Date;
 }
 
+export interface BalanceReservationTransfer extends BalanceReservationRenewal {
+  /** The id the reservation goes by from now on, so that only one holder can take it over */
+  nextId: string;
+}
+
 export interface BalanceReservationRelease {
   user: string;
   reservationId: string;
   /** The amount that was reserved */
   amount: number;
+}
+
+/** What a run that executes in another process asks for, without the terms of the balance. */
+export type RemoteBalanceReservation = Pick<
+  BalanceReservationRequest,
+  'user' | 'reservationId' | 'amount' | 'expiresAt'
+>;
+
+/** A computed transaction, its user named beside it. */
+export type RemoteTransaction = Pick<TransactionData, 'tokenType'> &
+  Partial<Omit<TransactionData, 'user' | 'tokenType'>>;
+
+/**
+ * Charges for a process that may only read balances. The one that answers applies its own
+ * settings: start balance and refills are never taken from whoever asks.
+ */
+export interface RemoteCharges {
+  /** Records what was spent. */
+  record: (user: string, docs: RemoteTransaction[]) => Promise<void>;
+  /** Takes credits off the balance and resolves to what is left. */
+  debit: (user: string, credits: number) => Promise<number>;
+  reserve: (request: RemoteBalanceReservation) => Promise<BalanceReservationResult | null>;
+  renew: (renewal: BalanceReservationRenewal) => Promise<void>;
+  take: (transfer: BalanceReservationTransfer) => Promise<boolean>;
+  release: (release: BalanceReservationRelease) => Promise<void>;
 }
 
 export interface BalanceReservationResult {

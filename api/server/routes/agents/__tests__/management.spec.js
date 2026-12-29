@@ -1,5 +1,6 @@
 const express = require('express');
 const request = require('supertest');
+const { logger } = require('@librechat/data-schemas');
 
 const mockMapAgentManagementError = jest.fn(() => ({
   status: 404,
@@ -97,28 +98,42 @@ jest.mock('@librechat/api', () => ({
   createAgentUploadLock: mockCreateAgentUploadLock,
   createAgentManagementCreateHandler: mockCreateAgentManagementCreateHandler,
   createAgentManagementDeleteHandler: mockCreateAgentManagementDeleteHandler,
+  checkToolResourceUploadPermission:
+    jest.requireActual('@librechat/api').checkToolResourceUploadPermission,
   createAgentManagementFileHandlers: mockCreateAgentManagementFileHandlers,
   createAgentManagementReadHandlers: mockCreateAgentManagementReadHandlers,
   createAgentManagementUpdateHandler: mockCreateAgentManagementUpdateHandler,
 }));
-jest.mock('~/server/middleware', () => ({
-  checkBan: mockCheckBan,
-  configMiddleware: mockConfigMiddleware,
-  createFileLimiters: mockCreateFileLimiters,
-  uaParser: mockUaParser,
-  requireTermsAcceptance: (_req, _res, next) => next(),
-}));
+jest.mock('~/server/middleware', () => {
+  const middleware = {
+    checkBan: mockCheckBan,
+    configMiddleware: mockConfigMiddleware,
+    createFileLimiters: mockCreateFileLimiters,
+    uaParser: mockUaParser,
+    requireTermsAcceptance: (_req, _res, next) => next(),
+  };
+  const strictRequests = new WeakSet();
+  return {
+    ...middleware,
+    strictConfigMiddleware: (req, res, next) => {
+      if (strictRequests.has(req)) return next();
+      strictRequests.add(req);
+      return middleware.configMiddleware(req, res, next);
+    },
+  };
+});
 jest.mock('~/server/routes/files/multer', () => ({
   createMulterInstance: mockCreateMulterInstance,
 }));
 jest.mock('~/server/routes/files/files', () => ({ handleFileUpload: jest.fn() }));
+jest.mock('~/server/services/Files/process', () => ({ deleteAgentWithFiles: jest.fn() }));
 jest.mock('~/server/services/Config', () => ({
   checkCapability: mockCheckCapability,
   getEndpointsConfig: mockGetEndpointsConfig,
 }));
 jest.mock('~/server/controllers/agents/v1', () => ({
-  createAgent: mockBrowserCreate,
-  updateAgent: mockBrowserUpdate,
+  createAgentForRequest: mockBrowserCreate,
+  updateAgentForRequest: mockBrowserUpdate,
 }));
 jest.mock('~/server/middleware/roles/capabilities', () => ({ hasCapability: jest.fn() }));
 jest.mock('~/server/services/PermissionService', () => ({
@@ -321,6 +336,38 @@ describe('Agent Management route boundary', () => {
       fileLimit: 3,
       totalSizeLimit: 20 * 1024 * 1024,
     });
+  });
+
+  it('checks the role only for the tool an upload is meant for and logs its refusal once', async () => {
+    const { getRoleByName } = require('~/models');
+    const uploader = () => ({ user: { id: 'user-one', role: 'USER' } });
+    const warn = jest.spyOn(logger, 'warn').mockImplementation(() => logger);
+    getRoleByName.mockResolvedValue({
+      permissions: {
+        RUN_CODE: { USE: false },
+        FILE_SEARCH: { USE: true },
+        WEB_SEARCH: { USE: false },
+      },
+    });
+
+    await expect(mockFileDeps.isUploadPurposeEnabled(uploader(), 'file_search')).resolves.toBe(
+      true,
+    );
+    expect(warn).not.toHaveBeenCalled();
+
+    await expect(mockFileDeps.isUploadPurposeEnabled(uploader(), 'execute_code')).resolves.toBe(
+      false,
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('[RUN_CODE] Forbidden'));
+
+    getRoleByName.mockClear();
+    mockCheckCapability.mockResolvedValueOnce(false);
+    await expect(mockFileDeps.isUploadPurposeEnabled(uploader(), 'file_search')).resolves.toBe(
+      false,
+    );
+    expect(getRoleByName).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it('maps upload quota failures into the management error contract', async () => {

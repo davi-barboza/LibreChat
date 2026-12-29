@@ -1,4 +1,5 @@
 import type { SubagentIdentity, ContentTypes } from './runs';
+import type { ToolCause, ToolRating } from './usage';
 import type { Agents } from './agents';
 import type { TFile } from './files';
 
@@ -131,6 +132,8 @@ export type PartMetadata = {
   /** Host-resolved execution identity for a saved subagent invocation. */
   subagentIdentity?: SubagentIdentity;
   progress?: number;
+  /** The Responses run handed this call to its client, rather than a server executor. */
+  clientToolCall?: true;
   asset_pointer?: string;
   status?: string;
   action?: boolean;
@@ -162,6 +165,10 @@ export type PartMetadata = {
   runStepDurationMs?: number;
   /** Host-reported close time in epoch milliseconds, when valid. Absent on older content. */
   runStepClosedAt?: number;
+  /** Why the tool call gave no result. Absent when it gave one, and on older content. */
+  cause?: ToolCause;
+  /** Whether the result delivers what the call's label says. Absent when nothing rated it. */
+  rating?: ToolRating;
   /** First observed argument fragment, while this tool call is still being prepared. */
   toolPreparationStartedAt?: number;
   /** SDK handoff to direct invocation or host dispatch, not the MCP round trip. */
@@ -226,6 +233,8 @@ export type SummaryContentPart = {
   /** Set when the user compacted the context manually rather than the
    *  automatic detour firing on context pressure. */
   initiatedBy?: 'user';
+  /** This compaction is part of an ordinary assistant reply. */
+  inline?: true;
   summaryVersion?: number;
   model?: string;
   provider?: string;
@@ -256,6 +265,8 @@ export type SteerContentPart = {
    *  typed text (mirroring `TMessage.quotes`) so the UI renders them as
    *  reference blocks; merged into the model-bound user turn on every replay. */
   quotes?: string[];
+  /** What plugins told the model along with the message. */
+  pluginContext?: Array<{ plugin: string; text: string }>;
 };
 
 export type TMessageContentParts =
@@ -331,17 +342,33 @@ export type TMessageContentParts =
   | (Agents.MessageContentVideoUrl & ContentMetadata)
   | (Agents.MessageContentInputAudio & ContentMetadata);
 
+/** The content part type of an `ask_user_question` pause, which `ContentTypes` does not list. */
+export const ASK_USER_QUESTION = 'ask_user_question' as const;
+
+/** The pending question an `ask_user_question` pause shows inline with the message content. */
+export type AskUserQuestionData = {
+  actionId: string;
+  question: Agents.AskUserQuestionRequest;
+  questions?: Agents.AskUserQuestionBatchItem[];
+  /** The ask tool call that raised the pause, when the server reported it. */
+  tool_call_id?: string;
+};
+
+/**
+ * Client-written content part for an `ask_user_question` pause. It rides in the content array
+ * under a type outside `ContentTypes`, so it occupies a slot like any other part.
+ */
+export type AskUserQuestionContentPart = ContentMetadata & {
+  type: typeof ASK_USER_QUESTION;
+  [ASK_USER_QUESTION]: AskUserQuestionData;
+};
+
+/** Content carried by a message, including client-written pause parts. */
+export type StoredContentPart = TMessageContentParts | AskUserQuestionContentPart;
+
 export type StreamContentData = TMessageContentParts & {
   /** The index of the current content part */
   index: number;
   /** The current text content was already served but edited to replace elements therein */
   edited?: boolean;
-};
-
-export type TContentData = StreamContentData & {
-  messageId: string;
-  conversationId: string;
-  userMessageId: string;
-  thread_id: string;
-  stream?: boolean;
 };

@@ -1,4 +1,4 @@
-import { MAX_FILE_TEXT_PREVIEW_LENGTH } from 'librechat-data-provider';
+import { isSvgMimeType, MAX_FILE_TEXT_PREVIEW_LENGTH } from 'librechat-data-provider';
 import type { FileSources, TFile, TMessage, TAttachment } from 'librechat-data-provider';
 
 /** A file attached to a chat pane's composer, from local pick through upload. */
@@ -125,7 +125,10 @@ export function partitionComposerFiles(
 }
 
 export type FileDeliveryMetadataMap = Readonly<
-  Record<string, Pick<TFile, 'llmDeliveryPath' | 'textPreview' | 'text'> | undefined>
+  Record<
+    string,
+    (Pick<TFile, 'llmDeliveryPath' | 'textPreview' | 'text'> & { filepath?: string }) | undefined
+  >
 >;
 
 /** Restores display-only delivery metadata that an older replica may have
@@ -151,16 +154,27 @@ export function hydrateFileDeliveryMetadata(
     const llmDeliveryPath =
       file.llmDeliveryPath ?? local?.llmDeliveryPath ?? stored?.llmDeliveryPath;
     const textPreview = file.textPreview ?? local?.textPreview ?? stored?.textPreview;
-    if (file.llmDeliveryPath === llmDeliveryPath && file.textPreview === textPreview) return file;
+    /** A message of an API request keeps no address of its files. */
+    const filepath = file.filepath ?? local?.filepath ?? stored?.filepath;
+    if (
+      file.llmDeliveryPath === llmDeliveryPath &&
+      file.textPreview === textPreview &&
+      file.filepath === filepath
+    )
+      return file;
     changed = true;
-    return { ...file, llmDeliveryPath, textPreview };
+    return { ...file, llmDeliveryPath, textPreview, ...(filepath && { filepath }) };
   });
   return changed ? hydrated : persistedFiles;
 }
 
-/** Text-routed images use the file action so their extracted preview is reachable. */
+/** Text-routed images and unconverted SVGs use the file action so their preview is reachable. */
 export function usesImagePreview(file: Partial<Pick<TFile, 'type' | 'llmDeliveryPath'>>): boolean {
-  return file.type?.startsWith('image/') === true && file.llmDeliveryPath !== 'text';
+  return (
+    file.type?.startsWith('image/') === true &&
+    !isSvgMimeType(file.type) &&
+    file.llmDeliveryPath !== 'text'
+  );
 }
 
 /**

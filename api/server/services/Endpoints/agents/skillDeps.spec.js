@@ -46,9 +46,12 @@ jest.mock('~/server/services/Files/Code/process', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  canAuthorSkillFiles: jest.fn(),
   checkAccess: jest.fn(),
+  createCodeApiUploadRegistry: () => ({ scopes: new Map() }),
   createDeploymentSkillMethods: (...args) => mockCreateDeploymentSkillMethods(...args),
   createSkillFileSaver: (...args) => mockCreateSkillFileSaver(...args),
+  createSkillUseCheck: jest.fn(),
   createSkillManagementFileSaver: (...args) => mockCreateSkillManagementFileSaver(...args),
   createSkillStorageResolver:
     ({ getFileStrategy, getStrategyFunctions }) =>

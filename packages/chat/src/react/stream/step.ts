@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useStore } from 'jotai';
 import type {
   TMessage,
   EventSubmission,
   SubagentUpdateEvent,
   PtcToolCallEvent,
+  ArtifactVersionEvent,
 } from 'librechat-data-provider';
 import type { StepEvent, StepEffect, StepContext, StreamState, AnnounceOptions } from '../../core';
 import {
@@ -17,6 +18,7 @@ import {
   subagentParentStreamOpenByToolCallId,
   subagentProgressByToolCallId,
   takeRegisteredSubagentProgressKeys,
+  subagentSelectionProgressKey,
 } from '../subagents/state';
 import {
   reduceStep,
@@ -25,12 +27,12 @@ import {
   resetStreamState,
   syncStreamMessage,
   createStreamState,
-  subagentProgressKey,
   MESSAGE_UPDATE_INTERVAL,
 } from '../../core';
 import { ptcTraceByToolCallId, EMPTY_PTC_TRACE, PTC_TRACE_MAX_ENTRIES, ptcTraceKey } from './ptc';
 import { phaseReceipts, visitPhaseStamps } from './receipt';
 import { sandboxStartingByToolCallId } from './sandbox';
+import { createProgressWriter } from './progress';
 
 type TUseStepHandler = {
   announcePolite: (options: AnnounceOptions) => void;
@@ -44,6 +46,7 @@ type TUseStepHandler = {
    */
   onSkillAuthoringComplete?: () => void;
   onSubagentIndexChange?: (conversationId: string) => void;
+  onArtifactVersion?: (event: ArtifactVersionEvent) => void;
 };
 
 /** The handlers a pane's stream feeds run steps through, and the resets around a run. */
@@ -65,6 +68,7 @@ export function useStepHandler({
   lastAnnouncementTimeRef,
   onSkillAuthoringComplete,
   onSubagentIndexChange,
+  onArtifactVersion,
 }: TUseStepHandler): StepHandlers {
   const subagentStore = useStore();
   const stream = useRef<StreamState>(createStreamState());
@@ -112,11 +116,7 @@ export function useStepHandler({
       const selected = preserveSelectedTask ? subagentStore.get(activeSubagentPanel) : null;
       const retainedKey =
         selected?.host === 'conversation' && selected.durable != null
-          ? subagentProgressKey(
-              selected.parentMessageId,
-              selected.event?.progressKey ?? selected.toolCallId,
-              selected.partIndex,
-            )
+          ? subagentSelectionProgressKey(selected)
           : null;
       for (const invocationKey of takeRegisteredSubagentProgressKeys()) {
         subagentStore.set(subagentParentStreamOpenByToolCallId(invocationKey), false);
@@ -164,6 +164,9 @@ export function useStepHandler({
     },
     [sandboxStore],
   );
+
+  const progressStore = useStore();
+  const progress = useMemo(() => createProgressWriter(progressStore), [progressStore]);
 
   const resetSandboxAtoms = useCallback((): void => {
     for (const toolCallId of knownSandboxAtomKeys.current) {
@@ -319,12 +322,19 @@ export function useStepHandler({
             break;
           case 'sandbox-settled':
             clearSandboxStarting(effect.toolCallId);
+            progress.apply(effect);
             break;
           case 'skill-authored':
             onSkillAuthoringComplete?.();
             break;
+          case 'artifact-version':
+            onArtifactVersion?.(effect.event);
+            break;
           case 'ptc':
             applyPtcToolCall(effect.event, effect.parentMessageId);
+            break;
+          case 'tool-progress':
+            progress.apply(effect);
             break;
           case 'subagent':
             applySubagentProgress(effect.invocationKey, effect.events);
@@ -341,8 +351,10 @@ export function useStepHandler({
       clearSandboxStarting,
       onSkillAuthoringComplete,
       applyPtcToolCall,
+      progress,
       applySubagentProgress,
       onSubagentIndexChange,
+      onArtifactVersion,
       scheduleCoalescedMessagesFlush,
     ],
   );
@@ -422,6 +434,7 @@ export function useStepHandler({
      *  interrupted cold boot can't leak a stale "starting" label onto a
      *  later tool call that reuses the same id (e.g. `call_0`). */
     resetSandboxAtoms();
+    progress.reset();
     /** Intentionally NOT calling `resetSubagentAtoms()` here: users need
      *  to be able to reopen the SubagentCall dialog after completion to
      *  audit what the child did. `resetSubagentAtoms` is returned below
@@ -430,7 +443,13 @@ export function useStepHandler({
      *  persisted `subagent_content` takes over for historical messages
      *  once the conversation is saved, and we prevent unbounded
      *  atomFamily growth across multi-conversation sessions. */
-  }, [cancelPendingDeltaFlush, clearPhaseReceipts, closeParentSubagentStreams, resetSandboxAtoms]);
+  }, [
+    cancelPendingDeltaFlush,
+    clearPhaseReceipts,
+    closeParentSubagentStreams,
+    resetSandboxAtoms,
+    progress,
+  ]);
 
   /**
    * Sync a message into the step handler's streaming copy.

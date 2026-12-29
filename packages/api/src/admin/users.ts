@@ -10,19 +10,25 @@ import type {
   AllMethods,
 } from '@librechat/data-schemas';
 import type { TCheckpointerConfig } from 'librechat-data-provider';
-import type { FilterQuery } from 'mongoose';
+import type { QueryFilter } from 'mongoose';
 import type { Response } from 'express';
+import type { UserErasureDeps, UserErasureParams } from '~/user/erasure';
 import type { UserGenerationControl } from '~/user/generations';
-import type { UserErasureDeps } from '~/user/erasure';
 import type { ServerRequest } from '~/types/http';
-import { eraseUserData, createUserDeletionAttempt } from '~/user/erasure';
+import {
+  eraseUserData,
+  createUserDeletionAttempt,
+  purgeDeletedUserDeliveries,
+} from '~/user/erasure';
 import { stopUserGenerations } from '~/user/generations';
 import { invalidatingConfigStore } from './cascade';
+import { AccountFilesError } from '~/user/files';
 import { parsePagination } from './pagination';
 
 const MAX_SEARCH_LENGTH = 200;
 
 const ERASURE_PROFILE_KEYS = [
+  'avatar',
   'name',
   'username',
   'email',
@@ -63,15 +69,20 @@ export interface AdminErasureTarget {
 export interface AdminErasureContext {
   deps: UserErasureDeps;
   checkpointer?: TCheckpointerConfig;
+  fileConfig?: UserErasureParams['fileConfig'];
+  reportRecountAttempts?: number;
+  ragEnabled?: boolean;
 }
 
 export interface AdminUsersDeps {
   findUsers: (
-    searchCriteria: FilterQuery<IUser>,
+    searchCriteria: QueryFilter<IUser>,
     fieldsToSelect?: string | string[] | null,
     options?: { limit?: number; offset?: number; sort?: Record<string, 1 | -1> },
   ) => Promise<IUser[]>;
-  countUsers: (filter?: FilterQuery<IUser>) => Promise<number>;
+  countUsers: (filter?: QueryFilter<IUser>) => Promise<number>;
+  /** Whether the user owns a published Discord application, which must be transferred first. */
+  ownsDiscordApplication?: (userId: string, tenantId?: string | null) => Promise<boolean>;
   beginAgentTriggerUserDeletion: (
     userId: string,
     startedAt: Date,
@@ -141,6 +152,7 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
   const {
     findUsers,
     countUsers,
+    ownsDiscordApplication,
     beginAgentTriggerUserDeletion,
     isAgentTriggerUserDeletionOwner,
     cancelAgentTriggerUserDeletion,
@@ -266,6 +278,13 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
           return res.status(400).json({ error: 'Cannot delete the last admin user' });
         }
       }
+      if (targetUser && (await ownsDiscordApplication?.(id, targetUser.tenantId))) {
+        return res.status(409).json({
+          error:
+            'This user owns a Discord application. Another manager must take it over, or it must be removed, first.',
+          code: 'discord_application_owner',
+        });
+      }
 
       triggerDeletionFence = new Date();
       const fenceState = await beginAgentTriggerUserDeletion(
@@ -304,6 +323,9 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
           userId: id,
           tenantId: targetUser?.tenantId,
           checkpointer: erasure.checkpointer,
+          fileConfig: erasure.fileConfig,
+          reportRecountAttempts: erasure.reportRecountAttempts,
+          ragEnabled: erasure.ragEnabled,
           deletionAttemptId: deletionAttempt.id,
         },
         erasureDeps,
@@ -336,15 +358,20 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
         codeEnvironmentCleanupSafe = false;
         logger.error('[adminUsers] failed to revoke code environment workers:', id, error);
       }
-      await purgeAgentTriggerDeliveriesForUser(id);
+      /* The account is gone, so nothing from here on fails the request. */
+      await purgeDeletedUserDeliveries(id, purgeAgentTriggerDeliveriesForUser);
 
       if (targetUser?.role === SystemRoles.ADMIN) {
-        const remaining = await countUsers({ role: SystemRoles.ADMIN });
-        if (remaining === 0) {
-          logger.error(
-            `[adminUsers] CRITICAL: last admin deleted via race condition, user: ${id}. ` +
-              'Manual DB intervention required to restore an ADMIN user.',
-          );
+        try {
+          const remaining = await countUsers({ role: SystemRoles.ADMIN });
+          if (remaining === 0) {
+            logger.error(
+              `[adminUsers] CRITICAL: last admin deleted via race condition, user: ${id}. ` +
+                'Manual DB intervention required to restore an ADMIN user.',
+            );
+          }
+        } catch (error) {
+          logger.error('[adminUsers] failed to count the remaining admins:', id, error);
         }
       }
 
@@ -405,6 +432,11 @@ export function createAdminUsersHandlers(deps: AdminUsersDeps): {
         }
       }
       logger.error('[adminUsers] deleteUser error:', error);
+      if (error instanceof AccountFilesError) {
+        return res
+          .status(error.status)
+          .json({ error: 'Failed to delete user', ...error.toOperatorFailure() });
+      }
       return res.status(500).json({ error: 'Failed to delete user' });
     }
   }

@@ -110,6 +110,16 @@ const ERROR_CASES = [
 
   /* ---------- request rejected before or during invocation ---------- */
   payloadCase('Moderation flagged the input', { type: ErrorTypes.MODERATION }),
+  payloadCase(
+    'A content filter blocked the input',
+    {
+      error: ErrorTypes.CONTENT_FILTER_BLOCK,
+      message: 'Submitted content contains a credential (GitHub token). Remove it and try again.',
+      source: 'messages',
+      field: 'text',
+    },
+    { covers: ErrorTypes.CONTENT_FILTER_BLOCK },
+  ),
   payloadCase('Prompt exceeds the token limit', {
     type: ErrorTypes.INPUT_LENGTH,
     info: '234856 / 172627',
@@ -199,6 +209,13 @@ const ERROR_CASES = [
     text: `The model provider stopped sending the response, and the request timed out. Try again.\n${JSON.stringify({ type: ErrorTypes.MODEL_STREAM_STALLED })}`,
     covers: ErrorTypes.MODEL_STREAM_STALLED,
   },
+  payloadCase('Tools refused while the model reasons', {
+    type: ErrorTypes.REASONING_TOOLS_REFUSED,
+  }),
+  payloadCase('Sign-in of the MCP servers an agent needs was refused', {
+    type: ErrorTypes.MCP_SIGN_IN_REFUSED,
+    servers: ['sales'],
+  }),
   {
     label: 'Upstream model error with status (server prefix + JSON)',
     text: `The model provider failed and the run could not recover.\n${JSON.stringify({

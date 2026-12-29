@@ -2,8 +2,7 @@ import { useCallback, useMemo, useRef } from 'react';
 import { useAtomValue } from 'jotai';
 import {
   Constants,
-  isAgentsEndpoint,
-  isAssistantsEndpoint,
+  isRetiredEndpoint,
   DEFAULT_QUEUED_SEND_LOCK_TIMEOUT_MS,
 } from 'librechat-data-provider';
 import type { TMessage, TConversation, CodeEnvironmentMode } from 'librechat-data-provider';
@@ -12,9 +11,11 @@ import type {
   QueuedMessageContext,
   QueuedMessageOrigin,
   PendingSteer,
+  QueuedMessage,
   DuringRunAction,
 } from '../../core';
 import type { ComposerFile, ComposerFileSetter } from './types';
+import type { IsAnswered } from '../../core/steer/pause';
 import type { DuringRunActions } from './actions';
 import type { QueuedRecovery } from './recovery';
 import type { QueueEnqueue } from './enqueue';
@@ -28,13 +29,17 @@ import {
   activeGenerationProtocolVersionByConvoId,
 } from '../steer/atoms';
 import {
+  isStoppedRun,
+  releaseRefused,
   hasLiveRunPause,
   carriedSteerContext,
   selectLiveMessageState,
   resolveCodeApprovalModes,
 } from '../../core';
 import { getReasoningStateKey, pendingReasoningOverrideFamily } from '../composer';
+import { stopRequestedByConvoId } from '../steer/queue';
 import { useBranchTailSelect } from '../latest';
+import { useIsAnswered } from '../parts/inputs';
 import useQueuedTurnReceipts from './receipts';
 import { useSteerHost } from '../steer/host';
 import useDuringRunActions from './actions';
@@ -50,6 +55,12 @@ export interface UseSteeringParams<File extends ComposerFile = ComposerFile> {
   /** Consume the actual storage key selected by the composer’s autosave owner. */
   consumeDraft: () => void;
   index: number;
+  /**
+   * Whether this composer's chat takes what is done to a run in flight: a steer, a queued
+   * follow-up, an interrupt. Main chat's does. Any other pane's does only when its chat
+   * publishes its runs the way main chat's stream session does, and says so here.
+   */
+  duringRun?: boolean;
   conversationId: string;
   conversation: TConversation | null;
   addedConversation?: TConversation | null;
@@ -93,6 +104,8 @@ export interface SteeringControls {
   defaultAction: DuringRunAction;
   pendingReasoningOverride: TMessage['reasoningOverride'];
   pausedOnApproval: boolean;
+  /** Stop was pressed on the live run, which has not finished releasing yet. */
+  stopping: boolean;
   setDefaultAction: (action: DuringRunAction) => void;
   submitDuringRun: DuringRunActions['submitDuringRun'];
   steerFromComposer: DuringRunActions['steerFromComposer'];
@@ -124,6 +137,8 @@ export interface SteeringControls {
   reorderQueued: QueueRows['reorderQueued'];
   restoreQueuedOrder: QueueRows['restoreQueuedOrder'];
   sendQueuedNow: QueuedSend['sendQueuedNow'];
+  /** Sends a row a plugin could not check once more, on request without that check. */
+  resendQueued: (message: QueuedMessage, options?: { sendUnchecked?: boolean }) => void;
   interruptAndSend: DuringRunActions['interruptAndSend'];
   interruptSteer: DuringRunActions['interruptSteer'];
 }
@@ -133,9 +148,12 @@ export interface SteeringControls {
  * paused. Neither moves while a reply streams, so the projection keeps one identity through
  * structural sharing and the composer sits out every delta.
  */
-const pickLiveTail = (tail: TMessage | null): { parentMessageId?: string; paused: boolean } => ({
+const pickLiveTail = (
+  tail: TMessage | null,
+  isAnswered: IsAnswered,
+): { parentMessageId?: string; paused: boolean } => ({
   parentMessageId: selectLiveMessageState(tail).parentMessageId,
-  paused: hasLiveRunPause(tail),
+  paused: hasLiveRunPause(tail, undefined, isAnswered),
 });
 
 /**
@@ -148,6 +166,7 @@ const pickLiveTail = (tail: TMessage | null): { parentMessageId?: string; paused
 export default function useSteering<File extends ComposerFile = ComposerFile>({
   consumeDraft: takeComposerDraft,
   index,
+  duringRun = index === 0,
   conversationId,
   conversation,
   addedConversation,
@@ -177,12 +196,14 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
     codeEnvironmentMode,
   }).selected;
   const endpoint = conversation?.endpointType ?? conversation?.endpoint;
-  const steerable = !isAssistantsEndpoint(endpoint);
+  const steerable =
+    !isRetiredEndpoint(conversation?.endpoint) && !isRetiredEndpoint(conversation?.endpointType);
   const hasRealConvoId =
     conversationId != null && conversationId !== '' && conversationId !== Constants.NEW_CONVO;
-  const serverQueueEnabled = isAgentsEndpoint(endpoint) && hasRealConvoId;
-  /** v1 gates the during-run UI to the primary composer, like the HITL popover. */
-  const enabled = steerable && index === 0;
+  /** Saved-agent and model-only chats both queue durably. */
+  const serverQueueEnabled = steerable && endpoint != null && hasRealConvoId;
+  /** The primary composer, and any other whose chat runs the during-run machinery. */
+  const enabled = steerable && duringRun;
   const queueKey = hasRealConvoId ? conversationId : Constants.NEW_CONVO;
   const reasoningStateKey = getReasoningStateKey(conversationId, index);
   const sendLockTimeoutMs = queuedSendLockTimeoutMs ?? DEFAULT_QUEUED_SEND_LOCK_TIMEOUT_MS;
@@ -200,6 +221,7 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
   const activeGenerationProtocolVersion = useAtomValue(
     activeGenerationProtocolVersionByConvoId(queueKey),
   );
+  const stopRequested = useAtomValue(stopRequestedByConvoId(queueKey));
 
   /** The start POST installs this epoch before any live mutation may be sent.
    * `isSubmitting` flips earlier so the user can keep typing; during that
@@ -234,10 +256,15 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
   const paneConversationId = conversation?.conversationId ?? null;
   const routeConversationId = host.useRouteConversationId();
   const unsavedQueryId = (index === 0 ? routeConversationId : undefined) ?? paneConversationId;
+  const isAnswered = useIsAnswered();
+  const pickTail = useCallback(
+    (tail: TMessage | null) => pickLiveTail(tail, isAnswered),
+    [isAnswered],
+  );
   const liveTail = useBranchTailSelect(
     paneConversationId,
     paneConversationId && (hasRealConvoId ? conversationId : unsavedQueryId),
-    pickLiveTail,
+    pickTail,
   );
   /** Both approval cards and `ask_user_question` suspend the current
    * generation while keeping its submission slot occupied. Answer mode hides
@@ -246,7 +273,16 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
    * instead of looking as though the action disappeared. */
   const pausedOnApproval =
     enabled && isSubmitting ? answerModeActive || liveTail?.paused === true : false;
-  const canSteer = hasRealConvoId && canControlGeneration && !pausedOnApproval;
+  /** Stop hides its button at the click, while the run it stops can still be
+   * releasing for a while: until FINAL lands the pane still reads as
+   * submitting. That run takes nothing more, so nothing may be steered into
+   * it: a message sent now is queued, and goes out as a new turn once the
+   * chat is free. What was queued before the stop stays for a click. */
+  const stopping =
+    isSubmitting &&
+    activeGenerationCreatedAt != null &&
+    isStoppedRun(stopRequested, activeGenerationCreatedAt);
+  const canSteer = hasRealConvoId && canControlGeneration && !pausedOnApproval && !stopping;
   const canSendQueuedNow = (!isSubmitting && !revealPending) || (duringRunActive && canSteer);
 
   /** A live steer cannot change the provider request already in flight.
@@ -403,6 +439,30 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
     rows,
     discardQueued,
   });
+  const resendQueued = useCallback(
+    (message: QueuedMessage, options?: { sendUnchecked?: boolean }) => {
+      const item = releaseRefused(message, options?.sendUnchecked);
+      if (!duringRunActive) {
+        updateQueuedMessage(item.id, () => item);
+        sendQueuedNow(item);
+        return;
+      }
+      removeQueued(item.id);
+      enqueue(item.text, {
+        id: item.id,
+        createdAt: item.createdAt,
+        files: item.files,
+        quotes: item.quotes,
+        manualSkills: item.manualSkills,
+        reasoningOverride: item.reasoningOverride,
+        front: item.priority,
+        afterStop: item.afterStop,
+        sendUnchecked: item.sendUnchecked,
+        skipUsageMark: true,
+      });
+    },
+    [duringRunActive, updateQueuedMessage, sendQueuedNow, removeQueued, enqueue],
+  );
   const {
     steerFromComposer,
     queueFromComposer,
@@ -413,10 +473,9 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
     composerDisabledRef,
     filesLoading,
     canSteer,
+    stopping,
     canControlGeneration,
-    hasRealConvoId,
     duringRunActive,
-    pausedOnApproval,
     effectiveAction,
     pendingReasoningOverride,
     enqueue,
@@ -441,6 +500,7 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
       defaultAction,
       pendingReasoningOverride,
       pausedOnApproval,
+      stopping,
       setDefaultAction,
       submitDuringRun,
       steerFromComposer,
@@ -460,6 +520,7 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
       reorderQueued,
       restoreQueuedOrder,
       sendQueuedNow,
+      resendQueued,
       interruptAndSend,
       interruptSteer,
     }),
@@ -474,6 +535,7 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
       defaultAction,
       pendingReasoningOverride,
       pausedOnApproval,
+      stopping,
       setDefaultAction,
       submitDuringRun,
       steerFromComposer,
@@ -493,6 +555,7 @@ export default function useSteering<File extends ComposerFile = ComposerFile>({
       reorderQueued,
       restoreQueuedOrder,
       sendQueuedNow,
+      resendQueued,
       interruptAndSend,
       interruptSteer,
     ],

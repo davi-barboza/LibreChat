@@ -1,14 +1,13 @@
 import { v4 } from 'uuid';
 import {
   Constants,
-  ContentTypes,
   EModelEndpoint,
   getEndpointField,
   getDefaultParamsEndpoint,
   isAgentsEndpoint,
   parseCompactConvo,
   replaceSpecialVars,
-  isAssistantsEndpoint,
+  withoutFilePlaces,
 } from 'librechat-data-provider';
 import type {
   TUser,
@@ -29,8 +28,28 @@ import {
   getRegenerateSubmissionMessages,
   getPreliminaryRegenerateResponseMessageId,
 } from '../regenerate';
-import { createDualMessageContent, stripStreamedIndexStamps } from '../content';
+import { createDualMessageContent, withEditedPart } from '../content';
 import { partitionComposerFiles } from '../files';
+
+/**
+ * Prompt prefix as sent in the request payload. With `stableContext` the Agents route
+ * receives the template and resolves it against the conversation start, so the text is
+ * the same on every turn; otherwise the browser resolves it.
+ */
+export function resolvePayloadPromptPrefix({
+  promptPrefix,
+  user,
+  stableContext,
+}: {
+  promptPrefix: string;
+  user?: TUser | null;
+  stableContext?: boolean;
+}): string {
+  if (stableContext === true) {
+    return promptPrefix;
+  }
+  return replaceSpecialVars({ text: promptPrefix, user });
+}
 
 /** What `ask` hands the turn builder once it has decided the send may go ahead. */
 export type BuildTurnInput = {
@@ -85,9 +104,24 @@ export type BuiltTurn = {
   /** Set when the send starts from the new-chat route, which the caller navigates to. */
   newChatPath?: string;
   fileEffects?: TurnFileEffects;
-  /** Whether the host should mark the chat as submitting now (Assistants flip it from the stream). */
+  /** Whether the host should mark the chat as submitting now. */
   startsSubmitting: boolean;
 };
+
+/**
+ * The list a built turn shows from the moment it is asked for: the reply it writes again is gone,
+ * with every turn after it, and an empty reply stands in its place. A turn with a message of its
+ * own adds that message too.
+ */
+export const shownTurnMessages = ({
+  currentMsg,
+  initialResponse,
+  regenerateShaped,
+  submissionMessages,
+}: BuiltTurn): TMessage[] =>
+  regenerateShaped
+    ? [...submissionMessages, initialResponse]
+    : [...submissionMessages, currentMsg, initialResponse];
 
 /**
  * Builds the turn `ask` submits: the optimistic user message and response placeholder, the
@@ -136,6 +170,9 @@ export function buildTurn({
     overrideRecoverySteerId,
     overrideExpectedPredecessorCreatedAt,
     overrideQueuedMessageOrigin,
+    overrideImageEdit,
+    sendUnchecked,
+    editOf,
   } = options;
   const regenerateShaped = isRegenerate || compact;
   const isEditOrContinue = isEdited || isContinued;
@@ -149,9 +186,10 @@ export function buildTurn({
   let currentMessages: TMessage[] = overrideMessages ?? cachedMessages ?? [];
 
   if (conversation?.promptPrefix) {
-    conversation.promptPrefix = replaceSpecialVars({
-      text: conversation.promptPrefix,
+    conversation.promptPrefix = resolvePayloadPromptPrefix({
+      promptPrefix: conversation.promptPrefix,
       user,
+      stableContext: endpointsConfig?.[EModelEndpoint.agents]?.stableContext,
     });
   }
 
@@ -198,11 +236,6 @@ export function buildTurn({
       })
     : null;
 
-  let thread_id = targetParentMessage?.thread_id ?? latestMessage?.thread_id;
-  if (thread_id == null) {
-    thread_id = currentMessages.find((message) => message.thread_id)?.thread_id;
-  }
-
   const iconURL = conversation?.iconURL;
 
   /** This becomes part of the `endpointOption` */
@@ -219,9 +252,11 @@ export function buildTurn({
       endpoint,
       endpointType,
       overrideConvoId,
+      /** Every endpoint the agents route serves keeps the user message id the
+       *  client anchors its queue on. */
       overrideUserMessageId:
         overrideUserMessageId ??
-        (endpoint === EModelEndpoint.agents && !regenerateShaped && !isContinued
+        (endpoint != null && !regenerateShaped && !isContinued
           ? `${intermediateId}${Constants.COMMON_DIVIDER}0`
           : undefined),
     },
@@ -230,12 +265,16 @@ export function buildTurn({
   ) as TEndpointOption;
   if (endpoint !== EModelEndpoint.agents) {
     endpointOption.key = userKey;
-    endpointOption.thread_id = thread_id;
     endpointOption.modelDisplayLabel = modelDisplayLabel;
   } else {
     endpointOption.key = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   }
   const responseSender = getSender({ model: conversation?.model, ...endpointOption });
+
+  /** A prompt sent again takes its area along, whichever control sent it. The server keeps to the
+   *  copy it saved; a prompt whose first send failed before that has no other. */
+  const imageEdit =
+    overrideImageEdit ?? (isRegenerate ? targetParentMessage?.imageEdit : undefined);
 
   const currentMsg: TMessage = {
     text,
@@ -247,7 +286,6 @@ export function buildTurn({
     /** A compaction's "user message" is the leaf itself, so an error lands under it. */
     messageId:
       (isContinued || compact) && messageId != null && messageId ? messageId : intermediateId,
-    thread_id,
     error: false,
     /**
      * UI-only metadata. Survives reload because the backend persists the
@@ -264,6 +302,7 @@ export function buildTurn({
      */
     quotes: quotes.length > 0 ? quotes : undefined,
     reasoningOverride,
+    ...(imageEdit != null && { imageEdit }),
   };
 
   /** The leaf's files already sit in history; a compaction re-attaches nothing. */
@@ -275,7 +314,8 @@ export function buildTurn({
 
   let fileEffects: TurnFileEffects | undefined;
   if (canClearFiles && reuseFiles === true) {
-    currentMsg.files = [...submissionFiles];
+    /** Only a message sent again as it is still has the content that the places point into. */
+    currentMsg.files = isRegenerate ? [...submissionFiles] : withoutFilePlaces(submissionFiles);
     /** Queued override files were consumed just like composer files, so mark their identities
      * as submitted before later draft cleanup can classify the restored paste as unsent. */
     const submittedFileIds: (string | undefined)[] = [];
@@ -339,7 +379,6 @@ export function buildTurn({
     endpoint: endpoint ?? '',
     parentMessageId: regenerateShaped ? messageId : intermediateId,
     messageId: initialResponseId,
-    thread_id,
     conversationId,
     unfinished: false,
     isCreatedByUser: false,
@@ -359,18 +398,7 @@ export function buildTurn({
     manualSkills: manualSkills.length > 0 ? manualSkills : undefined,
   };
 
-  if (isAssistantsEndpoint(endpoint)) {
-    initialResponse.model = conversation?.assistant_id ?? '';
-    initialResponse.text = '';
-    initialResponse.content = [
-      {
-        type: ContentTypes.TEXT,
-        [ContentTypes.TEXT]: {
-          value: '',
-        },
-      },
-    ];
-  } else if (endpoint != null) {
+  if (endpoint != null) {
     initialResponse.model = isAgentsEndpoint(endpoint)
       ? (conversation?.agent_id ?? '')
       : (conversation?.model ?? '');
@@ -380,31 +408,11 @@ export function buildTurn({
       /** Stamps off: the rerun appends provider parts at the prefix LENGTH,
        *  and a retained `streamedIndex` at or above it would collide with an
        *  appended part's render key (see `stripStreamedIndexStamps`). */
-      initialResponse.content = [...stripStreamedIndexStamps(latestMessage.content)];
+      initialResponse.content = withEditedPart(latestMessage.content, editedContent);
       /** Captured now, while it is still the retained prefix: a later resume
        *  sync replaces this array with the server's completion-local
        *  snapshot, after which its length no longer describes the offset. */
       editPrefixLength = initialResponse.content.length;
-      const { index } = editedContent;
-      if (initialResponse.content && index >= 0 && index < initialResponse.content.length) {
-        /** Copied before the edit lands, so the cached message keeps its own part. */
-        const contentPart = { ...initialResponse.content[index] };
-        initialResponse.content[index] = contentPart;
-        if (editedContent.type === ContentTypes.THINK && contentPart.type === ContentTypes.THINK) {
-          contentPart[ContentTypes.THINK] = editedContent[ContentTypes.THINK];
-          delete contentPart.reasoning_label;
-          delete contentPart.reasoning_label_step_id;
-          delete contentPart.reasoning_label_attempts;
-          delete contentPart.reasoning_label_submitted_chars;
-          delete contentPart.reasoning_label_revision;
-          delete contentPart.reasoning_label_status;
-        } else if (
-          editedContent.type === ContentTypes.TEXT &&
-          contentPart.type === ContentTypes.TEXT
-        ) {
-          contentPart[ContentTypes.TEXT] = editedContent[ContentTypes.TEXT];
-        }
-      }
     } else if (addedConvo && conversation) {
       // Pre-populate placeholders for smooth UI - these will be overridden/extended
       // as SSE events arrive with actual content, preserving the agent-based agentId
@@ -465,6 +473,8 @@ export function buildTurn({
     recoverySteerId: overrideRecoverySteerId,
     expectedPredecessorCreatedAt: overrideExpectedPredecessorCreatedAt,
     queuedMessageOrigin: overrideQueuedMessageOrigin,
+    ...(sendUnchecked === true && { sendUnchecked }),
+    ...(editOf != null && { editOf }),
   };
 
   return {
@@ -477,6 +487,6 @@ export function buildTurn({
     isEditOrContinue,
     newChatPath,
     fileEffects,
-    startsSubmitting: endpoint != null && !isAssistantsEndpoint(endpoint),
+    startsSubmitting: endpoint != null,
   };
 }

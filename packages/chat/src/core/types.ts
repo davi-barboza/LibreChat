@@ -9,6 +9,7 @@ import type {
   ChatEvent,
   TConversation,
   TPendingSteer,
+  ToolInputAnswer,
   CodeApprovalMode,
   TAgentQueuedTurnReceipt,
   TEnqueueAgentQueuedTurnRequest,
@@ -80,7 +81,7 @@ export type ChatStream = AsyncIterable<ChatEvent> & {
  * or reports the conflict.
  */
 export type ChatSendResult =
-  | { status: 'stream'; stream: ChatStream }
+  | { status: 'stream'; stream: ChatStream; conversationId?: string }
   | { status: 'settled'; conversationId: string; generationProtocolVersion?: number }
   | {
       status: 'replaced';
@@ -91,12 +92,24 @@ export type ChatSendResult =
       generationProtocolVersion?: number;
     };
 
+/** A generation as the server names it: what addresses it, known before its stream opens. */
+export type ChatGeneration = Pick<
+  ChatStream,
+  'streamId' | 'generationCreatedAt' | 'generationProtocolVersion'
+>;
+
 export type ChatSendRequest = ChatRequestOptions & {
   trigger: ChatTrigger;
   chatId: string;
   messageId?: string;
   payload: TPayload;
   abortSignal?: AbortSignal;
+  /**
+   * Told the generation the server started for the turn as soon as the server names it. That is
+   * before its stream opens, which can take a while and can fail: the run is there to be
+   * stopped or steered from the moment the server has taken the turn.
+   */
+  onGeneration?: (generation: ChatGeneration) => void;
 };
 
 export type ChatReconnectRequest = ChatRequestOptions & {
@@ -107,6 +120,11 @@ export type ChatReconnectRequest = ChatRequestOptions & {
   /** The {@link ChatStream.generationCreatedAt} to reattach to, so a newer run is not attached instead. */
   generationCreatedAt?: number;
   abortSignal?: AbortSignal;
+  /**
+   * Told the generation found running, before its stream opens: one the server says is running
+   * is there to be stopped, steered and looked for again even when its stream cannot be had.
+   */
+  onGeneration?: (generation: ChatGeneration) => void;
 };
 
 export type ChatAbortRequest = {
@@ -115,11 +133,6 @@ export type ChatAbortRequest = {
   /** The {@link ChatStream.generationCreatedAt} of the run to stop; a newer run is left running. */
   generationCreatedAt?: number;
   endpoint: string;
-  /**
-   * `conversationId:responseMessageId` of a run with no resumable stream (Assistants), which the
-   * endpoint's own abort route addresses instead of a stream id.
-   */
-  abortKey?: string;
 };
 
 /** What the server did with a stop request for a resumable generation. */
@@ -140,18 +153,7 @@ export type ChatStreamAbortResult = {
   error?: string;
 };
 
-/**
- * An Assistants stop, addressed by `abortKey`. That stream ends without a final event of its own,
- * so the stop's response carries the terminal conversation and messages; `null` when there was no
- * run left to stop.
- */
-export type ChatRunAbortResult = {
-  final: true;
-  conversation: Partial<TConversation>;
-  runMessages: TMessage[];
-} | null;
-
-export type ChatAbortResult = ChatStreamAbortResult | ChatRunAbortResult;
+export type ChatAbortResult = ChatStreamAbortResult;
 
 /** Text folded into the running generation at its next injection boundary. */
 export type ChatSteerRequest = {
@@ -169,6 +171,8 @@ export type ChatSteerRequest = {
   /** This pane adopts a durable queued turn (`promotedSteers` on FINAL) in place of
    *  the chip if the run ends without applying the steer. */
   promoteLeftover?: boolean;
+  /** Its writer sends it although a plugin could not check it. */
+  sendUnchecked?: boolean;
   /** Sent with `promoteLeftover`: the mode a promoted turn must start under. */
   codeApprovalMode?: CodeApprovalMode;
 };
@@ -209,6 +213,7 @@ export type ChatArmSteerResult = {
 
 /** The server's view of a conversation's generation, read before reattaching. */
 export type ChatStreamStatus = {
+  terminalOutcome?: Agents.TerminalOutcome;
   generationProtocolVersion?: number;
   active: boolean;
   streamId?: string;
@@ -241,10 +246,11 @@ export type ChatResumeSelection = {
   isTemporary?: boolean;
 };
 
-/** Answers a paused generation: tool approval decisions, or an ask-user reply. */
+/** Answers a paused generation: tool approval decisions, an ask-user reply, or tool answers. */
 export type ChatResumeRequest = ChatResumeSelection & { actionId: string } & (
     | { decisions: Agents.ToolApprovalResolution[] }
     | { answer?: string; answers?: Record<string, string> }
+    | { inputs: Readonly<Record<string, ToolInputAnswer>> }
   );
 
 /** The continuation streams over the stream already attached. */
@@ -281,7 +287,7 @@ export interface ChatTransport {
   reconnectToStream(request: ChatReconnectRequest): Promise<ChatStream | null>;
   /**
    * Stops the running generation; its stream then reports the abort, unless the result says it
-   * settled first. A request with `abortKey` resolves to a {@link ChatRunAbortResult}.
+   * settled first.
    */
   abort(request: ChatAbortRequest): Promise<ChatAbortResult>;
   /**

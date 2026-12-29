@@ -1,7 +1,10 @@
 const fs = require('fs');
+const { cleanMongoUri } = require('@librechat/data-schemas');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { sendRegistration } = require('./registration');
+const { prepareAuthIndexes } = require('./indexes');
 
 const rootPath = path.resolve(__dirname, '../..');
 const baseURL = process.env.E2E_BASE_URL || 'http://localhost:3080';
@@ -105,7 +108,7 @@ function getBaseEnv() {
     NODE_ENV: 'CI',
     HOST: process.env.E2E_HOST || host,
     PORT: process.env.E2E_PORT || port,
-    MONGO_URI: process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/LibreChat-e2e',
+    MONGO_URI: cleanMongoUri(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/LibreChat-e2e'),
     DOMAIN_CLIENT: process.env.E2E_DOMAIN_CLIENT || baseURL,
     DOMAIN_SERVER: process.env.E2E_DOMAIN_SERVER || baseURL,
     E2E_RUNTIME_ENV_PATH:
@@ -291,13 +294,13 @@ async function stopProcess(child) {
   });
 }
 
-async function register(page, user, timeout) {
+async function register(page, user, landing, timeout) {
   await page.getByRole('link', { name: 'Sign up' }).click({ timeout });
   await page.getByLabel('Full name').fill(user.name);
   await page.getByLabel('Email').fill(user.email);
   await page.getByTestId('password').fill(user.password);
   await page.getByTestId('confirm_password').fill(user.password);
-  await page.getByLabel('Submit registration').click();
+  await sendRegistration(page, timeout, landing);
 }
 
 async function login(page, user) {
@@ -315,20 +318,18 @@ async function writeStorageState(env, storagePath) {
   const browser = await chromium.launch({ headless: true });
 
   try {
-    const page = await browser.newPage();
+    /** Pinned like the test fixtures; the host locale would translate the English locators. */
+    const page = await browser.newPage({ locale: 'en-US' });
     await page.context().addInitScript(() => {
       localStorage.setItem('navVisible', 'true');
     });
 
     await page.goto(baseURL, { timeout });
-    try {
-      await register(page, user, timeout);
-      await page.waitForURL(conversationURL, { timeout });
-    } catch {
-      await page.goto(loginURL, { timeout });
-      await login(page, user);
-      await page.waitForURL(conversationURL, { timeout });
-    }
+    await register(page, user, conversationURL, timeout);
+    /** Registering opens no session, so the state to save comes from signing in. */
+    await page.goto(loginURL, { timeout });
+    await login(page, user);
+    await page.waitForURL(conversationURL, { timeout });
 
     fs.mkdirSync(path.dirname(storagePath), { recursive: true });
     await page.context().storageState({ path: storagePath });
@@ -405,6 +406,9 @@ async function main() {
       if (!(await waitForURL(baseURL, 120000))) {
         throw new Error(`LibreChat server did not become ready at ${baseURL}`);
       }
+      /** The server recorded which database it opened, a memory one included. */
+      const { MONGO_URI } = JSON.parse(fs.readFileSync(env.E2E_RUNTIME_ENV_PATH, 'utf8'));
+      await prepareAuthIndexes(MONGO_URI);
     }
 
     await writeStorageState(env, options.storage);

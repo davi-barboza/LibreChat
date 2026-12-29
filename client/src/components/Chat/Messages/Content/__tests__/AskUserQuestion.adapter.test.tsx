@@ -1,5 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ChatContext } from '~/Providers/ChatContext';
 import AskUserQuestions from '../AskUserQuestions';
 import ApprovalProvider from '../ApprovalContext';
@@ -11,6 +12,7 @@ jest.mock('~/data-provider', () => ({
   useCachedMessages: () => ({ data: null }),
   useSubmitToolApprovalMutation: () => ({ mutate: jest.fn() }),
   useSubmitAskAnswerMutation: () => ({ mutate: mockMutate }),
+  useSubmitToolInputsMutation: () => ({ mutate: jest.fn() }),
 }));
 
 const conversation = {
@@ -18,6 +20,11 @@ const conversation = {
   getMessages: () => [],
   setMessages: jest.fn(),
 };
+
+function QueryWrapper({ children }: { children: React.ReactNode }) {
+  const [client] = React.useState(() => new QueryClient());
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
 
 function renderQuestion() {
   return render(
@@ -32,6 +39,7 @@ function renderQuestion() {
         />
       </ApprovalProvider>
     </ChatContext.Provider>,
+    { wrapper: QueryWrapper },
   );
 }
 
@@ -89,6 +97,7 @@ describe('ask card adapters', () => {
           />
         </ApprovalProvider>
       </ChatContext.Provider>,
+      { wrapper: QueryWrapper },
     );
 
     fireEvent.click(screen.getByRole('button', { name: /Yes/ }));

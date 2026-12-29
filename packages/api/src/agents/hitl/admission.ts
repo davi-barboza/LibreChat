@@ -1,3 +1,4 @@
+import { logger } from '@librechat/data-schemas';
 import {
   Constants,
   isActionTool,
@@ -30,6 +31,7 @@ import { ASK_USER_QUESTION_TOOL_NAME } from './askUserQuestionTool';
 import { aliasMCPToolOptions } from '~/tools/classification';
 import { resolvedToolApprovalHooksCanMatch } from './hooks';
 import { buildEffectiveToolApprovalPolicy } from './allow';
+import { getMCPSignInRunner } from '~/mcp/signin';
 
 interface ApprovalToolReference {
   readonly name?: string;
@@ -157,6 +159,8 @@ export interface ToolApprovalAdmissionInput {
   readonly resolvedProgrammaticHooks?: readonly ResolvedToolApprovalHook[];
   readonly pluginHookSource?: PluginHookSource;
   readonly askUserQuestionAdminDisabled?: boolean;
+  /** A tool of the run may ask the person something (`mayToolsAsk`). */
+  readonly toolsAsk?: boolean;
   /** Tools the conversation remembers; folded in exactly as `createRun` folds them. */
   readonly toolApprovalAllows?: readonly string[];
 }
@@ -375,7 +379,9 @@ export function canAgentGraphPause({
   pluginHookSource,
   askUserQuestionAdminDisabled = false,
   toolApprovalAllows,
+  toolsAsk = false,
 }: ToolApprovalAdmissionInput): boolean {
+  if (toolsAsk) return true;
   const asksUserQuestion =
     !askUserQuestionAdminDisabled &&
     !isToolDeniedByApprovalPolicy(policy, ASK_USER_QUESTION_TOOL_NAME) &&
@@ -416,6 +422,16 @@ export function canAgentGraphPause({
     for (const name of surface.toolRegistry?.keys() ?? []) reachable.add(name);
     for (const definition of surface.toolDefinitions ?? []) {
       if (definition.name) reachable.add(definition.name);
+    }
+    /** A sign-in tool never asks for approval, but the tools it can add to this run may. */
+    for (const definition of surface.toolDefinitions ?? []) {
+      const signIn = getMCPSignInRunner(definition);
+      if (!signIn || !definition.name) continue;
+      reachable.delete(definition.name);
+      for (const tool of signIn.reachable) {
+        consume(tool);
+        reachable.add(tool);
+      }
     }
     // A closed empty surface cannot review a tool, regardless of unrelated persisted options.
     const sourceOptions =
@@ -458,7 +474,7 @@ export function canAgentGraphPause({
     if (isToolBlockedByApprovalPolicy(effectivePolicy, toolName)) return false;
     if (reviewGatedTools.has(toolName)) return true;
     const matcherNames = [toolName, ...(aliasesByToolName.get(toolName) ?? [])];
-    const pluginHookCanAsk = pluginHookSource?.hasToolApprovalHooks?.([toolName]) === true;
+    const pluginHookCanAsk = pluginHookSource?.hasToolApprovalHooks?.(matcherNames) === true;
     return Array.from(agentIds).some((agentId) => {
       const requestHookCanAsk = resolvedToolApprovalHooksCanMatch(
         resolvedProgrammaticHooks,
@@ -585,6 +601,69 @@ export function canAgentGraphPause({
 }
 
 /**
+ * What keeps a run that could pause from pausing here. `shared_store` and
+ * `durable_checkpointer`: what the deployment lacks to hold a pause for a schedule's run or an
+ * event subscription's. `unattended`: the turn is on no run's record, as the one that reports
+ * a subscription run's background work is, so nothing would hold its pause.
+ */
+export type ScheduledPauseGap = 'shared_store' | 'durable_checkpointer' | 'unattended';
+
+/** Whether a run keeps its pause and resume wiring, and whether its checkpoints may be pruned. */
+export interface ScheduledPause {
+  /** Passed to `createRun` as `hitlCapable`. */
+  capable: boolean;
+  /**
+   * Checkpoint cleanup may run. It follows the checkpointer, not the wiring: with none there
+   * is nothing to prune and the prune would fail, while a run started without a shared store
+   * still clears what an earlier attempt may have left.
+   */
+  prunes: boolean;
+  /** Passed to `createRun` as `pauseGap`: only a run that names its gap starts on an attached machine. */
+  missing?: ScheduledPauseGap;
+}
+
+async function pauseGap(
+  sharedStore: boolean,
+  getCheckpointer: () => Promise<unknown>,
+): Promise<ScheduledPauseGap | undefined> {
+  if (!sharedStore) return 'shared_store';
+  if ((await getCheckpointer()) == null) return 'durable_checkpointer';
+}
+
+/**
+ * Whether a run keeps its pause and resume wiring.
+ *
+ * A scheduled run that pauses waits for its owner on another day and, often, another replica:
+ * that takes a shared generation store and a durable checkpointer. Where either is missing
+ * the run still starts, as a caller with no resume path does. Its ask-user tool is left out,
+ * and a tool whose policy asks is refused for that call, so nothing runs unapproved and
+ * nothing waits for an answer that could never be delivered. Any other run keeps its wiring.
+ */
+export async function resolveScheduledPause({
+  scheduled,
+  canPause,
+  sharedStore,
+  getCheckpointer,
+  conversationId,
+}: {
+  scheduled: boolean;
+  canPause: boolean;
+  sharedStore: boolean;
+  getCheckpointer: () => Promise<unknown>;
+  /** Names the run in the warning an operator reads. */
+  conversationId?: string;
+}): Promise<ScheduledPause> {
+  if (!scheduled || !canPause) return { capable: true, prunes: true };
+  const missing = await pauseGap(sharedStore, getCheckpointer);
+  if (!missing) return { capable: true, prunes: true };
+  logger.warn(
+    `[resolveScheduledPause] Scheduled run ${conversationId ?? 'unknown'} cannot pause here ` +
+      `(${missing}): it runs without the ask-user tool, and a tool that needs approval is refused.`,
+  );
+  return { capable: false, prunes: missing !== 'durable_checkpointer', missing };
+}
+
+/**
  * Whether `createRun` attaches a checkpointer for this initialization.
  * Cleanup follows attachment, not current pause capability: a retry must not
  * restore remnants written before a policy or request-hook change.
@@ -593,11 +672,13 @@ export function agentRunUsesCheckpointer({
   policy,
   agents,
   askUserQuestionAdminDisabled = false,
+  toolsAsk = false,
 }: Pick<
   ToolApprovalAdmissionInput,
-  'policy' | 'agents' | 'askUserQuestionAdminDisabled'
+  'policy' | 'agents' | 'askUserQuestionAdminDisabled' | 'toolsAsk'
 >): boolean {
   return (
+    toolsAsk ||
     isHITLEnabled(policy) ||
     (!askUserQuestionAdminDisabled &&
       agents.some((agent) => agent != null && agentHasTool(agent, ASK_USER_QUESTION_TOOL_NAME)))

@@ -1,23 +1,29 @@
+import { Providers } from '@librechat/agents';
 import {
   FileSources,
   VisionModes,
   ImageDetail,
   ContentTypes,
   EModelEndpoint,
-  mergeFileConfig,
-  getEndpointFileConfig,
 } from 'librechat-data-provider';
 import type { IMongoFile } from '@librechat/data-schemas';
 import type { Agents } from 'librechat-data-provider';
 import type { AxiosInstance } from 'axios';
-import type { ServerRequest, StrategyFunctions } from '~/types';
-import type { MissingAttachmentHandler } from './utils';
+import type { MissingAttachmentHandler, SentAttachmentHandler } from './utils';
+import type { RequestBody, StrategyFunctions } from '~/types';
+import type { TurnCaller } from '~/agents/scope';
+import {
+  getFileStream,
+  AttachmentSizeError,
+  skipMissingAttachment,
+  getConfiguredFileSizeLimit,
+} from './utils';
 import {
   getOutboundTimeoutMs,
   outboundRequestBudget,
   configuredRequestBudget,
 } from '~/utils/timeouts';
-import { getFileStream, skipMissingAttachment } from './utils';
+import { usesVertexAI } from '~/endpoints/anthropic/vertex';
 import { validateImage } from '~/files/validation';
 import { sniffImageMimeType } from '~/files/mime';
 import { runGuardedEncode } from './memoryGuard';
@@ -42,7 +48,7 @@ type ImageEntry = [ImageEncodingFile, string | null];
 
 interface ImageStrategy extends StrategyFunctions {
   prepareImagePayload?: (
-    req: ServerRequest,
+    req: ImageCaller,
     file: ImageEncodingFile,
   ) => Promise<[ImageEncodingFile, string]>;
 }
@@ -81,6 +87,8 @@ const blobStorageSources = new Set<string>([
   FileSources.cloudfront,
 ]);
 
+/** The body may choose the detail an image is sent with. */
+export type ImageCaller = TurnCaller & { body: Pick<RequestBody, 'imageDetail'> };
 export class AttachmentStorageError extends Error {
   readonly code = 'ATTACHMENT_STORAGE_ERROR';
 
@@ -92,19 +100,22 @@ export class AttachmentStorageError extends Error {
 
 /** Owns source selection, guarded reads, validation and provider-specific image formatting. */
 export async function encodeAndFormatImages(
-  req: ServerRequest,
+  req: ImageCaller,
   files: ImageEncodingFile[] | null | undefined,
   params: {
     provider?: string;
     endpoint?: string;
+    agentEndpoint?: string | null;
     imageDetail?: Agents.ImageDetail;
     onMissingFile?: MissingAttachmentHandler;
+    onSentFile?: SentAttachmentHandler;
   },
   { getStrategyFunctions, httpClient }: ImageEncodingDependencies,
   mode?: string,
 ): Promise<ImageResult> {
-  const { provider, endpoint, onMissingFile } = params;
-  const effectiveEndpoint = endpoint ?? provider;
+  const { provider, onMissingFile, onSentFile } = params;
+  const endpoint = params.agentEndpoint ?? params.endpoint;
+  const effectiveEndpoint = endpoint === EModelEndpoint.agents ? provider : (endpoint ?? provider);
   const promises: Array<ImageEntry | Promise<ImageEntry>> = [];
   const encodingMethods: Record<string, ImageStrategy> = {};
   const result: ImageResult = { files: [], image_urls: [] };
@@ -187,15 +198,20 @@ export async function encodeAndFormatImages(
 
   const detail = params.imageDetail ?? req.body.imageDetail ?? ImageDetail.auto;
   const formattedImages = await Promise.all(promises);
-  let configuredFileSizeLimit: number | undefined;
-  if (req.config?.fileConfig) {
-    const fileConfig = mergeFileConfig(req.config.fileConfig);
-    const endpointConfig = getEndpointFileConfig({
-      fileConfig,
-      endpoint: effectiveEndpoint,
-    });
-    configuredFileSizeLimit = endpointConfig?.fileSizeLimit;
-  }
+  const configuredFileSizeLimit = getConfiguredFileSizeLimit(req, {
+    provider: provider as Providers,
+    endpoint: effectiveEndpoint,
+    explicit: true,
+  });
+
+  // A named gateway has no known provider limit. Google can route to Vertex AI.
+  const limitsProvider =
+    provider === Providers.VERTEXAI && effectiveEndpoint === EModelEndpoint.google
+      ? provider
+      : (effectiveEndpoint ?? '');
+  const vertex =
+    effectiveEndpoint === EModelEndpoint.anthropic &&
+    usesVertexAI(req.config?.endpoints?.[EModelEndpoint.anthropic]?.vertexConfig);
 
   for (const [file, imageContent] of formattedImages) {
     if (missingFiles.has(file)) {
@@ -225,16 +241,18 @@ export async function encodeAndFormatImages(
     if (!isURL) {
       const imageBuffer = Buffer.from(imageContent, 'base64');
       mediaType = sniffImageMimeType(imageBuffer) ?? file.type;
-      if (file.height && file.width) {
-        const validation = await validateImage(
-          imageBuffer,
-          imageBuffer.length,
-          effectiveEndpoint ?? '',
-          configuredFileSizeLimit,
-        );
-        if (!validation.isValid) {
-          throw new Error(`Image validation failed for ${file.filename}: ${validation.error}`);
-        }
+      const validation = await validateImage(
+        imageBuffer,
+        imageBuffer.length,
+        limitsProvider,
+        configuredFileSizeLimit,
+        { endpoint: effectiveEndpoint, vertex },
+      );
+      if (validation.limit != null) {
+        throw new AttachmentSizeError(file.file_id, file.filename, validation.limit);
+      }
+      if (!validation.isValid) {
+        throw new Error(`Image validation failed for ${file.filename}: ${validation.error}`);
       }
     }
 
@@ -256,6 +274,7 @@ export async function encodeAndFormatImages(
     } else {
       result.image_urls.push({ type: ContentTypes.IMAGE_URL, image_url: { url, detail } });
     }
+    onSentFile?.(fileMetadata);
   }
   return result;
 }

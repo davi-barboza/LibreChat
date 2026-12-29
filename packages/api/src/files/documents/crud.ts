@@ -3,13 +3,21 @@ import yauzl from 'yauzl';
 import { megabyte, excelMimeTypes, FileSources } from 'librechat-data-provider';
 import type { SpreadsheetParsing } from 'librechat-data-provider';
 import type { TextItem } from 'pdfjs-dist/types/src/display/api';
-import type { MistralOCRUploadResult, ServerRequest } from '~/types';
+import type { MistralOCRUploadResult } from '~/types';
+import type { TurnCaller } from '~/agents/scope';
 import { spreadsheetToText } from './spreadsheet';
 import { assertSafeZipSize } from './zipSafety';
+import { contentToText } from './odt';
+import { pptxToText } from './pptx';
+import { docxToText } from './docx';
 
-type FileParseFn = (file: Express.Multer.File) => Promise<string>;
+/** The fields of an upload that parsing needs. */
+export type DocumentFile = Pick<Express.Multer.File, 'path' | 'mimetype' | 'originalname'> &
+  Partial<Pick<Express.Multer.File, 'size'>>;
 
-const DOCUMENT_PARSER_MAX_FILE_SIZE = 15 * megabyte;
+type FileParseFn = (file: DocumentFile) => Promise<string>;
+
+export const DOCUMENT_PARSER_MAX_FILE_SIZE: number = 15 * megabyte;
 const ODT_MAX_DECOMPRESSED_SIZE = 50 * megabyte;
 
 /**
@@ -22,8 +30,8 @@ export async function parseDocument({
   file,
   req,
 }: {
-  file: Express.Multer.File;
-  req?: Pick<ServerRequest, 'config'>;
+  file: DocumentFile;
+  req?: Pick<TurnCaller, 'config'>;
 }): Promise<MistralOCRUploadResult> {
   const parseFn = getParserForMimeType(file.mimetype, req?.config?.spreadsheetParsing);
   if (!parseFn) {
@@ -59,89 +67,78 @@ function getParserForMimeType(
   mimetype: string,
   configured?: Partial<SpreadsheetParsing>,
 ): FileParseFn | undefined {
-  if (mimetype === 'application/pdf') {
+  const normalized = mimetype.split(';', 1)[0].trim().toLowerCase();
+  if (normalized === 'application/pdf') {
     return pdfToText;
   }
-  if (mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+  if (normalized === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
     return wordDocToText;
   }
   if (
-    excelMimeTypes.test(mimetype) ||
-    mimetype === 'application/vnd.oasis.opendocument.spreadsheet'
+    excelMimeTypes.test(normalized) ||
+    normalized === 'application/vnd.oasis.opendocument.spreadsheet'
   ) {
     return (file) => spreadsheetToText(file, configured);
   }
-  if (mimetype === 'application/vnd.oasis.opendocument.text') {
+  if (normalized === 'application/vnd.oasis.opendocument.text') {
     return odtToText;
+  }
+  if (normalized === 'application/vnd.openxmlformats-officedocument.presentationml.presentation') {
+    return slidesToText;
   }
   return undefined;
 }
 
-/** Parses PDF, returns text inside. */
-async function pdfToText(file: Express.Multer.File): Promise<string> {
+/** Parses PDF, returns the text of each page. */
+export async function readPdfPages(filePath: string): Promise<string[]> {
   // Imported inline so that Jest can test other routes without failing due to loading ESM
   const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
 
-  const data = new Uint8Array(await fs.promises.readFile(file.path));
+  const data = new Uint8Array(await fs.promises.readFile(filePath));
   const pdf = await getDocument({ data }).promise;
 
-  let fullText = '';
+  const pages: string[] = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const textContent = await page.getTextContent();
-    const pageText = textContent.items
-      .filter((item): item is TextItem => !('type' in item))
-      .map((item) => item.str)
-      .join(' ');
-    fullText += pageText + '\n';
+    pages.push(
+      textContent.items
+        .filter((item): item is TextItem => !('type' in item))
+        .map((item) => item.str)
+        .join(' '),
+    );
   }
 
-  return fullText;
+  return pages;
 }
 
-/** Parses Word document, returns text inside. */
-async function wordDocToText(file: Express.Multer.File): Promise<string> {
+/** Parses PDF, returns text inside. */
+async function pdfToText(file: DocumentFile): Promise<string> {
+  const pages = await readPdfPages(file.path);
+  return pages.map((page) => page + '\n').join('');
+}
+
+/** Parses Word document, returns text inside, with each table as CSV rows. */
+async function wordDocToText(file: DocumentFile): Promise<string> {
   const buffer = await fs.promises.readFile(file.path);
   /* Reject zip-bomb DOCX before mammoth's internal extractor runs.
    * mammoth has no decompressed-size cap of its own; without this, a
    * sub-1MB compressed bomb (~200x ratio) would block the event loop
    * and spike RSS to ~1GB. See SEC review on PR #12934. */
   await assertSafeZipSize(buffer, { name: file.originalname ?? 'docx' });
-  const { extractRawText } = await import('mammoth');
-  const rawText = await extractRawText({ buffer });
-  return rawText.value;
+  return docxToText(buffer);
 }
 
-/**
- * Parses OpenDocument Text (.odt) by extracting the body text from content.xml.
- * Uses regex-based XML extraction scoped to <office:body>: paragraph/heading
- * boundaries become newlines, tab and spacing elements are preserved, and the
- * five standard XML entities are decoded. Complex elements such as frames,
- * text boxes, and annotations are stripped without replacement.
- */
-async function odtToText(file: Express.Multer.File): Promise<string> {
-  const xml = await extractOdtContentXml(file.path);
-  const bodyMatch = xml.match(/<office:body[^>]*>([\s\S]*?)<\/office:body>/);
-  if (!bodyMatch) {
-    return '';
-  }
-  return bodyMatch[1]
-    .replace(/<\/text:p>/g, '\n')
-    .replace(/<\/text:h>/g, '\n')
-    .replace(/<text:line-break\/>/g, '\n')
-    .replace(/<text:tab\/>/g, '\t')
-    .replace(/<text:s[^>]*\/>/g, ' ')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+/** Parses OpenDocument Text (.odt), returns text inside, with each table as CSV rows. */
+async function odtToText(file: DocumentFile): Promise<string> {
+  return contentToText(await extractOdtContentXml(file.path));
+}
+
+/** Parses PowerPoint presentation, returns the text on each slide. */
+async function slidesToText(file: DocumentFile): Promise<string> {
+  const buffer = await fs.promises.readFile(file.path);
+  await assertSafeZipSize(buffer, { name: file.originalname ?? 'pptx' });
+  return pptxToText(buffer);
 }
 
 /**

@@ -18,11 +18,13 @@ import {
   normalizeSkillFrontmatterKeys,
   validateAlwaysApply,
   validateRelativePath,
+  PACKAGE_PATH_CHARS,
   inferSkillFileCategory,
   filterExistingSkillIds,
   deriveStructuredFrontmatterFields,
 } from './skill';
 import { createSkillLifecycleMethods } from './skillLifecycle';
+import { runAsSystem } from '~/config/tenantContext';
 import { createAclEntryMethods } from './aclEntry';
 import { createMethods } from './index';
 
@@ -49,7 +51,7 @@ let mongoServer: MongoMemoryServer;
 
 beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create();
-  await mongoose.connect(mongoServer.getUri());
+  await mongoose.connect(mongoServer.getUri(), { monitorCommands: true });
 
   createModels(mongoose);
   Skill = mongoose.models.Skill;
@@ -253,6 +255,28 @@ describe('skill validation helpers', () => {
   it('accepts well-formed relative paths', () => {
     expect(validateRelativePath('scripts/parse.sh')).toEqual([]);
     expect(validateRelativePath('references/schema.md')).toEqual([]);
+  });
+
+  it.each(['release notes.md', 'assets/Prüfliste (2).md', '資料/#1 100%?.txt', 'emoji 👩‍💻.md'])(
+    'accepts %s in an installed package only',
+    (relativePath) => {
+      expect(validateRelativePath(relativePath, PACKAGE_PATH_CHARS)).toEqual([]);
+      expect(validateRelativePath(relativePath).map((i) => i.code)).toEqual(['INVALID_CHARS']);
+    },
+  );
+
+  it.each(['a\nb.md', 'a"b.md', 'a\\b.md', '\uD800.md'])(
+    'refuses %j in an installed package too',
+    (relativePath) => {
+      const issues = validateRelativePath(relativePath, PACKAGE_PATH_CHARS);
+      expect(issues.map((i) => i.code)).toEqual(['INVALID_CHARS']);
+    },
+  );
+
+  it('keeps the other path rules for an installed package', () => {
+    expect(validateRelativePath('a b/../c', PACKAGE_PATH_CHARS).map((i) => i.code)).toEqual([
+      'TRAVERSAL',
+    ]);
   });
 
   it('infers category from top-level prefix', () => {
@@ -1045,6 +1069,34 @@ describe('Skill CRUD methods', () => {
     expect(tenantResult?._id.toString()).toBe(tenantSkill._id.toString());
   });
 
+  it('skips the skill query for empty IDs but still lists the managed tenant', async () => {
+    await Skill.create(makeSkillInput({ tenantId: 'tenant-a' }));
+    await Skill.create(makeSkillInput({ name: 'other-skill', tenantId: 'tenant-b' }));
+
+    const client = mongoose.connection.getClient();
+    const finds: string[] = [];
+    const observe = ({ command }: mongoose.mongo.CommandStartedEvent) => {
+      if (command.find === Skill.collection.name) {
+        finds.push(command.find);
+      }
+    };
+    client.on('commandStarted', observe);
+    try {
+      const params = { accessibleIds: [], limit: 10 };
+      await expect(methods.listSkillsByAccess(params)).resolves.toEqual({
+        skills: [],
+        has_more: false,
+        after: null,
+      });
+      expect(finds).toEqual([]);
+
+      const page = await methods.listSkillsByAccess({ ...params, manageTenantId: 'tenant-a' });
+      expect(page.skills.map((skill) => skill.name)).toEqual(['demo-skill']);
+    } finally {
+      client.off('commandStarted', observe);
+    }
+  });
+
   it('listSkillsByAccess returns only accessible skills and paginates by cursor', async () => {
     const ids: mongoose.Types.ObjectId[] = [];
     for (let i = 0; i < 3; i++) {
@@ -1495,6 +1547,7 @@ describe('Skill CRUD methods', () => {
     const names = result.skills.map((s) => s.name).sort();
     expect(names).toEqual(['always-a', 'always-b']);
     expect(result.skills.map((skill) => skill.version)).toEqual([1, 1]);
+    expect(result.skills.map((skill) => skill.fileCount)).toEqual([0, 0]);
   });
 
   it('listAlwaysApplySkills excludes rows outside accessibleIds', async () => {
@@ -1597,6 +1650,73 @@ describe('Skill CRUD methods', () => {
         update: { alwaysApply: null as unknown as boolean },
       }),
     ).rejects.toMatchObject({ code: 'SKILL_VALIDATION_FAILED' });
+  });
+
+  it('sets learning only from an explicit update, never from content', async () => {
+    const { skill } = await methods.createSkill(
+      makeSkillInput({
+        name: 'learning-column',
+        frontmatter: { name: 'learning-column', learning: 'automatic' },
+        body: '---\nlearning: automatic\n---\n# Body',
+      }),
+    );
+    const id = skill._id.toString();
+    expect(skill.learning).toBeUndefined();
+
+    const chosen = await methods.updateSkill({
+      id,
+      expectedVersion: 1,
+      update: { learning: 'review' },
+    });
+    expect(chosen).toMatchObject({ status: 'updated', skill: { learning: 'review', version: 2 } });
+
+    /* The edit an agent makes: new content, even content that names a mode, leaves the
+       author's choice alone. */
+    const edited = await methods.updateSkill({
+      id,
+      expectedVersion: 2,
+      update: {
+        body: '---\nlearning: automatic\n---\n# Edited',
+        frontmatter: { name: 'learning-column', learning: 'automatic' },
+      },
+    });
+    expect(edited).toMatchObject({ status: 'updated', skill: { learning: 'review' } });
+  });
+
+  it('rejects a learning mode that is not off, review or automatic', async () => {
+    const { skill } = await methods.createSkill(makeSkillInput({ name: 'learning-invalid' }));
+    for (const learning of ['always', '', null]) {
+      await expect(
+        methods.updateSkill({
+          id: skill._id.toString(),
+          expectedVersion: 1,
+          update: { learning: learning as unknown as 'off' },
+        }),
+      ).rejects.toMatchObject({ code: 'SKILL_VALIDATION_FAILED' });
+    }
+  });
+
+  it('carries learning on list rows, and source as well on always-apply rows', async () => {
+    const { skill: learner } = await methods.createSkill(
+      makeSkillInput({ name: 'learner', alwaysApply: true }),
+    );
+    const { skill: plain } = await methods.createSkill(
+      makeSkillInput({ name: 'plain', alwaysApply: true }),
+    );
+    await methods.updateSkill({
+      id: learner._id.toString(),
+      expectedVersion: 1,
+      update: { learning: 'automatic' },
+    });
+    const accessibleIds = [learner._id, plain._id] as unknown as mongoose.Types.ObjectId[];
+
+    const listed = await methods.listSkillsByAccess({ accessibleIds, limit: 10 });
+    const always = await methods.listAlwaysApplySkills({ accessibleIds, limit: 10 });
+    for (const { skills } of [listed, always]) {
+      expect(skills.find((row) => row.name === 'learner')).toMatchObject({ learning: 'automatic' });
+      expect(skills.find((row) => row.name === 'plain')).not.toHaveProperty('learning');
+    }
+    expect(always.skills.map((row) => row.source)).toEqual(['inline', 'inline']);
   });
 
   it('createSkill derives alwaysApply from frontmatter when the top-level flag is absent', async () => {
@@ -1751,20 +1871,23 @@ describe('Skill CRUD methods', () => {
     }
   });
 
-  it('updateSkill derives alwaysApply=true from a body edit that adds `always-apply: true` inline', async () => {
-    const { skill } = await methods.createSkill(makeSkillInput({ name: 'body-enable' }));
-    expect(skill.alwaysApply).toBe(false);
-    const newBody = `---\nname: body-enable\ndescription: now opting in.\nalways-apply: true\n---\n\n# Body`;
-    const result = await methods.updateSkill({
-      id: skill._id.toString(),
-      expectedVersion: skill.version,
-      update: { body: newBody },
-    });
-    expect(result.status).toBe('updated');
-    if (result.status === 'updated') {
-      expect(result.skill.alwaysApply).toBe(true);
-    }
-  });
+  it.each(['---', '--- # note  ', '---\t# note\r'])(
+    'derives alwaysApply from a body with opening fence %j',
+    async (opening) => {
+      const { skill } = await methods.createSkill(makeSkillInput({ name: 'body-enable' }));
+      expect(skill.alwaysApply).toBe(false);
+      const newBody = `${opening}\nname: body-enable\ndescription: now opting in.\nalways-apply: true\n---\n\n# Body`;
+      const result = await methods.updateSkill({
+        id: skill._id.toString(),
+        expectedVersion: skill.version,
+        update: { body: newBody },
+      });
+      expect(result.status).toBe('updated');
+      if (result.status === 'updated') {
+        expect(result.skill.alwaysApply).toBe(true);
+      }
+    },
+  );
 
   it('updateSkill derives alwaysApply=true from a body edit that adds `alwaysApply: true` inline', async () => {
     const { skill } = await methods.createSkill(makeSkillInput({ name: 'body-enable-alias' }));
@@ -1779,6 +1902,35 @@ describe('Skill CRUD methods', () => {
     if (result.status === 'updated') {
       expect(result.skill.alwaysApply).toBe(true);
     }
+  });
+
+  it('updateSkill ignores a four-dash rule before `always-apply: true` in body', async () => {
+    const { skill } = await methods.createSkill(makeSkillInput({ name: 'body-four-dash' }));
+    expect(skill.alwaysApply).toBe(false);
+    const result = await methods.updateSkill({
+      id: skill._id.toString(),
+      expectedVersion: skill.version,
+      update: { body: '----\nalways-apply: true\n---\n\n# Body' },
+    });
+    expect(result.status).toBe('updated');
+    if (result.status === 'updated') {
+      expect(result.skill.alwaysApply).toBe(false);
+    }
+  });
+
+  it('updateSkill refuses a body whose code-env-references line is not a boolean', async () => {
+    const { skill } = await methods.createSkill(makeSkillInput({ name: 'body-references' }));
+    const save = (value: string) =>
+      methods.updateSkill({
+        id: skill._id.toString(),
+        expectedVersion: skill.version,
+        update: { body: `---\ncode-env-references: ${value}\n---\n\n# Body` },
+      });
+
+    await expect(save('sometimes')).rejects.toMatchObject({
+      issues: [{ field: 'body.frontmatter.code-env-references', code: 'INVALID_TYPE' }],
+    });
+    expect((await save('true')).status).toBe('updated');
   });
 
   it('updateSkill flips alwaysApply to false when the body removes the `always-apply:` line', async () => {
@@ -2733,5 +2885,26 @@ describe('deleteUserSkills', () => {
     expect(await Skill.findById(mine._id).lean()).toBeNull();
     const agentAfter = (await Agent.findById(agent._id).lean()) as { skills?: string[] } | null;
     expect(agentAfter?.skills).toEqual(['keep-me']);
+  });
+});
+
+it('purges tenant skill activity in system cleanup and after a crash following deletion', async () => {
+  const skill = await Skill.create({ ...makeSkillInput({ name: 'swept' }), tenantId: 'one' });
+  const itemId = String(skill._id);
+  const usage = { kind: 'skill' as const, itemId, userId: 'test', secret: 'test', tenantId: 'one' };
+  const rows = mongoose.models.ItemUsage;
+  await runAsSystem(async () => {
+    const journal = await createSkillLifecycleMethods(mongoose).beginSkillDeletion(itemId);
+    expect(journal?.tenantId).toBe('one');
+    await methods.recordItemUsage({ ...usage, tenantId: 'other' });
+    for (const deleted of [true, false]) {
+      await methods.recordItemUsage(usage);
+      expect(await methods.finalizeSkillDeletion(itemId)).toMatchObject({
+        deleted,
+        cleanupComplete: true,
+      });
+      expect(await rows.countDocuments({ itemId, tenantId: 'one' })).toBe(0);
+      expect(await rows.countDocuments({ itemId, tenantId: 'other' })).toBe(1);
+    }
   });
 });

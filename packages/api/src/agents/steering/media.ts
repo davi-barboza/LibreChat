@@ -1,32 +1,34 @@
 import { logger } from '@librechat/data-schemas';
 import { formatMessage } from '@librechat/agents';
 import { ContentTypes } from 'librechat-data-provider';
-import type { TFile, TurnFileConsumers } from 'librechat-data-provider';
-import type { IMongoFile } from '@librechat/data-schemas';
+import type { PluginNote, TFile, TurnFileConsumers } from 'librechat-data-provider';
+import type { FileRecord } from '@librechat/data-schemas';
 import type { SteerQueueItem } from '~/stream/interfaces/IJobStore';
 import type { SteerFileFetcher } from './request';
 import type { SteerMediaResult } from './runtime';
 import type { SteerRequestUser } from './refs';
 import { toSteerFileRef, collectFileIds, buildOwnerFilter } from './refs';
 import { isAttachmentObjectNotFoundError } from '~/files/encode/utils';
-import { getReferencedQuotes, mergeQuotedText } from '~/utils';
 import { sanitizeFileForTransmit } from '../../utils/message';
+import { filterPluginNotes } from '../hooks/submission';
 import { prependFileContext } from '../client';
+import { getReferencedQuotes } from '~/utils';
+import { mergeSteerModelText } from './text';
 
 /** The BaseClient encode surface the steer media pipeline reuses. */
 export interface SteerMediaClient {
   /** The turn's view of stored records, which every check and encode below must share. */
-  resolveTurnAttachments(files: IMongoFile[], consumers?: TurnFileConsumers): IMongoFile[];
+  resolveTurnAttachments(files: FileRecord[], consumers?: TurnFileConsumers): FileRecord[];
   addFileContextToMessage(
     message: Record<string, unknown>,
-    files: IMongoFile[],
+    files: FileRecord[],
     consumers?: TurnFileConsumers,
   ): Promise<void>;
   processAttachments(
     message: Record<string, unknown>,
-    files: IMongoFile[],
+    files: FileRecord[],
     consumers?: TurnFileConsumers,
-  ): Promise<IMongoFile[] | undefined>;
+  ): Promise<FileRecord[] | undefined>;
 }
 
 interface PseudoMessage {
@@ -44,6 +46,7 @@ interface SteerPart {
   steerId?: string;
   files?: Partial<TFile>[];
   quotes?: string[];
+  pluginContext?: PluginNote[];
   media?: Array<Record<string, unknown>>;
   [key: string]: unknown;
 }
@@ -60,14 +63,6 @@ export interface StampedSteerMedia {
   steerText: string;
 }
 
-/** The model-bound body for a steer: quoted excerpts prepended as Markdown
- *  blockquotes, exactly like `prependQuotes` does for regular user turns. The
- *  persisted part keeps `steer`/`quotes` separate; only this boundary merges. */
-function mergeSteerModelText(text: string, quotes?: string[] | null): string {
-  const normalized = getReferencedQuotes(quotes);
-  return normalized != null ? mergeQuotedText(text, normalized) : text;
-}
-
 /**
  * Encodes authorized file docs for one steer and assembles the multimodal
  * content array, reusing the exact pipeline regular user turns go through:
@@ -80,6 +75,7 @@ function mergeSteerModelText(text: string, quotes?: string[] | null): string {
 async function encodeSteerContent({
   client,
   text,
+  notes,
   quotes,
   steerId,
   fileDocs,
@@ -87,12 +83,13 @@ async function encodeSteerContent({
 }: {
   client: SteerMediaClient;
   text: string;
+  notes?: readonly PluginNote[];
   quotes?: string[] | null;
   steerId: string;
-  fileDocs: IMongoFile[];
+  fileDocs: FileRecord[];
   fileConsumers?: TurnFileConsumers;
 }): Promise<SteerMediaResult> {
-  const modelText = mergeSteerModelText(text, quotes);
+  const modelText = mergeSteerModelText(text, quotes, notes);
   const pseudo: PseudoMessage = { messageId: `steer:${steerId}` };
   await client.addFileContextToMessage(pseudo, fileDocs, fileConsumers);
   const validated = await client.processAttachments(pseudo, fileDocs, fileConsumers);
@@ -138,7 +135,7 @@ export async function buildSteerMedia({
   user: SteerRequestUser | undefined;
   item: SteerQueueItem;
   getFiles: SteerFileFetcher;
-  assertFilesAllowed?: (files: IMongoFile[]) => void;
+  assertFilesAllowed?: (files: FileRecord[]) => void;
 }): Promise<SteerMediaResult | undefined> {
   const ids = collectFileIds(item.files);
   const filter = buildOwnerFilter(ids, user);
@@ -155,7 +152,7 @@ export async function buildSteerMedia({
    * it can access them; use the opted-in text fallback until a new turn provisions them. */
   const fileConsumers: TurnFileConsumers = { executeCode: false, fileSearch: false };
   const fileDocs = client.resolveTurnAttachments(
-    ids.map((id) => docsById.get(id)).filter((doc): doc is IMongoFile => doc != null),
+    ids.map((id) => docsById.get(id)).filter((doc): doc is FileRecord => doc != null),
     fileConsumers,
   );
   assertFilesAllowed?.(fileDocs);
@@ -163,6 +160,7 @@ export async function buildSteerMedia({
     client,
     text: item.text,
     quotes: item.quotes,
+    notes: item.pluginContext,
     steerId: item.steerId,
     fileDocs,
     fileConsumers,
@@ -174,6 +172,7 @@ export interface SteerStampTarget {
   part: SteerPart;
   index: number;
   quotes: string[] | null;
+  notes: readonly PluginNote[];
   encodeFiles: boolean;
 }
 
@@ -186,10 +185,13 @@ export type SteerStampPayload = Array<{
 
 /** One pass over the payload for everything the stamp needs. Callers check
  *  `.length` for the zero-await fast path and hand the result to
- *  `stampSteerPartMedia`, so the history is never scanned twice. */
+ *  `stampSteerPartMedia`, so the history is never scanned twice.
+ *  What plugins added comes along only with `noted`, which has the content
+ *  rules it must pass: a copy for memory goes without it. */
 export function collectSteerStampTargets(
   payload: SteerStampPayload,
   resendFiles: boolean,
+  noted?: { config: Parameters<typeof filterPluginNotes>[1] },
 ): SteerStampTarget[] {
   const targets: SteerStampTarget[] = [];
   for (let index = 0; index < payload.length; index++) {
@@ -202,9 +204,10 @@ export function collectSteerStampTargets(
         continue;
       }
       const quotes = getReferencedQuotes(part.quotes);
+      const notes = noted ? filterPluginNotes(part.pluginContext, noted.config) : [];
       const encodeFiles = resendFiles && Array.isArray(part.files) && part.files.length > 0;
-      if (encodeFiles || quotes != null) {
-        targets.push({ message, part, index, quotes, encodeFiles });
+      if (encodeFiles || quotes != null || notes.length > 0) {
+        targets.push({ message, part, index, quotes, notes, encodeFiles });
       }
     }
   }
@@ -247,7 +250,7 @@ export async function stampSteerPartMedia({
   /** Pre-collected via `collectSteerStampTargets` so the caller's zero-await
    *  probe and this stamp share one payload scan; collected here otherwise. */
   targets?: SteerStampTarget[];
-  docsById?: Map<string, IMongoFile>;
+  docsById?: Map<string, FileRecord>;
   getFiles: SteerFileFetcher;
   resendFiles?: boolean;
 }): Promise<StampedSteerMedia[]> {
@@ -274,12 +277,19 @@ export async function stampSteerPartMedia({
 
   const stamped: Array<StampedSteerMedia | null> = await Promise.all(
     stampTargets.map(
-      async ({ message, part, index, quotes, encodeFiles }): Promise<StampedSteerMedia | null> => {
+      async ({
+        message,
+        part,
+        index,
+        quotes,
+        notes,
+        encodeFiles,
+      }): Promise<StampedSteerMedia | null> => {
         const steerText = (part[ContentTypes.STEER] as string | undefined) ?? '';
         const partDocs = encodeFiles
           ? (part.files ?? [])
               .map((file) => (file?.file_id != null ? docs?.get(file.file_id) : undefined))
-              .filter((doc): doc is IMongoFile => doc != null)
+              .filter((doc): doc is FileRecord => doc != null)
           : [];
         const stampPart = (content: Array<Record<string, unknown>>, fileIds: string[]) => {
           message.content = (message.content as SteerPart[]).map((candidate) =>
@@ -297,11 +307,11 @@ export async function stampSteerPartMedia({
          *  still stamps its merged text so the excerpts replay; a files-only
          *  part falls back to plain-text replay exactly as before. */
         const stampMergedTextOnly = () => {
-          if (quotes == null) {
+          if (quotes == null && notes.length === 0) {
             return null;
           }
           return stampPart(
-            [{ type: ContentTypes.TEXT, text: mergeSteerModelText(steerText, quotes) }],
+            [{ type: ContentTypes.TEXT, text: mergeSteerModelText(steerText, quotes, notes) }],
             [],
           );
         };
@@ -313,6 +323,7 @@ export async function stampSteerPartMedia({
             client,
             text: steerText,
             quotes,
+            notes,
             steerId: part.steerId ?? 'replay',
             fileDocs: partDocs,
           });

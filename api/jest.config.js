@@ -1,7 +1,11 @@
 const { maxWorkers, workerIdleMemoryLimit } = require('../config/jest.workers.cjs');
+const swcTransformer = require.resolve('../config/jest.swc.cjs');
 
 const esModules = [
+  '@a2a-js/sdk',
+  'mongodb',
   '@librechat/agents',
+  '@librechat/code',
   'openid-client',
   'oauth4webapi',
   'jose',
@@ -11,7 +15,10 @@ const esModules = [
   '@mistralai/mistralai',
   '@modelcontextprotocol/ext-apps',
   'uuid',
+  'sse\\.js',
   'sanitize-html',
+  'css-what',
+  'parse5',
   'htmlparser2',
   'domhandler',
   'domelementtype',
@@ -21,14 +28,19 @@ const esModules = [
 ].join('|');
 
 module.exports = {
-  testEnvironment: 'node',
+  testEnvironment: require.resolve('../config/jest.environment.cjs'),
   clearMocks: true,
   roots: ['<rootDir>'],
   coverageDirectory: 'coverage',
   maxWorkers,
   workerIdleMemoryLimit,
   testTimeout: 30000, // 30 seconds timeout for all tests
-  setupFiles: ['./test/jestSetup.js', './test/__mocks__/logger.js'],
+  setupFiles: [
+    './test/jestSetup.js',
+    './test/__mocks__/logger.js',
+    require.resolve('../config/jest.setup.mongo.cjs'),
+    require.resolve('../config/jest.setup.loopback.cjs'),
+  ],
   moduleNameMapper: {
     '~/(.*)': '<rootDir>/$1',
     '~/data/auth.json': '<rootDir>/__mocks__/auth.mock.json',
@@ -36,15 +48,7 @@ module.exports = {
     '^openid-client$': '<rootDir>/test/__mocks__/openid-client.js',
   },
   transform: {
-    '\\.[cm]?[jt]sx?$': [
-      'babel-jest',
-      {
-        presets: [
-          ['@babel/preset-env', { targets: { node: 'current' } }],
-          '@babel/preset-typescript',
-        ],
-      },
-    ],
+    '\\.[cm]?[jt]sx?$': swcTransformer,
   },
-  transformIgnorePatterns: [`/node_modules/(?!(${esModules})/).*/`],
+  transformIgnorePatterns: [`/node_modules/(?!.*/node_modules/)(?!(${esModules})/).*/`],
 };

@@ -160,6 +160,8 @@ test('fake-model hook routes the history marker without changing ordinary replie
     }
   }
   const dependencies = {
+    'node:fs': require('node:fs'),
+    'node:path': path,
     sharp: () => assert.fail('no history scenario renders an image'),
     '@librechat/agents': { FakeChatModel },
     '@langchain/core/outputs': { ChatGenerationChunk: class {} },
@@ -174,6 +176,7 @@ test('fake-model hook routes the history marker without changing ordinary replie
       }),
     },
     '../fixtures/subagent-history.cjs': history,
+    '../fixtures/calculator.cjs': require('./calculator.cjs'),
   };
   const sandbox = {
     module: { exports: {} },
@@ -303,7 +306,7 @@ test('browser history worker uses an isolated endpoint with enough retained outp
   assert.ok(retainedChars > history.output('retention-budget', 0).length);
   assert.match(endpoint, /mock-retained-history/);
   const browser = await fs.readFile(
-    path.resolve(__dirname, '../specs/mock/subagent-activity.spec.ts'),
+    path.resolve(__dirname, '../specs/mock/subagents.helpers.ts'),
     'utf8',
   );
   assert.match(browser, /provider: tools\?\.length \? 'Mock Retained History'/);

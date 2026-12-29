@@ -21,10 +21,14 @@ import type { StoredKeyForm } from './encoding';
 import type { IConfig } from '~/types';
 import {
   ABSENT_CONFIG_REVISION,
+  CONFIG_WRITE_ATTEMPTS,
+  ConfigMoveRefusedError,
   ConfigRevisionConflictError,
   createConfigOperations,
   getConfigRevision,
   parseConfigRevision,
+  getPlatformSectionFingerprint,
+  verifiedPlatformSections,
   isConfigRevisionConflict,
 } from '~/app/store';
 import {
@@ -34,7 +38,12 @@ import {
   CONFIG_KEY_ENCODING_VERSION,
 } from './encoding';
 import { tenantPartitionFilter } from '~/models/plugins/tenantIsolation';
+import { createResourceLockMethods } from './resourceLock';
+import { isBaseConfigPrincipal } from '~/app/precedence';
 import { isFieldNameRejection } from '~/utils/fields';
+import { principalClauses } from '~/utils/principal';
+import { createUserGroupMethods } from './userGroup';
+import { withStoredLease } from '~/utils/lease';
 import logger from '~/config/winston';
 
 /** A config document as MongoDB returns it, before the binding decodes it. */
@@ -49,6 +58,7 @@ interface StoredConfig {
   isActive?: boolean;
   configVersion?: number | null;
   keyEncoding?: number;
+  platformSections?: Record<string, string> | Map<string, string>;
   tenantId?: string;
   createdAt?: Date;
   updatedAt?: Date;
@@ -70,6 +80,12 @@ function toRecord(document: StoredConfig): ConfigRecord {
     isActive: document.isActive === true,
     configVersion: document.configVersion ?? 0,
   };
+  record.platformSections = verifiedPlatformSections(
+    record,
+    document.platformSections instanceof Map
+      ? Object.fromEntries(document.platformSections)
+      : document.platformSections,
+  );
   if (document.tenantId != null) {
     record.tenantId = document.tenantId;
   }
@@ -226,7 +242,7 @@ export function createConfigStore(mongoose: typeof import('mongoose')): ConfigSt
     const documents = await model()
       .find({
         $and: [
-          { $or: principals.map(identityFilter) },
+          { $or: principalClauses(principals) },
           tenantPartitionFilter('configStore.listActive'),
         ],
         isActive: true,
@@ -263,7 +279,7 @@ export function createConfigStore(mongoose: typeof import('mongoose')): ConfigSt
           {
             $setOnInsert: { ...fields, _id, configVersion: 1, createdAt: now, updatedAt: now },
           },
-          { upsert: true, new: true, timestamps: false, setDefaultsOnInsert: true },
+          { upsert: true, returnDocument: 'after', timestamps: false, setDefaultsOnInsert: true },
         )
         .lean<StoredConfig>();
       if (!document) {
@@ -297,22 +313,48 @@ export function createConfigStore(mongoose: typeof import('mongoose')): ConfigSt
     draft: ConfigDraft,
     expected: ConfigRevision,
   ): Promise<ConfigRecord> {
+    const version =
+      expected === ABSENT_CONFIG_REVISION
+        ? 1
+        : (parseConfigRevision(expected)?.configVersion ?? 0) + 1;
+    const filter =
+      expected === ABSENT_CONFIG_REVISION
+        ? null
+        : revisionFilter(principal, expected, 'configStore.write');
+    if (expected !== ABSENT_CONFIG_REVISION && !filter) {
+      throw new ConfigRevisionConflictError();
+    }
+    const sections = verifiedPlatformSections(
+      { ...draft, configVersion: version },
+      draft.platformSections,
+    );
+    if (filter) {
+      const current = await read(principal);
+      const previous = current && verifiedPlatformSections(current, current.platformSections);
+      for (const section of Object.keys(previous ?? {})) {
+        if (sections[section]) continue;
+        const fingerprint = getPlatformSectionFingerprint(section, draft);
+        if (current && getPlatformSectionFingerprint(section, current) === fingerprint) {
+          sections[section] = `${version}:${fingerprint}`;
+        }
+      }
+    }
     const fields = (keys: StoredKeys): Record<string, unknown> => ({
       principalModel: draft.principalModel,
       priority: draft.priority,
       overrides: keys.overrides,
       tombstones: [...draft.tombstones],
       isActive: draft.isActive,
+      ...(Object.keys(sections).length > 0 && { platformSections: sections }),
       ...(keys.encoded ? { keyEncoding: CONFIG_KEY_ENCODING_VERSION } : {}),
     });
     if (expected === ABSENT_CONFIG_REVISION) {
       return storeKeys(draft.overrides ?? {}, (keys) => create(principal, fields(keys)));
     }
-    const filter = revisionFilter(principal, expected, 'configStore.write');
     if (!filter) {
       throw new ConfigRevisionConflictError();
     }
-    const configVersion = (parseConfigRevision(expected)?.configVersion ?? 0) + 1;
+    const configVersion = version;
     const updated = await storeKeys(draft.overrides ?? {}, (keys) =>
       model()
         .findOneAndUpdate(
@@ -320,9 +362,16 @@ export function createConfigStore(mongoose: typeof import('mongoose')): ConfigSt
           {
             $set: { ...fields(keys), configVersion },
             /** A raw write clears a marker an earlier encoded write left. */
-            ...(keys.encoded ? {} : { $unset: { keyEncoding: '' } }),
+            ...(!keys.encoded || Object.keys(sections).length === 0
+              ? {
+                  $unset: {
+                    ...(!keys.encoded && { keyEncoding: '' }),
+                    ...(Object.keys(sections).length === 0 && { platformSections: '' }),
+                  },
+                }
+              : {}),
           },
-          { new: true },
+          { returnDocument: 'after' },
         )
         .lean<StoredConfig>(),
     );
@@ -410,8 +459,133 @@ function toPrincipal(
 export function createConfigMethods(mongoose: typeof import('mongoose')) {
   const store = createConfigStore(mongoose);
   const operations = createConfigOperations(store);
+  const locks = createResourceLockMethods(mongoose);
 
   return {
+    /** Two profiles in one partition can affect the same image, even across servers. */
+    withImageConfigLock<T>(
+      tenantId: string | undefined,
+      write: (fence: () => Promise<void>) => Promise<T>,
+    ): Promise<T> {
+      return withStoredLease(locks, 'image-config:' + JSON.stringify(tenantId ?? null), write, {
+        busy: () => new ConfigRevisionConflictError(),
+        unavailable: () => {
+          throw new Error('Image configuration lock unavailable');
+        },
+        releaseFailure: () => logger.warn('Could not release image configuration lock'),
+      });
+    },
+
+    /** Distinct sets of active image profiles that apply together with this write.
+     * Only individual overrides and members of configured groups can add a layer
+     * to a role. A Base write also includes everyone covered by configured roles. */
+    async getImageConfigPeers(
+      principalType: PrincipalType,
+      principalId: string,
+    ): Promise<ConfigRecord[][]> {
+      const partition = tenantPartitionFilter('configStore.imageProfiles');
+      const clauses: object[] = [partition];
+      if (principalType === PrincipalType.USER) {
+        const principals = await createUserGroupMethods(mongoose).getUserPrincipals({
+          userId: principalId,
+        });
+        const peers = principals.filter(
+          ({ principalType: type }) => type === PrincipalType.ROLE || type === PrincipalType.GROUP,
+        );
+        if (!peers.length) return [[]];
+        clauses.push({
+          $or: principalClauses(
+            peers.map((peer) => ({
+              principalType: peer.principalType,
+              principalId: peer.principalId?.toString(),
+            })),
+          ),
+        });
+      }
+      const documents = await mongoose.models.Config.find({
+        $and: clauses,
+        isActive: true,
+        $or: [
+          { 'overrides.fileConfig.imageGeneration': { $exists: true } },
+          { tombstones: /^fileConfig(?:\.imageGeneration(?:\.|$)|$)/ },
+        ],
+      })
+        .select(
+          'principalType principalId priority isActive keyEncoding principalModel overrides.fileConfig.imageGeneration tombstones',
+        )
+        .lean<StoredConfig[]>();
+      const profiles = documents
+        .filter(
+          (doc) =>
+            !isBaseConfigPrincipal(doc) &&
+            !(doc.principalType === principalType && String(doc.principalId) === principalId),
+        )
+        .map(toRecord);
+      if (principalType === PrincipalType.USER) return [profiles];
+      if (!profiles.length) return [];
+      const base = isBaseConfigPrincipal({ principalType, principalId });
+      const byId = new Map(
+        profiles.map((profile) => [profile.principalType + '/' + profile.principalId, profile]),
+      );
+      const ids = (type: PrincipalType) =>
+        profiles.filter((p) => p.principalType === type).map((p) => p.principalId);
+      const groups = ids(PrincipalType.GROUP);
+      if (principalType === PrincipalType.GROUP) groups.push(principalId);
+      const members = new Map<string, string[]>();
+      if (groups.length) {
+        const rows = await mongoose.models.Group.find({ ...partition, _id: { $in: groups } })
+          .select('memberIds')
+          .lean<{ _id: Types.ObjectId; memberIds?: string[] }[]>();
+        for (const group of rows) {
+          for (const member of group.memberIds ?? []) {
+            const memberships = members.get(member) ?? [];
+            memberships.push(group._id.toString());
+            members.set(member, memberships);
+          }
+        }
+      }
+      const users = ids(PrincipalType.USER);
+      const keys = [...members.keys()];
+      const filter = {
+        $and: [partition],
+        ...(!base && principalType === PrincipalType.ROLE ? { role: principalId } : {}),
+        $or: [
+          { _id: { $in: [...users, ...keys.filter((key) => /^[a-f0-9]{24}$/i.test(key))] } },
+          { idOnTheSource: { $in: keys } },
+          ...(base ? [{ role: { $in: ids(PrincipalType.ROLE) } }] : []),
+        ],
+      };
+      const rows = await mongoose.models.User.find(filter)
+        .select('role idOnTheSource')
+        .lean<{ _id: Types.ObjectId; role?: string; idOnTheSource?: string }[]>()
+        .cursor();
+      // Check every role on its own, just as on a role write. The next member
+      // may have no group or individual overrides. Also cover empty profiles.
+      const standalone = base ? new Set(profiles) : undefined;
+      const sets = new Map<string, ConfigRecord[]>();
+      for await (const row of rows) {
+        const id = row._id.toString();
+        const memberships = members.get(row.idOnTheSource || id) ?? [];
+        if (principalType === PrincipalType.GROUP && !memberships.includes(principalId)) continue;
+        const applicable = [
+          'role/' + row.role,
+          'user/' + id,
+          ...memberships.map((group) => 'group/' + group),
+        ]
+          .map((key) => byId.get(key))
+          .filter((profile): profile is ConfigRecord => profile != null);
+        if (standalone) {
+          for (const profile of applicable) {
+            if (profile.principalType !== PrincipalType.ROLE) standalone.delete(profile);
+          }
+        }
+        if (principalType === PrincipalType.GROUP || applicable.length)
+          sets.set(applicable.map((p) => p._id).join(','), applicable);
+      }
+      if (standalone) for (const profile of standalone) sets.set(profile._id, [profile]);
+      return [...sets.values()];
+    },
+
     /** The documents the store lists, in merge precedence order (`compareConfigPrecedence`). */
     listAllConfigs: (
       filter?: { isActive?: boolean },
@@ -500,13 +674,31 @@ export function createConfigMethods(mongoose: typeof import('mongoose')) {
      * Removes one path, or several in one write, pruning the parents left empty. A path is a
      * dotted field path or `{ segments }`, which can name a key that contains a dot.
      */
-    unsetConfigField: (
+    unsetConfigField: async (
       principalType: PrincipalType,
       principalId: ConfigPrincipalId,
       fieldPaths: ConfigPathInputs,
       _session?: NoSession,
       options?: ConfigWriteOptions,
-    ): Promise<ConfigRecord | null> =>
+    ): Promise<ConfigRecord | null> => {
+      const unset = await operations.unsetFields(
+        toPrincipal(principalType, principalId),
+        fieldPaths,
+        options,
+      );
+      return unset?.config ?? null;
+    },
+
+    /**
+     * Like `unsetConfigField`, but also reports whether this write changed the document: one
+     * that holds none of the paths is returned as stored, unwritten.
+     */
+    unsetConfigFieldTracked: (
+      principalType: PrincipalType,
+      principalId: ConfigPrincipalId,
+      fieldPaths: ConfigPathInputs,
+      options?: ConfigWriteOptions,
+    ): Promise<ConfigWriteOutcome | null> =>
       operations.unsetFields(toPrincipal(principalType, principalId), fieldPaths, options),
 
     deleteConfig: (
@@ -560,6 +752,70 @@ export function createConfigMethods(mongoose: typeof import('mongoose')) {
       options?: ConfigWriteOptions,
     ): Promise<ConfigWriteOutcome | null> =>
       operations.setPriority(toPrincipal(principalType, principalId), priority, options),
+
+    /** Keeps the profile's identity across a journaled role rename. A retry can identify
+     * a committed move even after the process that initiated it has exited. */
+    moveRoleProfile: async (
+      principalType: PrincipalType,
+      from: string,
+      to: string,
+      options?: ConfigMoveOptions,
+    ): Promise<ConfigRecord | null> => {
+      const source = { principalType, principalId: from };
+      const target = { principalType, principalId: to };
+      if (
+        principalType !== PrincipalType.ROLE ||
+        isBaseConfigPrincipal(source) ||
+        isBaseConfigPrincipal(target)
+      ) {
+        throw new ConfigMoveRefusedError('CONFIG_PRINCIPAL_RESERVED');
+      }
+      try {
+        const model = mongoose.models.Config as Model<IConfig>;
+        const filter = {
+          ...principalFilter(source, 'moveRoleProfile'),
+          ...(options?.identity && { _id: options.identity }),
+        };
+        for (let attempt = 0; attempt < CONFIG_WRITE_ATTEMPTS; attempt += 1) {
+          const current = await model.findOne(filter).lean<StoredConfig>();
+          if (!current) return null;
+          const record = toRecord(current);
+          const version = record.configVersion + 1;
+          const sections = verifiedPlatformSections(record, record.platformSections);
+          const stamps = Object.fromEntries(
+            Object.keys(sections).map((section) => [
+              section,
+              `${version}:${getPlatformSectionFingerprint(section, record)}`,
+            ]),
+          );
+          const profile = await model
+            .findOneAndUpdate(
+              { ...filter, _id: current._id, configVersion: versionFilter(record.configVersion) },
+              {
+                $set: {
+                  principalId: to,
+                  configVersion: version,
+                  ...(Object.keys(stamps).length > 0 && { platformSections: stamps }),
+                },
+                ...(Object.keys(stamps).length === 0 && { $unset: { platformSections: '' } }),
+              },
+              { returnDocument: 'after' },
+            )
+            .lean<StoredConfig>();
+          if (profile) return toRecord(profile);
+        }
+        throw new ConfigRevisionConflictError();
+      } catch (error) {
+        if (isDuplicateKeyError(error)) {
+          throw new ConfigMoveRefusedError('CONFIG_PRINCIPAL_EXISTS');
+        }
+        if (options?.identity) {
+          const committed = await store.read(target);
+          if (committed?._id === options.identity) return committed;
+        }
+        throw error;
+      }
+    },
 
     /**
      * Moves a principal's document to another id of the same type (a role rename) and

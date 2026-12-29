@@ -1,6 +1,5 @@
 const fs = require('fs');
 const path = require('path');
-const axios = require('axios');
 const {
   deleteRagFile,
   createLocalFileDeleter,
@@ -8,10 +7,6 @@ const {
   toLocalUrlPath,
   resolveLocalFile,
   writeLocalFile,
-  assertRemoteFileURL,
-  getRemoteFileFetchMaxBytes,
-  getRemoteFileFetchTimeoutMs,
-  assertRemoteFileContentLength,
   saveLocalBuffer: saveBufferToLocalPath,
 } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
@@ -42,8 +37,8 @@ async function saveLocalBuffer({ userId, buffer, fileName, basePath = 'images' }
 /**
  * Saves a file from a given URL to a local directory. The function fetches the file using the provided URL,
  * determines the content type, and saves it to a specified local directory with the correct file extension.
- * If the specified directory does not exist, it is created. The function returns the name of the saved file
- * or null in case of an error.
+ * If the specified directory does not exist, it is created. The function returns the URL path of the saved
+ * file and its metadata, or null in case of an error.
  *
  * @param {Object} params - The parameters object.
  * @param {string} params.userId - The user's unique identifier. This is used to create a user-specific path
@@ -54,25 +49,15 @@ async function saveLocalBuffer({ userId, buffer, fileName, basePath = 'images' }
  * @param {string} [params.basePath='images'] - Optional. The base directory where the file will be saved.
  *                                              Defaults to 'images' if not specified.
  *
- * @returns {Promise<{ bytes: number, type: string, dimensions: Record<string, number>} | null>}
+ * @returns {Promise<{ filepath: string, bytes: number, type: string, dimensions: Record<string, number>} | null>}
  *          A promise that resolves to the file metadata if the file is successfully saved, or null if there is an error.
  */
-async function saveFileFromURL({ userId, URL, fileName, basePath = 'images' }) {
+async function saveFileFromURL(
+  { userId, URL, fileName, basePath = 'images' },
+  readRemoteFileBuffer,
+) {
   try {
-    const maxBytes = getRemoteFileFetchMaxBytes();
-    const response = await axios({
-      url: assertRemoteFileURL(URL),
-      responseType: 'arraybuffer',
-      timeout: getRemoteFileFetchTimeoutMs(),
-      maxContentLength: maxBytes,
-      maxBodyLength: maxBytes,
-    });
-    assertRemoteFileContentLength(response.headers, maxBytes);
-
-    const buffer = Buffer.from(response.data, 'binary');
-    if (buffer.length > maxBytes) {
-      throw new Error(`Remote file response too large: ${buffer.length} bytes`);
-    }
+    const buffer = await readRemoteFileBuffer(URL);
 
     const { bytes, type, dimensions, extension } = await getBufferMetadata(buffer);
 
@@ -89,6 +74,8 @@ async function saveFileFromURL({ userId, URL, fileName, basePath = 'images' }) {
     await writeLocalFile(outputPath, fileName, buffer);
 
     return {
+      /** The name written can differ from the one asked for, so record the written one. */
+      filepath: toLocalUrlPath(basePath, userId.toString(), fileName),
       bytes,
       type,
       dimensions,
@@ -116,7 +103,12 @@ async function getLocalFileURL({ fileName, basePath = 'images' }) {
   return toLocalUrlPath(basePath, fileName);
 }
 
-const deleteLocalFile = (req, file) => createLocalFileDeleter({ deleteRagFile, logger })(req, file);
+const deleteLocalFile = (req, file) =>
+  createLocalFileDeleter({
+    deleteRagFile,
+    hasOtherImageReference: require('~/models').hasOtherImageReference,
+    logger,
+  })(req, file);
 
 /**
  * Uploads a file to the specified upload directory.

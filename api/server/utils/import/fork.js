@@ -3,19 +3,42 @@ const {
   cloneLineage,
   saveCopiedMessage,
   createNativeCopyPreflight,
-  withoutTraceRefs,
+  createNativeFork,
+  withoutForkPrivateFields,
   isTemporaryRecord,
+  resolveSharedForkSelection,
+  createSharedForkAgentAccess,
   forkFileScope,
   getAllMessagesUpToParent,
+  splitAtTargetLevel,
+  getMessagesUpToTargetLevel,
   transferNativeCopyProvenance,
 } = require('@librechat/api');
 const { logger, tenantStorage } = require('@librechat/data-schemas');
-const { EModelEndpoint, Constants, ForkOptions } = require('librechat-data-provider');
-const { getConvo, getMessages, getSharedMessages } = require('~/models');
+const { EModelEndpoint, Constants } = require('librechat-data-provider');
+const {
+  getConvo,
+  getAgents,
+  getMessages,
+  getMessagesByCursor,
+  getRoleByName,
+  getUserPrincipals,
+  getSharedForkSnapshot,
+  findAccessibleResources,
+  hasCapabilityForPrincipals,
+} = require('~/models');
 const { createImportBatchBuilder } = require('./importBatchBuilder');
 const { getAppConfig } = require('~/server/services/Config');
-const { resolveImportDefaultEndpoint } = require('./defaults');
+const { resolveImportDefaultEndpoint, resolveImportDefaultModel } = require('./defaults');
 const BaseClient = require('~/app/clients/BaseClient');
+
+const getAllowedForkAgents = createSharedForkAgentAccess({
+  getAgents,
+  getRoleByName,
+  getUserPrincipals,
+  findAccessibleResources,
+  hasCapabilityForPrincipals,
+});
 
 /**
  * Helper function to clone messages with proper parent-child relationships and timestamps
@@ -35,14 +58,11 @@ function cloneMessagesWithTimestamps(
   const fileScope = forkFileScope(excludeFiles);
   for (const { source, messageId, parentMessageId, createdAt } of entries) {
     const clonedMessage = {
-      ...fileScope.message(withoutTraceRefs(source)),
+      ...fileScope.message(withoutForkPrivateFields(source)),
       messageId,
       parentMessageId,
       createdAt,
     };
-    delete clonedMessage.privateText;
-    delete clonedMessage.privacyRevision;
-    delete clonedMessage.privateTextTokens;
     if (detachSubagentRuntime) {
       delete clonedMessage.subagentTask;
       delete clonedMessage.subagentTranscript;
@@ -54,273 +74,17 @@ function cloneMessagesWithTimestamps(
   return idMapping;
 }
 
-/**
- *
- * @param {object} params - The parameters for the importer.
- * @param {string} params.originalConvoId - The ID of the conversation to fork.
- * @param {string} params.targetMessageId - The ID of the message to fork from.
- * @param {string} params.requestUserId - The ID of the user making the request.
- * @param {string} [params.newTitle] - Optional new title for the forked conversation uses old title if not provided
- * @param {string} [params.option=''] - Optional flag for fork option
- * @param {boolean} [params.records=false] - Optional flag for returning actual database records or resulting conversation and messages.
- * @param {boolean} [params.splitAtTarget=false] - Optional flag for splitting the messages at the target message level.
- * @param {string} [params.latestMessageId] - latestMessageId - Required if splitAtTarget is true.
- * @param {boolean} [params.excludeFiles=false] - Copy without uploads or code outputs, so a branch whose
- *   attachments keep failing can continue without any of them.
- * @param {object} [params.interfaceConfig] - Runtime interface config used to apply retention to cloned records.
- * @param {object} [params.filters] - Source-aware content filters applied before cloned records are persisted.
- * @param {object} [params.legacyPii] - Legacy messageFilter.pii applied before cloned records are persisted.
- * @param {(userId: string, interfaceConfig?: object, filters?: object, legacyPii?: object) => ImportBatchBuilder} [params.builderFactory] - Optional factory function for creating an ImportBatchBuilder instance.
- * @returns {Promise<TForkConvoResponse>} The response after forking the conversation.
- */
-async function forkConversation({
-  originalConvoId,
-  targetMessageId: targetId,
-  requestUserId,
-  newTitle,
-  option = ForkOptions.TARGET_LEVEL,
-  records = false,
-  splitAtTarget = false,
-  latestMessageId,
-  excludeFiles = false,
-  filters,
-  legacyPii,
-  builderFactory = createImportBatchBuilder,
-  interfaceConfig,
-}) {
-  try {
-    const originalConvo = await getConvo(requestUserId, originalConvoId);
-    let originalMessages = await getMessages(
-      {
-        user: requestUserId,
-        conversationId: originalConvoId,
-      },
-      '+privateTextTokens',
-    );
-
-    let targetMessageId = targetId;
-    if (splitAtTarget && !latestMessageId) {
-      throw new Error('Latest `messageId` is required for forking from target message.');
-    } else if (splitAtTarget) {
-      originalMessages = splitAtTargetLevel(originalMessages, targetId);
-      targetMessageId = latestMessageId;
-    }
-
-    const importBatchBuilder =
-      legacyPii == null
-        ? builderFactory(requestUserId, interfaceConfig, filters)
-        : builderFactory(requestUserId, interfaceConfig, filters, legacyPii);
-    importBatchBuilder.sourceIsTemporary = isTemporaryRecord(originalConvo);
-    importBatchBuilder.startConversation(originalConvo.endpoint ?? EModelEndpoint.openAI);
-
-    let messagesToClone = [];
-
-    if (option === ForkOptions.DIRECT_PATH) {
-      // Direct path only
-      messagesToClone = BaseClient.getMessagesForConversation({
-        messages: originalMessages,
-        parentMessageId: targetMessageId,
-      });
-    } else if (option === ForkOptions.INCLUDE_BRANCHES) {
-      // Direct path and siblings
-      messagesToClone = getAllMessagesUpToParent(originalMessages, targetMessageId);
-    } else if (option === ForkOptions.TARGET_LEVEL || !option) {
-      // Direct path, siblings, and all descendants
-      messagesToClone = getMessagesUpToTargetLevel(originalMessages, targetMessageId);
-    }
-
-    cloneMessagesWithTimestamps(messagesToClone, importBatchBuilder, {
-      /** A human continuation is an ordinary conversation snapshot, not another
-       * durable child executor. Preserve visible history while dropping the
-       * task protocol and private serialized model transcript. */
-      detachSubagentRuntime: originalConvo.subagentThread != null,
-      nativeCopy: true,
-      excludeFiles,
-    });
-
-    const result = importBatchBuilder.finishConversation(
-      newTitle || originalConvo.title,
-      new Date(),
-      forkFileScope(excludeFiles).conversation(originalConvo),
-    );
-    await importBatchBuilder.saveBatch();
-    logger.debug(
-      `user: ${requestUserId} | New conversation "${
-        newTitle || originalConvo.title
-      }" forked from conversation ID ${originalConvoId}`,
-    );
-
-    if (!records) {
-      return result;
-    }
-
-    const conversation = await getConvo(requestUserId, result.conversation.conversationId);
-    const messages = await getMessages(
-      {
-        user: requestUserId,
-        conversationId: conversation.conversationId,
-      },
-      '-privateTextTokens',
-    );
-
-    return {
-      conversation,
-      messages,
-    };
-  } catch (error) {
-    logger.error(
-      `user: ${requestUserId} | Error forking conversation from original ID ${originalConvoId}`,
-      error,
-    );
-    throw error;
-  }
-}
-
-/**
- * Retrieves all messages up to the root from the target message and its neighbors.
- * @param {TMessage[]} messages - The list of messages to search.
- * @param {string} targetMessageId - The ID of the target message.
- * @returns {TMessage[]} The list of inclusive messages up to the root from the target message.
- */
-function getMessagesUpToTargetLevel(messages, targetMessageId) {
-  if (messages.length === 1 && messages[0] && messages[0].messageId === targetMessageId) {
-    return messages;
-  }
-
-  // Create a map of parentMessageId to children messages
-  const parentToChildrenMap = new Map();
-  for (const message of messages) {
-    if (!parentToChildrenMap.has(message.parentMessageId)) {
-      parentToChildrenMap.set(message.parentMessageId, []);
-    }
-    parentToChildrenMap.get(message.parentMessageId).push(message);
-  }
-
-  // Retrieve the target message
-  const targetMessage = messages.find((msg) => msg.messageId === targetMessageId);
-  if (!targetMessage) {
-    logger.error('Target message not found.');
-    return [];
-  }
-
-  const visited = new Set();
-
-  const rootMessages = parentToChildrenMap.get(Constants.NO_PARENT) || [];
-  let currentLevel = rootMessages.length > 0 ? [...rootMessages] : [targetMessage];
-  const results = new Set(currentLevel);
-
-  // Check if the target message is at the root level
-  if (
-    currentLevel.some((msg) => msg.messageId === targetMessageId) &&
-    targetMessage.parentMessageId === Constants.NO_PARENT
-  ) {
-    return Array.from(results);
-  }
-
-  // Iterate level by level until the target is found
-  let targetFound = false;
-  while (!targetFound && currentLevel.length > 0) {
-    const nextLevel = [];
-    for (const node of currentLevel) {
-      if (visited.has(node.messageId)) {
-        logger.warn('Cycle detected in message tree');
-        continue;
-      }
-      visited.add(node.messageId);
-      const children = parentToChildrenMap.get(node.messageId) || [];
-      for (const child of children) {
-        if (visited.has(child.messageId)) {
-          logger.warn('Cycle detected in message tree');
-          continue;
-        }
-        nextLevel.push(child);
-        results.add(child);
-        if (child.messageId === targetMessageId) {
-          targetFound = true;
-        }
-      }
-    }
-    currentLevel = nextLevel;
-  }
-
-  return Array.from(results);
-}
-
-/**
- * Splits the conversation at the targeted message level, including the target, its siblings, and all descendant messages.
- * All target level messages have their parentMessageId set to the root.
- * @param {TMessage[]} messages - The list of messages to analyze.
- * @param {string} targetMessageId - The ID of the message to start the split from.
- * @returns {TMessage[]} The list of messages at and below the target level.
- */
-function splitAtTargetLevel(messages, targetMessageId) {
-  // Create a map of parentMessageId to children messages
-  const parentToChildrenMap = new Map();
-  for (const message of messages) {
-    if (!parentToChildrenMap.has(message.parentMessageId)) {
-      parentToChildrenMap.set(message.parentMessageId, []);
-    }
-    parentToChildrenMap.get(message.parentMessageId).push(message);
-  }
-
-  // Retrieve the target message
-  const targetMessage = messages.find((msg) => msg.messageId === targetMessageId);
-  if (!targetMessage) {
-    logger.error('Target message not found.');
-    return [];
-  }
-
-  // Initialize the search with root messages
-  const rootMessages = parentToChildrenMap.get(Constants.NO_PARENT) || [];
-  let currentLevel = [...rootMessages];
-  let currentLevelIndex = 0;
-  const levelMap = {};
-
-  // Map messages to their levels
-  rootMessages.forEach((msg) => {
-    levelMap[msg.messageId] = 0;
-  });
-
-  // Search for the target level
-  while (currentLevel.length > 0) {
-    const nextLevel = [];
-    for (const node of currentLevel) {
-      const children = parentToChildrenMap.get(node.messageId) || [];
-      for (const child of children) {
-        nextLevel.push(child);
-        levelMap[child.messageId] = currentLevelIndex + 1;
-      }
-    }
-    currentLevel = nextLevel;
-    currentLevelIndex++;
-  }
-
-  // Determine the target level
-  const targetLevel = levelMap[targetMessageId];
-  if (targetLevel === undefined) {
-    logger.error('Target level not found.');
-    return [];
-  }
-
-  // Filter messages at or below the target level
-  const filteredMessages = messages
-    .map((msg) => {
-      const messageLevel = levelMap[msg.messageId];
-      if (messageLevel < targetLevel) {
-        return null;
-      } else if (messageLevel === targetLevel) {
-        return {
-          ...msg,
-          parentMessageId: Constants.NO_PARENT,
-        };
-      }
-
-      return msg;
-    })
-    .filter((msg) => msg !== null);
-
-  return filteredMessages;
-}
+const { forkConversation, forkConversationWithAnchor, readForkTranscript } = createNativeFork({
+  getConvo,
+  getMessages,
+  getMessagesByCursor,
+  builderFactory: createImportBatchBuilder,
+  directPath: BaseClient.getMessagesForConversation,
+  targetLevel: getMessagesUpToTargetLevel,
+  splitAtLevel: splitAtTargetLevel,
+  clone: cloneMessagesWithTimestamps,
+  logger,
+});
 
 /**
  * Strips file identifiers from a shared message's `files` and `attachments`.
@@ -357,17 +121,20 @@ function isSameRevision(storedUpdatedAt, clientRevision) {
 
 /**
  * Forks a shared (sanitized) conversation into a fresh conversation owned by the requesting user.
- * Only the anonymized, allowlisted message fields returned by `getSharedMessages` are cloned,
+ * Only the anonymized, allowlisted messages from the public projection are cloned,
  * so no private data from the original owner can leak into the new conversation.
  * @param {object} params - The parameters for forking the shared conversation.
  * @param {string} params.shareId - The ID of the shared link to fork from.
  * @param {string} [params.shareResourceId] - The SharedLink resource ID set by `canAccessSharedLink`.
  * @param {string} params.requestUserId - The ID of the user making the request.
  * @param {string} [params.userRole] - The role of the requesting user, used to resolve the default model.
+ * @param {string | null} [params.idOnTheSource] - The viewer's external identity for config resolution.
  * @param {string} [params.userTenantId] - Tenant of the requesting user. `canAccessSharedLink` runs this handler under the share owner's tenant so the share resolves, so the copy must be persisted (and its config/retention resolved) under the requesting user's tenant or it would be invisible (404) when they open it normally.
  * @param {number} [params.targetMessageIndex] - Index, within the shared payload, of the message at the tip of the branch the viewer has active. When set, only the direct path to that message is cloned so the fork continues the branch that was actually shown rather than the newest sibling. An index is used (not id or `createdAt`) because shared ids are re-anonymized per request while `getSharedMessages` returns a deterministic, stable order, so the same index resolves to the same message on the server.
  * @param {string} [params.shareRevision] - `updatedAt` of the payload the viewer is forking from. A shareId now survives an update, so an owner republishing between the GET and the fork would silently shift `targetMessageIndex` onto a different branch; a mismatch is rejected instead of cloning content the viewer never saw.
  * @param {boolean} [params.snapshotFiles] - When `false`, file/attachment metadata is omitted from the cloned messages, mirroring the GET share route so the global shared-file kill switch is honored.
+ * @param {string} [params.projectId] - The chat project the copy is filed in, when the chat was shared with one.
+ * @param {(options: object) => Promise<object | null>} [params.loadSnapshot] - Reads the shared chat; by default the link's.
  * @param {(snapshot: object) => Promise<void>} [params.sharedContentPreflight] - Reapplies current policy to the exact public projection before a legacy shared-file snapshot is persisted.
  * @param {(userId: string, interfaceConfig?: object, filters?: object, legacyPii?: object) => ImportBatchBuilder} [params.builderFactory] - Optional factory function for creating an ImportBatchBuilder instance.
  * @param {(options: object) => Promise<object>} [params.loadAppConfig] - Resolves the app config; injectable for tests. Called inside the requesting user's tenant context so retention policy is read from the viewer's tenant, not the share owner's.
@@ -378,24 +145,28 @@ async function forkSharedConversation({
   shareResourceId,
   requestUserId,
   userRole,
+  idOnTheSource,
   userTenantId,
   targetMessageIndex,
   shareRevision,
   snapshotFiles,
   sharedContentPreflight,
+  projectId,
+  loadSnapshot = (options) => getSharedForkSnapshot(shareId, shareResourceId, options),
   builderFactory = createImportBatchBuilder,
   loadAppConfig = getAppConfig,
 }) {
   // Mirror the GET share route: when the shared-file snapshot is globally
   // disabled, omit file/attachment metadata so a fork can't persist filenames
   // or share file URLs into the new conversation while file serving is off.
-  const share = await getSharedMessages(shareId, shareResourceId, {
+  const snapshot = await loadSnapshot({
     snapshotFiles,
     preflight: createNativeCopyPreflight(sharedContentPreflight),
   });
-  if (!share?.messages?.length) {
+  if (!snapshot?.share.messages?.length) {
     return null;
   }
+  const { share, spec } = snapshot;
 
   // The index below is positional against the payload the viewer holds, and the
   // shareId no longer rotates on update, so a republish between the GET and this
@@ -465,12 +236,22 @@ async function forkSharedConversation({
     const appConfig = await loadAppConfig({
       role: userRole,
       userId: requestUserId,
+      idOnTheSource,
       tenantId: userTenantId,
     });
-    // The shared payload strips the original endpoint, so resolve one the viewer
-    // can actually use; hard-coding OpenAI breaks the first follow-up message on
-    // deployments that don't expose it.
-    const { endpoint, model } = await resolveImportDefaultEndpoint({ requestUserId, userRole });
+    const { endpoint, model, preset } = await resolveSharedForkSelection({
+      modelSpecs: appConfig?.modelSpecs,
+      spec,
+      projectId,
+      getDefaultEndpoint: () => resolveImportDefaultEndpoint({ requestUserId, userRole }),
+      getDefaultModel: (endpoint) =>
+        resolveImportDefaultModel({ endpoint, requestUserId, userRole }),
+      getAllowedAgents: (ids) =>
+        getAllowedForkAgents(
+          { userId: requestUserId, role: userRole, idOnTheSource, tenantId: userTenantId },
+          ids,
+        ),
+    });
     const importBatchBuilder =
       appConfig?.messageFilter?.pii == null
         ? builderFactory(requestUserId, appConfig?.interfaceConfig, appConfig?.filters)
@@ -484,7 +265,7 @@ async function forkSharedConversation({
 
     cloneMessagesWithTimestamps(messagesToClone, importBatchBuilder, { nativeCopy: true });
 
-    const result = importBatchBuilder.finishConversation(share.title, new Date(), {}, model);
+    const result = importBatchBuilder.finishConversation(share.title, new Date(), preset, model);
     await importBatchBuilder.saveBatch();
     logger.debug('Shared conversation forked', {
       userId: requestUserId,
@@ -542,11 +323,6 @@ async function duplicateConversation({
     '+privateTextTokens',
   );
 
-  const messagesToClone = getMessagesUpToTargetLevel(
-    originalMessages,
-    originalMessages[originalMessages.length - 1].messageId,
-  );
-
   const importBatchBuilder =
     legacyPii == null
       ? builderFactory(userId, interfaceConfig, filters)
@@ -554,7 +330,7 @@ async function duplicateConversation({
   importBatchBuilder.sourceIsTemporary = isTemporaryRecord(originalConvo);
   importBatchBuilder.startConversation(originalConvo.endpoint ?? EModelEndpoint.openAI);
 
-  cloneMessagesWithTimestamps(messagesToClone, importBatchBuilder, { nativeCopy: true });
+  cloneMessagesWithTimestamps(originalMessages, importBatchBuilder, { nativeCopy: true });
 
   const duplicateTitle = title || originalConvo.title;
   const result = importBatchBuilder.finishConversation(duplicateTitle, new Date(), originalConvo);
@@ -582,11 +358,14 @@ async function duplicateConversation({
 }
 
 module.exports = {
+  readForkTranscript,
   forkConversation,
+  forkConversationWithAnchor,
   splitAtTargetLevel,
   duplicateConversation,
   forkSharedConversation,
   getAllMessagesUpToParent,
   getMessagesUpToTargetLevel,
   cloneMessagesWithTimestamps,
+  getAllowedForkAgents,
 };

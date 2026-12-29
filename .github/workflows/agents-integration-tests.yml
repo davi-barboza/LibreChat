@@ -8,15 +8,12 @@ name: Integration Tests
 # without this job they run nowhere and their regressions guard nothing. Selection is by
 # suffix, not folder, so a suite added anywhere under src is picked up.
 on:
-  pull_request:
+  # The post-merge net for these suites, as backend-review.yml's push is for jest: a merge that
+  # breaks one fails here on dev and names the commit. The mock Playwright lane used to rerun
+  # several of them through jest relays on every run; those relays are gone.
+  push:
     branches:
-      - main
       - dev
-      - dev-staging
-      - release/*
-    # The suites build and consume data-provider and data-schemas and import
-    # across packages/api (the build-cache keys below hash all three src trees),
-    # so they must re-run on any of them.
     paths:
       - 'packages/api/src/**'
       - 'packages/api/package.json'
@@ -26,6 +23,34 @@ on:
       - 'packages/data-schemas/package.json'
       - '.github/workflows/agents-integration-tests.yml'
       - '.github/actions/mongodb-binary/**'
+      - '.github/actions/package-builds/**'
+      - '!**.md'
+  pull_request:
+    branches:
+      - main
+      - dev
+      - dev-staging
+      - release/*
+    # The suites build and consume data-provider and data-schemas and import
+    # across packages/api (the build-cache keys below hash all three src trees),
+    # so they must re-run on any of them. Non-integration unit specs are excluded
+    # while all integration specs under packages/api/src are explicitly re-included.
+    paths:
+      - 'packages/api/src/**'
+      - 'packages/api/package.json'
+      - 'packages/data-provider/src/**'
+      - 'packages/data-provider/package.json'
+      - 'packages/data-schemas/src/**'
+      - 'packages/data-schemas/package.json'
+      - '.github/workflows/agents-integration-tests.yml'
+      - '.github/actions/mongodb-binary/**'
+      - '.github/actions/package-builds/**'
+      - '!packages/*/src/**/*.spec.ts'
+      - '!packages/*/src/**/*.test.ts'
+      - 'packages/api/src/**/*.integration.*'
+      - 'packages/api/src/**/*.cache_integration.*'
+      - 'packages/api/src/**/*.stream_integration.*'
+      - 'packages/api/src/**/roles.redis.spec.ts'
       - '!**.md'
   # The merge queue tests the commit about to land on dev. It has no path filter and no
   # selection: every job below runs in full.
@@ -36,14 +61,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Pull request pushes supersede each other; every other event, dev pushes among them, gets a
+  # group per commit, so closely spaced merges do not cancel each other's runs.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
   agents_integration_tests:
-    name: Integration Tests (MongoDB and Redis)
+    name: 'Integration Tests (MongoDB and Redis, shard ${{ matrix.shard }}/4)'
     timeout-minutes: 20
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
 
     services:
       redis:
@@ -60,14 +91,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Use Node.js 24.22.3
+      - name: Use Node.js 24.24.0
         uses: actions/setup-node@v5
         with:
-          node-version: '24.22.3'
+          node-version: '24.24.0'
 
       - name: Restore node_modules cache
         id: cache-node-modules
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: |
             node_modules
@@ -75,46 +106,36 @@ jobs:
             packages/api/node_modules
             packages/data-provider/node_modules
             packages/data-schemas/node_modules
-          key: node-modules-backend-${{ runner.os }}-24.22.3-${{ hashFiles('package-lock.json') }}
+          key: node-modules-backend-${{ runner.os }}-24.24.0-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
+        id: install-node-modules
         if: steps.cache-node-modules.outputs.cache-hit != 'true'
         run: npm ci
 
-      - name: Restore data-provider build cache
-        id: cache-data-provider
-        uses: actions/cache@v5
+      - name: Save node_modules cache
+        if: >-
+          steps.install-node-modules.outcome == 'success' &&
+          matrix.shard == 1 &&
+          github.event_name == 'push' &&
+          (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
+        uses: actions/cache/save@v5
         with:
-          path: packages/data-provider/dist
-          key: build-data-provider-${{ runner.os }}-${{ hashFiles('package.json', 'package-lock.json', 'packages/data-provider/src/**', 'packages/data-provider/tsconfig*.json', 'packages/data-provider/tsdown.config.mjs', 'packages/data-provider/package.json') }}
+          path: |
+            node_modules
+            api/node_modules
+            packages/api/node_modules
+            packages/data-provider/node_modules
+            packages/data-schemas/node_modules
+          key: ${{ steps.cache-node-modules.outputs.cache-primary-key }}
 
-      - name: Build data-provider
-        if: steps.cache-data-provider.outputs.cache-hit != 'true'
-        run: npm run build:data-provider
-
-      - name: Restore data-schemas build cache
-        id: cache-data-schemas
-        uses: actions/cache@v5
+      - name: Restore or build workspace packages
+        uses: ./.github/actions/package-builds
         with:
-          path: packages/data-schemas/dist
-          key: build-data-schemas-${{ runner.os }}-${{ hashFiles('package.json', 'package-lock.json', 'packages/data-schemas/src/**', 'packages/data-schemas/tsconfig*.json', 'packages/data-schemas/tsdown.config.mjs', 'packages/data-schemas/package.json', 'packages/data-provider/src/**', 'packages/data-provider/tsconfig*.json', 'packages/data-provider/tsdown.config.mjs', 'packages/data-provider/package.json') }}
-
-      - name: Build data-schemas
-        if: steps.cache-data-schemas.outputs.cache-hit != 'true'
-        run: npm run build:data-schemas
-
-      - name: Restore api build cache
-        id: cache-api
-        uses: actions/cache@v5
-        with:
-          path: packages/api/dist
-          key: build-api-${{ runner.os }}-${{ hashFiles('package.json', 'package-lock.json', 'packages/api/src/**', 'packages/api/tsconfig*.json', 'packages/api/tsdown.config.mjs', 'packages/api/package.json', 'packages/data-provider/src/**', 'packages/data-provider/tsconfig*.json', 'packages/data-provider/tsdown.config.mjs', 'packages/data-provider/package.json', 'packages/data-schemas/src/**', 'packages/data-schemas/tsconfig*.json', 'packages/data-schemas/tsdown.config.mjs', 'packages/data-schemas/package.json') }}
-
-      - name: Build api
-        if: steps.cache-api.outputs.cache-hit != 'true'
-        run: npm run build:api
+          packages: data-provider data-schemas api
 
       - name: Test MongoDB binary provisioning
+        if: matrix.shard == 1
         run: node --test .github/actions/mongodb-binary/prewarm.test.mjs
 
       # Every suite here runs in one Jest process with 15s hooks. A cold download of the
@@ -123,14 +144,15 @@ jobs:
       - name: Provision MongoDB memory-server binary
         uses: ./.github/actions/mongodb-binary
 
-      - name: Run integration tests
+      - name: Run integration tests (shard ${{ matrix.shard }}/4)
         working-directory: packages/api
         env:
           NODE_ENV: test
           REDIS_URI: redis://127.0.0.1:6379
-        run: npm run test:integration
+        run: npm run test:integration -- --shard=${{ matrix.shard }}/4
 
       - name: Checkout merged browser enrollment compatibility fixture
+        if: matrix.shard == 1
         uses: actions/checkout@v5
         with:
           repository: LibreChat-AI/code-interpreter
@@ -144,10 +166,12 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Build the pinned merged CLI
+        if: matrix.shard == 1
         working-directory: .verification/browser-enrollment-upstream/packages/code
         run: npm ci --no-audit --no-fund && npm run build
 
       - name: Verify merged CLI enrollment and profile persistence
+        if: matrix.shard == 1
         working-directory: packages/api
         env:
           NODE_ENV: test
@@ -163,8 +187,10 @@ jobs:
   gate:
     name: integration
     needs: [agents_integration_tests]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    # On a pull request where every job passed this is skipped, which counts as passed, so it does
+    # not wait for a runner. Main promotion and the merge queue need it to run.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !success()) }}
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5

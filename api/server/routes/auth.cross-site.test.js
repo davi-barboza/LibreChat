@@ -1,8 +1,9 @@
 const express = require('express');
 const request = require('supertest');
-const { ErrorTypes } = require('librechat-data-provider');
+const { EMAIL_LOGIN_DISABLED_CODE, ErrorTypes } = require('librechat-data-provider');
 
 const mockLoginLimiter = jest.fn((req, res, next) => next());
+const mockLoginRangeLimiter = jest.fn((req, res, next) => next());
 const mockRequireLocalAuth = jest.fn((req, res, next) => next());
 const mockSetTwoFactorTempUser = jest.fn((req, res, next) => next());
 const mockLoginController = jest.fn((req, res) => res.status(204).end());
@@ -25,6 +26,7 @@ jest.mock('~/server/controllers/AuthController', () => ({
   resetPasswordController: jest.fn((req, res) => res.status(204).end()),
   resetPasswordRequestController: jest.fn((req, res) => res.status(204).end()),
   graphTokenController: jest.fn((req, res) => res.status(204).end()),
+  sharePointDownloadController: jest.fn((req, res) => res.status(204).end()),
 }));
 
 jest.mock('~/server/controllers/TwoFactorController', () => ({
@@ -76,6 +78,7 @@ jest.mock('~/server/middleware', () => {
     logHeaders: pass,
     requireSameOrigin: jest.requireActual('~/server/middleware/requireSameOrigin'),
     loginLimiter: (...args) => mockLoginLimiter(...args),
+    loginRangeLimiter: (...args) => mockLoginRangeLimiter(...args),
     passkeyLimiter: pass,
     passkeyStepUpLimiter: pass,
     setTwoFactorTempUser: (...args) => mockSetTwoFactorTempUser(...args),
@@ -223,6 +226,10 @@ describe('local login endpoints reject cross-site submissions', () => {
       .send({ email: 'user@example.com', password: 'password' })
       .expect(204);
 
+    const [address] = mockLoginLimiter.mock.invocationCallOrder;
+    const [range] = mockLoginRangeLimiter.mock.invocationCallOrder;
+    expect(address).toBeLessThan(range);
+    expect(range).toBeLessThan(mockRequireLocalAuth.mock.invocationCallOrder[0]);
     expect(mockRequireLocalAuth).toHaveBeenCalledTimes(1);
     expect(mockLoginController).toHaveBeenCalledTimes(1);
   });
@@ -270,11 +277,15 @@ describe('local login endpoints reject cross-site submissions', () => {
     });
 
     it('still rejects the password login', async () => {
-      await request(app)
+      const response = await request(app)
         .post('/api/auth/login')
         .send({ email: 'user@example.com', password: 'password' })
         .expect(403);
 
+      expect(response.body).toEqual({
+        code: EMAIL_LOGIN_DISABLED_CODE,
+        message: 'Email login is not allowed.',
+      });
       expect(mockLoginController).not.toHaveBeenCalled();
     });
 

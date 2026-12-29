@@ -33,9 +33,10 @@ jest.mock('librechat-data-provider', () => ({
 }));
 
 let mockActiveJobIds: string[] | undefined = [];
+let mockAnswering: Record<string, string[]> | undefined;
 jest.mock('~/data-provider', () => ({
   ...jest.requireActual('~/data-provider'),
-  useActiveJobs: () => ({ data: { activeJobIds: mockActiveJobIds } }),
+  useActiveJobs: () => ({ data: { activeJobIds: mockActiveJobIds, answering: mockAnswering } }),
 }));
 
 const CONVO_ID = 'convo-watched';
@@ -52,7 +53,11 @@ const withLoadedConfig = (client: QueryClient): QueryClient => {
 
 type Toggles = { notifications?: boolean; sound?: boolean; badge?: boolean };
 
-function setup(toggles: Toggles = {}, replyNotifications?: Record<string, number | boolean>) {
+function setup(
+  toggles: Toggles = {},
+  replyNotifications?: Record<string, number | boolean>,
+  restored = false,
+) {
   const { notifications = false, sound = false, badge = false } = toggles;
   const queryClient = withLoadedConfig(
     new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -76,6 +81,12 @@ function setup(toggles: Toggles = {}, replyNotifications?: Record<string, number
     ],
     pageParams: [null],
   });
+
+  const scopedKey = [QueryKeys.allConversations, { projectId: 'unassigned' }];
+  const scopedData = { pages: [{ conversations: [], nextCursor: null }], pageParams: [null] };
+  if (restored) {
+    queryClient.setQueryData(scopedKey, scopedData);
+  }
 
   const settings = createStore();
   settings.set(replyNotificationsAtom, notifications);
@@ -103,13 +114,14 @@ function setup(toggles: Toggles = {}, replyNotifications?: Record<string, number
     queryClient.getQueryData<InfiniteData<ConversationCursorData>>(listKey)?.pages[0]
       .conversations[0];
 
-  return { ...view, cachedConvo, queryClient };
+  return { ...view, cachedConvo, queryClient, scopedKey, scopedData };
 }
 
 describe('useReplyWatcher', () => {
   beforeEach(() => {
     jest.useFakeTimers();
     mockActiveJobIds = [];
+    mockAnswering = undefined;
     mockGetConversationById.mockReset();
     mockListConversations.mockReset();
     jest.spyOn(document, 'hasFocus').mockReturnValue(false);
@@ -118,6 +130,81 @@ describe('useReplyWatcher', () => {
   afterEach(() => {
     jest.useRealTimers();
     jest.restoreAllMocks();
+  });
+
+  it.each([false, true])(
+    'discovers collapsed project replies before the first tick (restored %s) @scenario:startup',
+    async (restored) => {
+      mockListConversations.mockResolvedValue({
+        conversations: [{ conversationId: 'project-chat', lastResponseAt: RESPONDED_AT }],
+        nextCursor: null,
+      });
+      const { result, queryClient, scopedKey, scopedData } = setup({}, undefined, restored);
+      if (!restored) {
+        act(() => {
+          queryClient.setQueryData(scopedKey, scopedData);
+        });
+      }
+      await waitFor(() =>
+        expect(result.current?.unseen).toContainEqual(
+          expect.objectContaining({ conversationId: 'project-chat' }),
+        ),
+      );
+      expect(result.current?.arrivalStamps).toEqual([]);
+      expect(mockListConversations).toHaveBeenCalledTimes(1);
+      expect(queryClient.getQueryData(scopedKey)).toEqual(scopedData);
+    },
+  );
+
+  it('delivers later rows while the open history is pending @scenario:away-batch', async () => {
+    const other = { conversationId: 'other', lastResponseAt: RESPONDED_AT };
+    mockListConversations.mockResolvedValue({
+      conversations: [{ conversationId: CONVO_ID, lastResponseAt: RESPONDED_AT }, other],
+      nextCursor: null,
+    });
+    const { queryClient, cachedConvo, result } = setup({ notifications: true });
+    const rows = queryClient.getQueryData<InfiniteData<ConversationCursorData>>(listKey)!;
+    const first = rows.pages[0].conversations[0];
+    queryClient.setQueryData(listKey, {
+      ...rows,
+      pages: [{ ...rows.pages[0], conversations: [first, { ...first, conversationId: 'other' }] }],
+    });
+    let finish!: () => void;
+    const observer = new QueryObserver(queryClient, {
+      queryKey: [QueryKeys.messages, CONVO_ID],
+      initialData: [],
+      staleTime: Infinity,
+      queryFn: () => new Promise<never[]>((resolve) => (finish = () => resolve([]))),
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await act(async () => {
+        jest.advanceTimersByTime(30_000);
+      });
+      expect(cachedConvo()?.lastResponseAt).toBeUndefined();
+      expect(result.current?.unseen).toContainEqual(expect.objectContaining(other));
+      await act(async () => finish());
+      expect(cachedConvo()?.lastResponseAt).toBe(RESPONDED_AT);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('uses one discovery page for point-only and uncached replies in the same poll', async () => {
+    const conversations = ['point-only', 'uncached'].map((conversationId) => ({
+      conversationId,
+      lastResponseAt: RESPONDED_AT,
+    }));
+    mockListConversations.mockResolvedValue({ conversations, nextCursor: null });
+    const { queryClient, result } = setup({ badge: true });
+    queryClient.setQueryData([QueryKeys.conversation, 'point-only'], conversations[0]);
+    await act(async () => {
+      jest.advanceTimersByTime(30_000);
+    });
+    expect(mockListConversations).toHaveBeenCalledTimes(2);
+    expect(result.current?.unseen).toEqual(
+      expect.arrayContaining(conversations.map((convo) => expect.objectContaining(convo))),
+    );
   });
 
   it('pulls the reply timestamp in when a tracked job stops running', async () => {
@@ -138,6 +225,61 @@ describe('useReplyWatcher', () => {
 
   /* Signing out or switching accounts unmounts the watcher while a completion fetch can still
      be in flight; its answer belongs to the previous session and must not reach the caches. */
+  it.each([2, 100])('asks as often for %i API runs at once', async (count) => {
+    const chats = Array.from({ length: count }, (_, index) => `api-chat-${index}`);
+    const list = (lastResponseAt: string | null) =>
+      mockListConversations.mockImplementation(async () => ({
+        conversations: chats.map((conversationId) => ({ conversationId, lastResponseAt })),
+        nextCursor: null,
+      }));
+    const { rerender, queryClient } = setup();
+    const step = async (answering?: Record<string, string[]>) => {
+      mockListConversations.mockClear();
+      mockAnswering = answering;
+      rerender();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      return mockListConversations.mock.calls.length;
+    };
+    const runs = () => Object.fromEntries(chats.map((id) => [id, [`resp_${id}`]]));
+
+    list(null);
+    expect(await step(runs())).toBe(1);
+    expect(await step(runs())).toBe(0);
+    list(RESPONDED_AT);
+    expect(await step(undefined)).toBe(1);
+    expect(mockGetConversationById).not.toHaveBeenCalled();
+    const answered = queryClient
+      .getQueriesData<InfiniteData<ConversationCursorData>>([QueryKeys.allConversations])
+      .flatMap(([, data]) => data?.pages.flatMap((page) => page.conversations) ?? [])
+      .filter((convo) => convo.lastResponseAt === RESPONDED_AT);
+    expect(answered).toHaveLength(count);
+  });
+
+  it('reads the open chat, and one that ends alone, as before', async () => {
+    mockGetConversationById.mockResolvedValue({ conversationId: CONVO_ID });
+    mockListConversations.mockResolvedValue({ conversations: [], nextCursor: null });
+    const { rerender, queryClient } = setup();
+    const close = new QueryObserver(queryClient, {
+      queryKey: [QueryKeys.messages, CONVO_ID],
+      queryFn: async () => [],
+    }).subscribe(() => {});
+    const step = async (answering?: Record<string, string[]>) => {
+      mockAnswering = answering;
+      rerender();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+    };
+    await step({ [CONVO_ID]: ['resp_1'], first: ['resp_2'], second: ['resp_3'] });
+    await step({ third: ['resp_4'] });
+    expect(mockGetConversationById.mock.calls).toEqual([[CONVO_ID]]);
+    await step(undefined);
+    expect(mockGetConversationById.mock.calls).toEqual([[CONVO_ID], ['third']]);
+    close();
+  });
+
   it('discards a completion that resolves after the watcher has gone', async () => {
     let resolveFetch: (value: unknown) => void = () => undefined;
     mockGetConversationById.mockReturnValue(

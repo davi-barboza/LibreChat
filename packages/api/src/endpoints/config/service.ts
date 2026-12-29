@@ -7,16 +7,23 @@ import {
 import type { TModelsConfig } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { Response } from 'express';
+import type { CatalogDiscoveryOptions } from '~/endpoints/models';
 import type { GetAppConfigOptions } from '~/app/service';
 import type { EndpointsConfigDeps } from './endpoints';
+import type { CatalogCredentials } from './defaults';
 import type { ServerRequest } from '~/types';
 import { getAppConfigOptionsFromUser } from '~/app/service';
 import { createEndpointsConfigService } from './endpoints';
+import { stampSettingsRevision } from '~/app/revision';
 import { loadDefaultEndpointModels } from './defaults';
 import { getSafeErrorMetadata } from '~/utils/errors';
 
 type EndpointConfig = Awaited<ReturnType<EndpointsConfigDeps['loadDefaultEndpointsConfig']>>;
-type ModelLoader = (req: ServerRequest, endpoint?: string) => Promise<TModelsConfig>;
+type ModelLoader = (
+  req: ServerRequest,
+  endpoint?: string,
+  options?: CatalogDiscoveryOptions,
+) => Promise<TModelsConfig>;
 
 export type RequestModelsConfigResult =
   | { ok: true; modelsConfig: TModelsConfig }
@@ -29,6 +36,7 @@ export interface ModelsServiceDeps {
   defaultEndpointsConfig: EndpointConfig;
   loadAsyncEndpoints: (config: AppConfig) => Promise<EndpointConfig>;
   loadDefaultEndpointModels?: typeof loadDefaultEndpointModels;
+  credentials?: CatalogCredentials;
 }
 
 function hasEntry(catalog: TModelsConfig, key: string): boolean {
@@ -46,10 +54,12 @@ export function createModelsService(deps: ModelsServiceDeps): {
   getEndpointModelsConfig: (
     req: ServerRequest,
     endpoint: string | null | undefined,
+    options?: CatalogDiscoveryOptions,
   ) => Promise<TModelsConfig>;
 } {
   /** Catalog entries loaded for a request, by the endpoint name they were requested under. */
   const requestEntries = new WeakMap<ServerRequest, Map<string, Promise<TModelsConfig>>>();
+  const strictRequestEntries = new WeakMap<ServerRequest, Map<string, Promise<TModelsConfig>>>();
 
   /** Internal callers keep the full catalog, regardless of HTTP query parameters. */
   async function loadModels(req: ServerRequest): Promise<TModelsConfig> {
@@ -74,20 +84,36 @@ export function createModelsService(deps: ModelsServiceDeps): {
     req: ServerRequest,
     config: AppConfig,
     endpoint: string,
+    options?: CatalogDiscoveryOptions,
   ): Promise<TModelsConfig> {
-    const configured = await deps.loadConfigModels(req, endpoint);
+    const configured = options?.strictDiscovery
+      ? await deps.loadConfigModels(req, endpoint, options)
+      : await deps.loadConfigModels(req, endpoint);
     if (Object.prototype.hasOwnProperty.call(configured, endpoint)) {
       return { [endpoint]: configured[endpoint] };
     }
-    return (deps.loadDefaultEndpointModels ?? loadDefaultEndpointModels)(req, config, endpoint);
+    const loadDefault = deps.loadDefaultEndpointModels ?? loadDefaultEndpointModels;
+    return options?.strictDiscovery
+      ? loadDefault(
+          req,
+          config,
+          endpoint,
+          deps.credentials ? { ...options, credentials: deps.credentials } : options,
+        )
+      : loadDefault(req, config, endpoint);
   }
 
   /** One load per request and endpoint name, shared while in flight and kept once settled. */
-  function loadRequestEntry(req: ServerRequest, endpoint: string): Promise<TModelsConfig> {
-    let entries = requestEntries.get(req);
+  function loadRequestEntry(
+    req: ServerRequest,
+    endpoint: string,
+    options?: CatalogDiscoveryOptions,
+  ): Promise<TModelsConfig> {
+    const cache = options?.strictDiscovery ? strictRequestEntries : requestEntries;
+    let entries = cache.get(req);
     if (entries == null) {
       entries = new Map();
-      requestEntries.set(req, entries);
+      cache.set(req, entries);
     }
     const loaded = entries.get(endpoint);
     if (loaded != null) {
@@ -95,7 +121,7 @@ export function createModelsService(deps: ModelsServiceDeps): {
     }
     const known = entries;
     const pending: Promise<TModelsConfig> = resolveConfig(req)
-      .then((config) => loadEndpointModels(req, config, endpoint))
+      .then((config) => loadEndpointModels(req, config, endpoint, options))
       .catch((error: unknown) => {
         /** A failed load is not remembered, so a later validation in the request may retry. */
         if (known.get(endpoint) === pending) {
@@ -115,10 +141,11 @@ export function createModelsService(deps: ModelsServiceDeps): {
     if (endpoint != null && (typeof endpoint !== 'string' || endpoint.length === 0)) {
       return { ok: false, status: 400, error: 'Invalid endpoint' };
     }
+    /** Both loaders of the full catalog read the config from the request. */
+    const config = await resolveConfig(req);
     if (endpoint == null) {
       return { ok: true, modelsConfig: await loadModels(req) };
     }
-    const config = await resolveConfig(req);
     const { getEndpointsConfig } = createEndpointsConfigService({
       getAppConfig: deps.getAppConfig,
       loadDefaultEndpointsConfig: async () => {
@@ -158,16 +185,17 @@ export function createModelsService(deps: ModelsServiceDeps): {
   async function getEndpointModelsConfig(
     req: ServerRequest,
     endpoint: string | null | undefined,
+    options?: CatalogDiscoveryOptions,
   ): Promise<TModelsConfig> {
     if (typeof endpoint !== 'string' || endpoint.length === 0) {
       return {};
     }
-    const exact = await loadRequestEntry(req, endpoint);
+    const exact = await loadRequestEntry(req, endpoint, options);
     if (hasEntry(exact, endpoint)) {
       return exact;
     }
     const key = resolveModelCatalogKey(endpoint, {});
-    return key === endpoint ? exact : loadRequestEntry(req, key);
+    return key === endpoint ? exact : loadRequestEntry(req, key, options);
   }
 
   async function modelController(req: ServerRequest, res: Response): Promise<Response> {
@@ -176,6 +204,7 @@ export function createModelsService(deps: ModelsServiceDeps): {
       if (!result.ok) {
         return res.status(result.status).send({ error: result.error });
       }
+      stampSettingsRevision(req, res);
       return res.send(result.modelsConfig);
     } catch (error) {
       logger.error('Error fetching models:', getSafeErrorMetadata(error));

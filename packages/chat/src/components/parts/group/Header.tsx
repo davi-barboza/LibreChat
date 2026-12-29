@@ -3,12 +3,17 @@ import { Button, cn } from '@librechat/client';
 import type { ReactElement, ReactNode, Ref } from 'react';
 import type { RailHover } from '../rail';
 import { FailedRevealPill } from '../reveal';
+import { NAV_CLEARANCE } from '../rows';
 import PhaseLabel from '../PhaseLabel';
 import { RailGlyph } from '../rail';
 
 export type ToolGroupHeaderProps = {
   label: string;
   detail: string;
+  /** Stays whole when a long `detail` is cut. */
+  note?: string;
+  /** Says that some results need a look. */
+  doubt?: ReactNode;
   ariaLabel: string;
   expanded: boolean;
   hidden: boolean;
@@ -25,6 +30,8 @@ export type ToolGroupHeaderProps = {
 export default function ToolGroupHeader({
   label,
   detail,
+  note,
+  doubt,
   ariaLabel,
   expanded,
   hidden,
@@ -38,7 +45,11 @@ export default function ToolGroupHeader({
 }: ToolGroupHeaderProps): ReactElement {
   return (
     <div
-      className={cn('relative w-full items-center gap-2 pe-6', hidden ? 'hidden' : 'flex')}
+      className={cn(
+        'relative items-center gap-2 pe-6',
+        NAV_CLEARANCE.edge,
+        hidden ? 'hidden' : 'flex',
+      )}
       hidden={hidden}
       ref={headerRef}
     >
@@ -49,6 +60,7 @@ export default function ToolGroupHeader({
         onClick={onToggle}
         aria-expanded={expanded}
         aria-label={ariaLabel}
+        data-fold-toggle=""
       >
         <RailGlyph hover={hover}>{glyph}</RailGlyph>
         <span className="tool-status-text min-w-0 truncate font-medium" role="status" title={label}>
@@ -56,12 +68,17 @@ export default function ToolGroupHeader({
         </span>
         {detail && (
           <span
-            className="text-text-secondary max-w-2/5 min-w-0 truncate text-xs font-normal"
+            className={cn(
+              'text-text-secondary max-w-2/5 min-w-0 truncate text-xs font-normal',
+              (note || doubt) && 'max-md:hidden',
+            )}
             title={detail}
           >
             · {detail}
           </span>
         )}
+        {note && <span className="text-text-secondary shrink-0 text-xs font-normal">· {note}</span>}
+        {doubt && <span className="shrink-0 text-xs">{doubt}</span>}
         <ChevronDown
           className={cn(
             'text-text-secondary absolute end-0 size-4 shrink-0 transition-transform duration-200 ease-out',

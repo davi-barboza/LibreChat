@@ -1,3 +1,4 @@
+const cookieParser = require('cookie-parser');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
@@ -54,7 +55,7 @@ jest.mock('~/cache/getLogStores', () =>
 );
 jest.mock('~/models', () => ({
   findUser: jest.fn(async () => ({ ...mockAdminUser })),
-  updateUser: jest.fn(async (_id, user) => user),
+  updateProviderUser: jest.fn(async (_id, user) => user),
   findRolesByNames: jest.fn(async () => []),
   findBalanceByUser: jest.fn(),
   recordAuditEntry: jest.fn(),
@@ -95,6 +96,8 @@ jest.mock('~/server/middleware', () => {
     logHeaders: pass,
     requireSameOrigin: pass,
     loginLimiter: pass,
+    loginRangeLimiter: pass,
+    adminRefreshLimiter: pass,
     validateEmailLogin: pass,
     requireLocalAuth: pass,
     requireJwtAuth: pass,
@@ -112,12 +115,12 @@ const adminAuthRouter = require('./auth');
 const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 
 /** Discovery documents for an IdP that advertises S256 (Keycloak) and one that does not (Entra ID). */
-const discovery = (codeChallengeMethods) => ({
-  issuer: ISSUER,
-  authorization_endpoint: `${ISSUER}/authorize`,
-  token_endpoint: `${ISSUER}/token`,
-  userinfo_endpoint: `${ISSUER}/userinfo`,
-  jwks_uri: `${ISSUER}/jwks`,
+const discovery = (codeChallengeMethods, issuer = ISSUER) => ({
+  issuer,
+  authorization_endpoint: `${issuer}/authorize`,
+  token_endpoint: `${issuer}/token`,
+  userinfo_endpoint: `${issuer}/userinfo`,
+  jwks_uri: `${issuer}/jwks`,
   response_types_supported: ['code'],
   subject_types_supported: ['public'],
   id_token_signing_alg_values_supported: ['RS256'],
@@ -200,6 +203,7 @@ function createIdp(metadata) {
 
 function createApp() {
   const app = express();
+  app.use(cookieParser());
   app.use(express.json());
   app.use(session({ secret: 'openid-session-secret', resave: false, saveUninitialized: false }));
   app.get('/oauth/openid', passport.authenticate('openid', { session: false }));
@@ -215,7 +219,7 @@ async function signIn(app, idp, codeChallenge) {
 
   const { code, state } = idp.authorize(start.headers.location);
   const exchangeCache = mockCaches.get(CacheKeys.ADMIN_OAUTH_EXCHANGE);
-  const storedChallenge = await exchangeCache.get(`pkce:${state}`);
+  const storedChallenge = await exchangeCache.get(`pkce:openid:${state}`);
   const callback = await agent.get(
     `/api/admin/oauth/openid/callback?code=${code}&state=${encodeURIComponent(state)}`,
   );
@@ -228,7 +232,7 @@ async function signIn(app, idp, codeChallenge) {
   return {
     agent,
     storedChallenge,
-    pendingChallenge: await exchangeCache.get(`pkce:${state}`),
+    pendingChallenge: await exchangeCache.get(`pkce:openid:${state}`),
     exchangeCode: panelCallback.searchParams.get('code'),
   };
 }
@@ -330,6 +334,22 @@ describe('admin OpenID sign-in keeps the admin PKCE challenge', () => {
     });
   });
 
+  it('rejects a callback in a different browser without consuming the initiating browser state', async () => {
+    const idp = createIdp(discovery());
+    await setupOpenId();
+    const app = createApp();
+    const agent = request.agent(app);
+    const start = await agent.get(`/api/admin/oauth/openid?code_challenge=${codeChallenge}`);
+    const { code, state } = idp.authorize(start.headers.location);
+    const callbackPath = `/api/admin/oauth/openid/callback?code=${code}&state=${state}`;
+
+    const wrongBrowser = await request(app).get(callbackPath).expect(302);
+    expect(new URL(wrongBrowser.headers.location).searchParams.get('error')).toBe('auth_failed');
+
+    const initiatingBrowser = await agent.get(callbackPath).expect(302);
+    expect(new URL(initiatingBrowser.headers.location).searchParams.get('code')).toBeTruthy();
+  });
+
   it.each([
     ['leaves the nonce out', null],
     ['carries the nonce of another request', 'another-requests-nonce'],
@@ -347,5 +367,76 @@ describe('admin OpenID sign-in keeps the admin PKCE challenge', () => {
 
     const redirect = new URL(callback.headers.location ?? '/', ADMIN_PANEL_URL);
     expect(redirect.searchParams.has('code')).toBe(false);
+  });
+
+  it('sends access_type=offline and prompt=consent only for Google with token reuse, without overriding existing params', async () => {
+    const googleIssuer = 'https://accounts.google.com';
+
+    const authorizeParams = async ({ issuer, reuseTokens, prompt }) => {
+      process.env.OPENID_ISSUER = issuer;
+      if (reuseTokens !== undefined) {
+        process.env.OPENID_REUSE_TOKENS = reuseTokens;
+      } else {
+        delete process.env.OPENID_REUSE_TOKENS;
+      }
+      createIdp(discovery(['S256'], issuer.replace(/\/+$/, '')));
+      if (!(await setupOpenId())) {
+        throw new Error('OpenID discovery against the stub IdP failed');
+      }
+      const app = createApp();
+      if (prompt) {
+        app.get(
+          '/oauth/openid/custom-prompt',
+          passport.authenticate('openid', { session: false, prompt }),
+        );
+      }
+      const chatRes = await request(app).get(
+        prompt ? '/oauth/openid/custom-prompt' : '/oauth/openid',
+      );
+      const adminRes = await request(app).get(
+        `/api/admin/oauth/openid?code_challenge=${codeChallenge}`,
+      );
+      expect(chatRes.status).toBe(302);
+      expect(adminRes.status).toBe(302);
+      return {
+        chat: new URL(chatRes.headers.location).searchParams,
+        admin: new URL(adminRes.headers.location).searchParams,
+      };
+    };
+
+    const googleWithReuse = await authorizeParams({
+      issuer: `${googleIssuer}/`,
+      reuseTokens: 'true',
+    });
+    for (const params of [googleWithReuse.chat, googleWithReuse.admin]) {
+      expect(params.get('access_type')).toBe('offline');
+      expect(params.get('prompt')).toBe('consent');
+    }
+
+    const googleWithPrompt = await authorizeParams({
+      issuer: googleIssuer,
+      reuseTokens: 'true',
+      prompt: 'select_account',
+    });
+    expect(googleWithPrompt.chat.get('access_type')).toBe('offline');
+    expect(googleWithPrompt.chat.get('prompt')).toBe('select_account');
+
+    const nonGoogleWithReuse = await authorizeParams({
+      issuer: ISSUER,
+      reuseTokens: 'true',
+    });
+    for (const params of [nonGoogleWithReuse.chat, nonGoogleWithReuse.admin]) {
+      expect(params.has('access_type')).toBe(false);
+      expect(params.has('prompt')).toBe(false);
+    }
+
+    const googleWithoutReuse = await authorizeParams({
+      issuer: googleIssuer,
+      reuseTokens: 'false',
+    });
+    for (const params of [googleWithoutReuse.chat, googleWithoutReuse.admin]) {
+      expect(params.has('access_type')).toBe(false);
+      expect(params.has('prompt')).toBe(false);
+    }
   });
 });

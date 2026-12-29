@@ -16,7 +16,7 @@ jest.mock('fs', () => ({
 }));
 
 jest.mock('../crypto/jwt', () => ({
-  generateShortLivedToken: jest.fn(),
+  generateRagToken: jest.fn(),
 }));
 
 jest.mock('axios', () => ({
@@ -43,25 +43,24 @@ jest.mock('../utils', () => ({
     }
     return 'Error';
   }),
-  readFileAsString: jest.fn(),
+  readFileAsBuffer: jest.fn(),
 }));
 
 // Now import everything after mocks are in place
+import { EmptyExtractedTextError } from './upload/errors';
 import { parseTextNative, parseText } from './text';
 import fs, { ReadStream } from 'fs';
 import axios from 'axios';
 import FormData from 'form-data';
 import type { ServerRequest } from '~/types';
-import { generateShortLivedToken } from '~/crypto/jwt';
-import { logAxiosError, readFileAsString } from '~/utils';
+import { generateRagToken } from '~/crypto/jwt';
+import { logAxiosError, readFileAsBuffer } from '~/utils';
 
 const mockedFs = fs as jest.Mocked<typeof fs>;
 const mockedAxios = axios as jest.Mocked<typeof axios>;
 const mockedFormData = FormData as jest.MockedClass<typeof FormData>;
-const mockedGenerateShortLivedToken = generateShortLivedToken as jest.MockedFunction<
-  typeof generateShortLivedToken
->;
-const mockedReadFileAsString = readFileAsString as jest.MockedFunction<typeof readFileAsString>;
+const mockedGenerateRagToken = generateRagToken as jest.MockedFunction<typeof generateRagToken>;
+const mockedReadFileAsBuffer = readFileAsBuffer as jest.MockedFunction<typeof readFileAsBuffer>;
 const mockedLogAxiosError = logAxiosError as jest.MockedFunction<typeof logAxiosError>;
 const mockedLoggerError = logger.error as jest.MockedFunction<typeof logger.error>;
 
@@ -95,14 +94,14 @@ describe('text', () => {
       const mockText = 'Hello, world!';
       const mockBytes = Buffer.byteLength(mockText, 'utf8');
 
-      mockedReadFileAsString.mockResolvedValue({
-        content: mockText,
+      mockedReadFileAsBuffer.mockResolvedValue({
+        content: Buffer.from(mockText),
         bytes: mockBytes,
       });
 
       const result = await parseTextNative(mockFile);
 
-      expect(mockedReadFileAsString).toHaveBeenCalledWith('/tmp/test.txt', {
+      expect(mockedReadFileAsBuffer).toHaveBeenCalledWith('/tmp/test.txt', {
         fileSize: 100,
       });
       expect(result).toEqual({
@@ -114,7 +113,7 @@ describe('text', () => {
 
     it('should handle file read errors', async () => {
       const mockError = new Error('File not found');
-      mockedReadFileAsString.mockRejectedValue(mockError);
+      mockedReadFileAsBuffer.mockRejectedValue(mockError);
 
       await expect(parseTextNative(mockFile)).rejects.toThrow('File not found');
     });
@@ -122,7 +121,7 @@ describe('text', () => {
 
   describe('parseText', () => {
     beforeEach(() => {
-      mockedGenerateShortLivedToken.mockReturnValue('mock-jwt-token');
+      mockedGenerateRagToken.mockResolvedValue('mock-jwt-token');
 
       const mockFormDataInstance = {
         append: jest.fn(),
@@ -137,8 +136,8 @@ describe('text', () => {
       const mockText = 'Native parsing result';
       const mockBytes = Buffer.byteLength(mockText, 'utf8');
 
-      mockedReadFileAsString.mockResolvedValue({
-        content: mockText,
+      mockedReadFileAsBuffer.mockResolvedValue({
+        content: Buffer.from(mockText),
         bytes: mockBytes,
       });
 
@@ -156,13 +155,34 @@ describe('text', () => {
       expect(mockedAxios.get).not.toHaveBeenCalled();
     });
 
+    it('should reject Latin-1 text when fileConfig.text.allowWindows1252Fallback is false', async () => {
+      const latin1Buf = Buffer.from('Cr\u00e8me br\u00fbl\u00e9e', 'latin1');
+      mockedReadFileAsBuffer.mockResolvedValue({
+        content: latin1Buf,
+        bytes: latin1Buf.length,
+      });
+
+      const strictReq = {
+        user: { id: 'user123' },
+        config: { fileConfig: { text: { allowWindows1252Fallback: false } } },
+      } as ServerRequest;
+
+      await expect(
+        parseText({
+          req: strictReq,
+          file: mockFile,
+          file_id: mockFileId,
+        }),
+      ).rejects.toThrow('com_error_files_unsupported_text_encoding');
+    });
+
     it('should fall back to native parsing when health check fails', async () => {
       process.env.RAG_API_URL = 'http://rag-api.test';
       const mockText = 'Native parsing result';
       const mockBytes = Buffer.byteLength(mockText, 'utf8');
 
-      mockedReadFileAsString.mockResolvedValue({
-        content: mockText,
+      mockedReadFileAsBuffer.mockResolvedValue({
+        content: Buffer.from(mockText),
         bytes: mockBytes,
       });
 
@@ -189,8 +209,8 @@ describe('text', () => {
       const mockText = 'Native parsing result';
       const mockBytes = Buffer.byteLength(mockText, 'utf8');
 
-      mockedReadFileAsString.mockResolvedValue({
-        content: mockText,
+      mockedReadFileAsBuffer.mockResolvedValue({
+        content: Buffer.from(mockText),
         bytes: mockBytes,
       });
 
@@ -212,38 +232,49 @@ describe('text', () => {
       });
     });
 
-    it('should accept empty text as valid RAG API response', async () => {
+    it('falls back to native parsing when RAG returns empty or whitespace-only text, and rejects unreadable empty content', async () => {
       process.env.RAG_API_URL = 'http://rag-api.test';
+      const probeText = 'unique probe phrase from non-empty text file';
+      const probeBytes = Buffer.byteLength(probeText, 'utf8');
 
       mockedAxios.get.mockResolvedValue({
         status: 200,
         statusText: 'OK',
       });
 
-      mockedAxios.post.mockResolvedValue({
-        data: {
-          text: '',
-        },
+      for (const ragText of ['', '   \n\t ']) {
+        mockedAxios.post.mockResolvedValueOnce({ data: { text: ragText } });
+        mockedReadFileAsBuffer.mockResolvedValueOnce({
+          content: Buffer.from(probeText),
+          bytes: probeBytes,
+        });
+
+        const result = await parseText({
+          req: mockReq,
+          file: mockFile,
+          file_id: mockFileId,
+        });
+
+        expect(result).toEqual({
+          text: probeText,
+          bytes: probeBytes,
+          source: FileSources.text,
+        });
+      }
+
+      mockedAxios.post.mockResolvedValueOnce({ data: { text: '' } });
+      mockedReadFileAsBuffer.mockResolvedValueOnce({
+        content: Buffer.from('   \n\t '),
+        bytes: 6,
       });
 
-      const result = await parseText({
-        req: mockReq,
-        file: mockFile,
-        file_id: mockFileId,
-      });
-
-      expect(mockedAxios.post).toHaveBeenCalledWith(
-        'http://rag-api.test/text',
-        expect.any(Object),
-        expect.objectContaining({
-          timeout: 300000,
+      await expect(
+        parseText({
+          req: mockReq,
+          file: mockFile,
+          file_id: mockFileId,
         }),
-      );
-      expect(result).toEqual({
-        text: '',
-        bytes: 0,
-        source: FileSources.text,
-      });
+      ).rejects.toThrow('com_error_files_no_readable_text');
     });
 
     it('should fall back to native parsing when RAG API response lacks text property', async () => {
@@ -251,8 +282,8 @@ describe('text', () => {
       const mockText = 'Native parsing result';
       const mockBytes = Buffer.byteLength(mockText, 'utf8');
 
-      mockedReadFileAsString.mockResolvedValue({
-        content: mockText,
+      mockedReadFileAsBuffer.mockResolvedValue({
+        content: Buffer.from(mockText),
         bytes: mockBytes,
       });
 
@@ -283,8 +314,8 @@ describe('text', () => {
       const mockText = 'Native parsing result';
       const mockBytes = Buffer.byteLength(mockText, 'utf8');
 
-      mockedReadFileAsString.mockResolvedValue({
-        content: mockText,
+      mockedReadFileAsBuffer.mockResolvedValue({
+        content: Buffer.from(mockText),
         bytes: mockBytes,
       });
 
@@ -294,7 +325,7 @@ describe('text', () => {
         file_id: mockFileId,
       });
 
-      expect(mockedGenerateShortLivedToken).not.toHaveBeenCalled();
+      expect(mockedGenerateRagToken).not.toHaveBeenCalled();
       expect(mockedAxios.get).not.toHaveBeenCalled();
       expect(mockedAxios.post).not.toHaveBeenCalled();
       expect(result).toEqual({
@@ -328,8 +359,8 @@ describe('text', () => {
         const mockText = '# Heading\n\n**bold** text';
         const mockBytes = Buffer.byteLength(mockText, 'utf8');
 
-        mockedReadFileAsString.mockResolvedValue({
-          content: mockText,
+        mockedReadFileAsBuffer.mockResolvedValue({
+          content: Buffer.from(mockText),
           bytes: mockBytes,
         });
 
@@ -341,7 +372,7 @@ describe('text', () => {
 
         expect(mockedAxios.get).not.toHaveBeenCalled();
         expect(mockedAxios.post).not.toHaveBeenCalled();
-        expect(mockedReadFileAsString).toHaveBeenCalledWith('/tmp/test.txt', {
+        expect(mockedReadFileAsBuffer).toHaveBeenCalledWith('/tmp/test.txt', {
           fileSize: 100,
         });
         expect(result).toEqual({
@@ -372,6 +403,31 @@ describe('text', () => {
       );
     });
 
+    it('should forward original filename and resolved MIME type to the RAG text endpoint', async () => {
+      process.env.RAG_API_URL = 'http://rag-api.test';
+      const stream = {} as unknown as ReadStream;
+      mockedFs.createReadStream.mockReturnValue(stream);
+      mockedAxios.get.mockResolvedValue({ status: 200, statusText: 'OK' });
+      mockedAxios.post.mockResolvedValue({ data: { text: 'profile content' } });
+
+      await parseText({
+        req: mockReq,
+        file: {
+          ...mockFile,
+          path: '/tmp/staged-uuid-GeneralProfile.wprp',
+          originalname: 'GeneralProfile.wprp',
+          mimetype: 'application/octet-stream',
+        },
+        file_id: mockFileId,
+      });
+
+      const formInstance = mockedFormData.mock.results[0].value as { append: jest.Mock };
+      expect(formInstance.append).toHaveBeenCalledWith('file', stream, {
+        filename: 'GeneralProfile.wprp',
+        contentType: 'application/xml',
+      });
+    });
+
     describe('allowNativeFallback: false', () => {
       const docFile = {
         ...mockFile,
@@ -388,7 +444,7 @@ describe('text', () => {
             allowNativeFallback: false,
           }),
         ).rejects.toThrow('native fallback is disabled');
-        expect(mockedReadFileAsString).not.toHaveBeenCalled();
+        expect(mockedReadFileAsBuffer).not.toHaveBeenCalled();
       });
 
       it('should throw instead of native parsing when the health check fails', async () => {
@@ -403,7 +459,7 @@ describe('text', () => {
             allowNativeFallback: false,
           }),
         ).rejects.toThrow('native fallback is disabled');
-        expect(mockedReadFileAsString).not.toHaveBeenCalled();
+        expect(mockedReadFileAsBuffer).not.toHaveBeenCalled();
       });
 
       it('should throw instead of native parsing when the RAG text call fails', async () => {
@@ -419,7 +475,7 @@ describe('text', () => {
             allowNativeFallback: false,
           }),
         ).rejects.toThrow('native fallback is disabled');
-        expect(mockedReadFileAsString).not.toHaveBeenCalled();
+        expect(mockedReadFileAsBuffer).not.toHaveBeenCalled();
       });
 
       it('does not log protected filenames or provider response data', async () => {
@@ -468,6 +524,22 @@ describe('text', () => {
           status: 502,
         });
         expect(JSON.stringify(mockedLoggerError.mock.calls)).not.toContain('PRIVATE');
+      });
+
+      it('rejects empty RAG text without native decoding when allowNativeFallback is false, including .md filenames', async () => {
+        process.env.RAG_API_URL = 'http://rag-api.test';
+        mockedAxios.get.mockResolvedValue({ status: 200, statusText: 'OK' });
+        mockedAxios.post.mockResolvedValue({ data: { text: '' } });
+
+        await expect(
+          parseText({
+            req: mockReq,
+            file: { ...docFile, originalname: 'disguised.md' },
+            file_id: mockFileId,
+            allowNativeFallback: false,
+          }),
+        ).rejects.toBeInstanceOf(EmptyExtractedTextError);
+        expect(mockedReadFileAsBuffer).not.toHaveBeenCalled();
       });
 
       it('should return the RAG result when RAG is available', async () => {

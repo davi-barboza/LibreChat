@@ -8,13 +8,22 @@ import {
   useState,
 } from 'react';
 import { useAtom, useStore } from 'jotai';
+import { ViolationTypes } from 'librechat-data-provider';
 import type { Agents } from 'librechat-data-provider';
 import type { Context, ReactNode } from 'react';
 import type { ApprovalResumeHost } from '../../react/approval';
 import type { AskAnswerStatus } from '../../react/parts/ask';
+import {
+  collectToolInputs,
+  releaseToolInputs,
+  keepSentToolInputs,
+  keepToolInputRefusal,
+} from '../../react/parts/inputs';
 import { pendingApprovalActionFamily, useApprovalResumeHost } from '../../react/approval';
 import { resolveAskUserQuestionPart } from '../../core/parts/questions';
+import { takePauseCardText } from '../../react/parts/unsent';
 import { askSubmitStatusAtom } from '../../react/parts/ask';
+import { markApproval } from '../../core/pending';
 
 export interface ResumeSubmitTransport {
   submitToolApproval: (
@@ -136,9 +145,17 @@ const FALLBACK: ApprovalContextValue = {
   setAskAnswerDraft: () => undefined,
 };
 
-const isExpiredError = (error: unknown): boolean => {
-  const status = (error as { response?: { status?: number } } | undefined)?.response?.status;
-  return status === 409;
+/** Where a failed submission leaves its action. The review of a background response names its
+ *  code `error`, the chat's resume route `code`. */
+const getFailedStatus = (error: unknown): 'expired' | 'balance' | 'error' => {
+  const response = (
+    error as
+      | { response?: { status?: number; data?: { code?: string; error?: string } } }
+      | undefined
+  )?.response;
+  if (response?.status === 409) return 'expired';
+  const code = response?.data?.code ?? response?.data?.error;
+  return code === ViolationTypes.TOKEN_BALANCE ? 'balance' : 'error';
 };
 
 /**
@@ -441,12 +458,18 @@ function submitHost(
  * outside this provider can still resume). A provider host wins when one is present.
  */
 export function useResumeSubmit(host: ApprovalResumeHost | null = null): {
+  /** Whether this view has any way to resume the run: a resume transport or a resume host. */
+  available: boolean;
   submitToolApproval: (actionId: string) => void;
   submitAskAnswer: (
     actionId: string,
     resolution: string | Record<string, string>,
     opts?: { onSuccess?: () => void },
   ) => void;
+  /** Whether this view can answer what a tool asks. A host may only know approvals. */
+  canAnswerTools: boolean;
+  /** Sends the replies to a pause's questions once every one of them has a reply. */
+  submitToolInputs: (actionId: string) => void;
 } {
   const transport = useContext(ResumeSubmitContext);
   const providedHost = useApprovalResumeHost();
@@ -468,14 +491,20 @@ export function useResumeSubmit(host: ApprovalResumeHost | null = null): {
       const callbacks = {
         onSuccess: () => {
           setStatus(actionId, 'submitted');
+          takePauseCardText(jotaiStore, actionId);
           if (!fields) return;
+          if (resumeHost?.readFields()?.conversationId === fields.conversationId) {
+            const thread = resumeHost.readMessages();
+            const next = thread && markApproval(thread.messages, actionId, decisions);
+            if (next) thread.setMessages(next);
+          }
           const pendingAtom = pendingApprovalActionFamily(fields.conversationId);
           if (jotaiStore.get(pendingAtom)?.actionId === actionId) jotaiStore.set(pendingAtom, null);
         },
         onError: (error: unknown) => {
-          const expired = isExpiredError(error);
-          if (!expired) endToolSubmission(actionId);
-          setStatus(actionId, expired ? 'expired' : 'error');
+          const failed = getFailedStatus(error);
+          if (failed !== 'expired') endToolSubmission(actionId);
+          setStatus(actionId, failed);
         },
       };
       if (transport) {
@@ -531,7 +560,7 @@ export function useResumeSubmit(host: ApprovalResumeHost | null = null): {
           opts?.onSuccess?.();
         },
         onError: (error: unknown) => {
-          setAskStatus(actionId, isExpiredError(error) ? 'expired' : 'error');
+          setAskStatus(actionId, getFailedStatus(error));
         },
       };
       if (transport) {
@@ -546,5 +575,50 @@ export function useResumeSubmit(host: ApprovalResumeHost | null = null): {
     [jotaiStore, resumeHost, setAskStatus, transport],
   );
 
-  return { submitToolApproval, submitAskAnswer };
+  const sendToolInputs = transport ? undefined : resumeHost?.submitToolInputs;
+  const submitToolInputs = useCallback(
+    (actionId: string) => {
+      const fields = resumeHost?.readFields();
+      if (!sendToolInputs || !fields) return;
+      const status = jotaiStore.get(askSubmitStatusAtom)[actionId];
+      if (status === 'submitting' || status === 'submitted' || status === 'expired') return;
+      const pendingAtom = pendingApprovalActionFamily(fields.conversationId);
+      const pending = jotaiStore.get(pendingAtom);
+      if (pending?.actionId !== actionId || pending.payload.type !== 'tool_input') {
+        setAskStatus(actionId, 'expired');
+        return;
+      }
+      const inputs = collectToolInputs(jotaiStore, actionId, pending.payload);
+      if (!inputs) return;
+      setAskStatus(actionId, 'submitting');
+      keepToolInputRefusal(jotaiStore, actionId);
+      sendToolInputs(
+        { ...fields, actionId, inputs },
+        {
+          onSuccess: () => {
+            setAskStatus(actionId, 'submitted');
+            keepSentToolInputs(jotaiStore, actionId, inputs);
+            releaseToolInputs(jotaiStore, actionId);
+            if (jotaiStore.get(pendingAtom)?.actionId === actionId) {
+              jotaiStore.set(pendingAtom, null);
+            }
+          },
+          onError: (error: unknown) => {
+            releaseToolInputs(jotaiStore, actionId, true);
+            keepToolInputRefusal(jotaiStore, actionId, error);
+            setAskStatus(actionId, getFailedStatus(error));
+          },
+        },
+      );
+    },
+    [jotaiStore, resumeHost, sendToolInputs, setAskStatus],
+  );
+
+  return {
+    available: transport != null || resumeHost != null,
+    submitToolApproval,
+    submitAskAnswer,
+    canAnswerTools: sendToolInputs != null,
+    submitToolInputs,
+  };
 }

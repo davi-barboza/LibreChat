@@ -1,4 +1,5 @@
 import { Types } from 'mongoose';
+import { SkillsScope } from 'librechat-data-provider';
 import { createLazyAgentHistoryResolver } from './lazyHistory';
 
 const userId = new Types.ObjectId().toString();
@@ -12,16 +13,19 @@ function makeResolver(options: { skillId: Types.ObjectId; disabled?: boolean; ac
     ephemeralSkillsToggle: false,
     userId,
     skillStates: { [skillId.toString()]: active },
-    listSkillsByAccess: async () => ({
-      skills: [
-        {
-          _id: skillId,
-          name: 'analysis',
-          description: 'Analyze carefully.',
-          author: new Types.ObjectId(userId),
-          disableModelInvocation: disabled,
-        },
-      ],
+    /* The query leaves out what the person switched off. */
+    listSkillsByAccess: async ({ listed }) => ({
+      skills: listed?.off.includes(skillId.toString())
+        ? []
+        : [
+            {
+              _id: skillId,
+              name: 'analysis',
+              description: 'Analyze carefully.',
+              author: new Types.ObjectId(userId),
+              disableModelInvocation: disabled,
+            },
+          ],
     }),
     listAlwaysApplySkills: async () => ({ skills: [] }),
     deferredToolsAvailable: false,
@@ -66,6 +70,48 @@ describe('createLazyAgentHistoryResolver', () => {
     });
 
     expect(metadata.historicalToolNames).toEqual(expect.arrayContaining(['skill', 'read_file']));
+  });
+
+  it('keeps a skill one child selected out of a child that may use all of them', async () => {
+    const skillId = new Types.ObjectId();
+    const shared = { _id: skillId, name: 'analysis', author: new Types.ObjectId() };
+    const resolver = createLazyAgentHistoryResolver({
+      accessibleSkillIds: [skillId],
+      editableSkillIds: [],
+      skillsCapabilityEnabled: true,
+      ephemeralSkillsToggle: false,
+      userId,
+      /* A shared skill that the person never switched on is in the list only when all are on. */
+      listSkillsByAccess: async ({ listed }) => ({
+        skills: listed?.allOn ? [{ ...shared, description: 'Analyze.' }] : [],
+      }),
+      listAlwaysApplySkills: async () => ({
+        skills: [{ ...shared, body: 'Analyze.', allowedTools: ['web_search'] }],
+      }),
+      deferredToolsAvailable: false,
+      programmaticToolsAvailable: false,
+      backgroundToolsAvailable: false,
+    });
+    const historyOf = async (scope: SkillsScope) => {
+      const child = { ...agent, skills: [skillId.toString()], skills_scope: scope };
+      const { historicalToolNames, alwaysApplySkillPrimes } = await resolver.resolve({
+        agent: child,
+        codeExecutionAvailable: false,
+        memoryAvailable: false,
+      });
+      return {
+        tools: ['skill', 'web_search'].filter((name) => historicalToolNames.includes(name)),
+        applied: alwaysApplySkillPrimes.map(({ name }) => name),
+      };
+    };
+
+    const without = { tools: [], applied: [] };
+    expect(await historyOf(SkillsScope.all)).toEqual(without);
+    expect(await historyOf(SkillsScope.selected)).toEqual({
+      tools: ['skill'],
+      applied: ['analysis'],
+    });
+    expect(await historyOf(SkillsScope.all)).toEqual(without);
   });
 
   it('preserves the resolved skill-authoring capability for lazy admission', async () => {

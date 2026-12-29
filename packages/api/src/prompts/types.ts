@@ -59,6 +59,8 @@ export interface PromptGroupRecord {
   readonly sourcePromptName?: string;
   readonly sourceProjectId?: string;
   readonly sourceDestination?: string;
+  /** A Marketplace copy; `disabled` is set by a security takedown. */
+  readonly marketplace?: { readonly disabled?: boolean };
 }
 
 /** A source-tagged selection; a mismatched `source` is rejected as `unsupported_source`. */
@@ -72,6 +74,8 @@ export interface NativeResolvedPrompt {
   readonly promptId: string;
   readonly prompt: string;
   readonly type: PromptKind;
+  /** Set for a Marketplace copy, whose `marketplace.disabled` can change after the content is cached. */
+  readonly marketplace?: true;
 }
 
 /** A Langfuse prompt is always text: a chat prompt is rejected before it reaches here. */
@@ -240,6 +244,7 @@ export interface PromptStore {
    *  failure; any other failure throws. */
   createSourceGroup(input: ImportSourceGroupInput): Promise<CreateSourceGroupResult>;
   getPrompt(promptId: string): Promise<PromptRecord | null>;
+  getPromptIds(groupId: string): Promise<readonly string[]>;
   getPrompts(groupId: string): Promise<readonly PromptRecord[]>;
   createPromptGroup(input: CreatePromptGroupInput): Promise<PromptCreationResult>;
   savePrompt?(input: AddPromptRevisionInput): Promise<{ readonly prompt: PromptRecord }>;
@@ -255,6 +260,7 @@ export interface PromptStore {
 export interface PromptDatabase {
   getPromptGroup(filter: { _id: string }): Promise<object | null>;
   getPrompt(filter: { _id: string }): Promise<object | null>;
+  getPromptIds(groupId: string): Promise<readonly string[]>;
   getPrompts(filter: { groupId: string }): Promise<readonly object[]>;
   createPromptGroup(input: {
     prompt: Record<string, unknown>;

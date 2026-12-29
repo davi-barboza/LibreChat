@@ -1,4 +1,5 @@
 const {
+  GenerationJobManager,
   createAgentQueuedTurnEnqueueHandlers,
   handleAgentQueuedTurnList,
   handleAgentQueuedTurnCancel,
@@ -15,6 +16,8 @@ const dependencies = (req) => {
   } = require('~/server/services/Agents/triggers');
   return {
     methods: db,
+    config: req.config,
+    getKey: () => process.env.CREDS_KEY,
     lifecycle: {
       schedule: scheduleAgentQueuedTurn,
       cancel: cancelAgentQueuedTurn,
@@ -23,6 +26,7 @@ const dependencies = (req) => {
     updateFilesUsage: db.updateFilesUsage,
     checkAgentAccess: createAgentAccessCheck(req),
     isPrincipalActive: db.isAgentTriggerPrincipalActive,
+    getGenerationJob: (conversationId) => GenerationJobManager.getJob(conversationId),
   };
 };
 

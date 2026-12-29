@@ -1,17 +1,26 @@
 import React from 'react';
-import { RecoilRoot, type MutableSnapshot } from 'recoil';
+import { RecoilRoot } from 'recoil';
 import { getDefaultStore, useAtomValue, useSetAtom } from 'jotai';
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { Constants, ReasoningEffort } from 'librechat-data-provider';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { revealedQueuedTurnFamily, resetSteerFamilies } from '@librechat/chat/react';
 import { useQueueDrain, isSubmittingFamily, resetSubmitting } from '@librechat/chat/react';
+import {
+  Constants,
+  ReasoningEffort,
+  DEFAULT_QUEUED_SEND_LOCK_TIMEOUT_MS,
+} from 'librechat-data-provider';
 import {
   claimQueuedIntent,
   releaseQueuedIntent,
   acquireQueueSendLock,
   releaseQueueSendLock,
 } from '@librechat/chat';
+import {
+  useQueuedTurnReveal,
+  resetSteerFamilies,
+  revealedQueuedTurnFamily,
+  activeGenerationCreatedAtByConvoId,
+} from '@librechat/chat/react';
 import {
   settledQueuedTurnReceiptsByConvoId,
   queuedMessagesByConvoId,
@@ -27,6 +36,9 @@ import type {
   QueuedMessage,
   SettledQueuedTurnReceipt,
 } from '@librechat/chat';
+import type { MutableSnapshot } from 'recoil';
+import { agentQueuedTurnsQueryKey } from '~/data-provider/SSE/queuedTurns';
+import { streamStatusQueryKey } from '~/data-provider/SSE/queries';
 import { SteerHostTestProvider } from 'test/steerHost';
 
 const mockMarkFilesUsage = jest.fn();
@@ -41,7 +53,7 @@ const CONVO_ID = 'convo-drain';
 function setup(
   initialize?: (snapshot: MutableSnapshot) => void,
   activeConversationId: string | undefined = CONVO_ID,
-  revealQueuedTurn?: jest.Mock,
+  revealQueuedTurn?: jest.Mock | 'live',
 ) {
   const ask = jest.fn();
   const setters: {
@@ -72,7 +84,13 @@ function setup(
     setters.newConvoQueue = useAtomValue(queuedMessagesByConvoId(Constants.NEW_CONVO));
     setters.settledReceipts = useAtomValue(settledQueuedTurnReceiptsByConvoId(CONVO_ID));
     setters.runEnd = useAtomValue(runEndByIndex(INDEX));
-    useQueueDrain(INDEX, activeConversationId, ask, revealQueuedTurn);
+    const reveal = useQueuedTurnReveal(activeConversationId, INDEX);
+    useQueueDrain(
+      INDEX,
+      activeConversationId,
+      ask,
+      revealQueuedTurn === 'live' ? reveal : revealQueuedTurn,
+    );
     return null;
   }
 
@@ -92,7 +110,7 @@ function setup(
     </QueryClientProvider>
   );
   renderHook(() => null, { wrapper });
-  return { ask, setters };
+  return { ask, setters, queryClient };
 }
 
 const emptyOverrides = expect.objectContaining({
@@ -428,6 +446,85 @@ describe('useQueueDrain', () => {
     });
     await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
     expect(ask).toHaveBeenCalledWith({ text: 'legacy successor' }, emptyOverrides);
+  });
+
+  it('sends the local follow-up once the fast server turn releases its reveal', () => {
+    const store = getDefaultStore();
+    const family = revealedQueuedTurnFamily(CONVO_ID);
+    const queued = {
+      ...queuedMessage('q-server', 'server successor'),
+      clientRequestId: 'server-request',
+      expectedPredecessorCreatedAt: 41,
+      server: { id: 'server-turn', status: 'claimed' as const, revision: 1 },
+    };
+    const local = queuedMessage('q-local', 'local follow-up');
+    const { ask, setters, queryClient } = setup(
+      () => store.set(queuedMessagesByConvoId(CONVO_ID), [queued, local]),
+      CONVO_ID,
+      'live',
+    );
+    ask.mockImplementation(() => store.get(family) == null);
+
+    const predecessor = runEnd({ responseMessageId: 'predecessor-reply' });
+    act(() => setters.setRunEnd!(predecessor));
+    expect(store.get(family)?.parentMessageId).toBe(predecessor.responseMessageId);
+
+    act(() => {
+      setters.setIsSubmitting!(true);
+      store.set(activeGenerationCreatedAtByConvoId(CONVO_ID), 42);
+    });
+    expect(store.get(family)).toBeNull();
+
+    // The server turn finishes before its admission replaces the claimed row.
+    const end = runEnd({ generationCreatedAt: 42, responseMessageId: 'server-reply' });
+    act(() => {
+      setters.setIsSubmitting!(false);
+      setters.setRunEnd!(end);
+    });
+    // P stays at the front of the terminal FIFO until R's receipt is projected.
+    expect(setters.runEnd).toEqual(predecessor);
+    expect(store.get(family)?.parentMessageId).toBe(predecessor.responseMessageId);
+
+    // The pane lock is only a lease. After expiry, the receipt projection can
+    // remove the row before terminal status has actually settled the reveal.
+    const clock = jest
+      .spyOn(Date, 'now')
+      .mockReturnValue(Date.now() + DEFAULT_QUEUED_SEND_LOCK_TIMEOUT_MS);
+    const admission = {
+      clientRequestId: queued.clientRequestId,
+      status: 'admitted' as const,
+      effectivePredecessorCreatedAt: 41,
+    };
+    act(() => {
+      queryClient.setQueryData(agentQueuedTurnsQueryKey(CONVO_ID), [admission]);
+      setters.setSettledReceipts!([admission]);
+      setters.setQueue!([local]);
+    });
+    clock.mockRestore();
+    expect(store.get(family)?.parentMessageId).toBe(predecessor.responseMessageId);
+    const beforeSettlement = {
+      end: setters.runEnd,
+      queue: setters.queue,
+      asks: ask.mock.calls.length,
+    };
+
+    act(() => {
+      queryClient.setQueryData(streamStatusQueryKey(CONVO_ID), {
+        active: false,
+        status: 'complete',
+        createdAt: 42,
+        resumeState: { responseMessageId: 'server-reply' },
+      });
+    });
+    expect(store.get(family)).toBeNull();
+    expect(beforeSettlement).toEqual({ end, queue: [local], asks: 0 });
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(ask).toHaveBeenCalledWith(
+      { text: local.text },
+      expect.objectContaining({ overrideExpectedPredecessorCreatedAt: 42 }),
+    );
+    expect(setters.queue).toEqual([]);
+    expect(setters.runEnd).toBeNull();
   });
 
   it('reacts to a settled admission while another server row still owns the queue', async () => {
@@ -927,6 +1024,94 @@ describe('useQueueDrain', () => {
       setters.setRunEnd!(runEnd({ outcome: 'error' }));
     });
 
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('sends only what was typed after the stop once the stopped run ends', async () => {
+    const before = { ...queuedMessage('q1', 'before'), expectedPredecessorCreatedAt: 41 };
+    const after = {
+      ...queuedMessage('q2', 'after'),
+      expectedPredecessorCreatedAt: 41,
+      afterStop: true,
+    };
+    const { ask, setters } = setup(() => {
+      getDefaultStore().set(queuedMessagesByConvoId(CONVO_ID), [before, after]);
+    });
+
+    act(() => {
+      setters.setRunEnd!(runEnd({ outcome: 'aborted', generationCreatedAt: 41 }));
+    });
+    await waitFor(() => expect(ask).toHaveBeenCalledWith({ text: 'after' }, expect.anything()));
+
+    act(() => {
+      setters.setRunEnd!(runEnd({ outcome: 'aborted', generationCreatedAt: 41 }));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    act(() => {
+      setters.setRunEnd!(runEnd({ outcome: 'completed', generationCreatedAt: 42 }));
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(setters.queueRef?.current).toEqual([
+      { ...before, needsExplicitSend: true, heldByUser: true },
+    ]);
+  });
+
+  it.each(['queued', 'admitted'] as const)(
+    'holds a local message from before the stop when the server owns the next one, %s',
+    async (status) => {
+      const before = { ...queuedMessage('q1', 'before'), expectedPredecessorCreatedAt: 41 };
+      const after = {
+        ...queuedMessage('q2', 'after'),
+        clientRequestId: 'after-1',
+        expectedPredecessorCreatedAt: 41,
+        afterStop: true,
+        server: { id: 'server-turn', status: 'queued' as const, revision: 1 },
+      };
+      const { ask, setters } = setup(() => {
+        const store = getDefaultStore();
+        if (status === 'queued') {
+          store.set(queuedMessagesByConvoId(CONVO_ID), [before, after]);
+          return;
+        }
+        store.set(queuedMessagesByConvoId(CONVO_ID), [before]);
+        store.set(settledQueuedTurnReceiptsByConvoId(CONVO_ID), [
+          {
+            clientRequestId: 'after-1',
+            status: 'admitted',
+            effectivePredecessorCreatedAt: 41,
+            afterStop: true,
+          },
+        ]);
+      });
+
+      act(() => {
+        setters.setRunEnd!(runEnd({ outcome: 'aborted', generationCreatedAt: 41 }));
+      });
+      const held = { ...before, needsExplicitSend: true, heldByUser: true };
+      await waitFor(() => expect(setters.queueRef?.current?.[0]).toEqual(held));
+
+      act(() => {
+        getDefaultStore().set(queuedMessagesByConvoId(CONVO_ID), [held]);
+        setters.setRunEnd!(runEnd({ outcome: 'completed', generationCreatedAt: 42 }));
+      });
+      await waitFor(() => expect(setters.runEnd).toBeNull());
+      expect(ask).not.toHaveBeenCalled();
+      expect(setters.queueRef?.current).toEqual([held]);
+    },
+  );
+
+  it('keeps a message sent after one stop when a later run is stopped', async () => {
+    const { ask, setters } = setup(() => {
+      getDefaultStore().set(queuedMessagesByConvoId(CONVO_ID), [
+        { ...queuedMessage('q1', 'second'), expectedPredecessorCreatedAt: 41, afterStop: true },
+      ]);
+    });
+
+    act(() => {
+      setters.setRunEnd!(runEnd({ outcome: 'aborted', generationCreatedAt: 42 }));
+    });
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(ask).not.toHaveBeenCalled();
   });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { PrincipalType, PrincipalModel } from 'librechat-data-provider';
 import {
   logger,
+  getConfigRevision,
   BASE_CONFIG_PRINCIPAL_ID,
   isConfigRevisionConflict,
 } from '@librechat/data-schemas';
@@ -20,13 +21,14 @@ import type {
   TLangfusePromptSyncResult,
   TLangfusePromptErrorBody,
 } from 'librechat-data-provider';
-import type { MessageMethods } from '@librechat/data-schemas';
+import type { ConfigRevision, ConfigRecord, MessageMethods } from '@librechat/data-schemas';
 import type { Response } from 'express';
 import type { LangfusePromptConnection, LangfuseTextPromptSelector } from '~/langfuse/prompts';
 import type { LangfuseTenantDestination } from '~/langfuse/tenantDestinations';
 import type { LangfusePromptSyncRunner } from '~/langfuse/promptSyncRunner';
 import type { StoredBaseConfig } from '~/langfuse/promptSync';
 import type { ServerRequest } from '~/types/http';
+import type { ImageConfigDeps } from './config';
 import type { RecordAuditEntry } from './audit';
 import {
   isLangfuseConnectionAvailable,
@@ -53,7 +55,9 @@ import {
 } from '~/langfuse/prompts';
 import { redirectPolicyFor, resolveLangfuseHeaders } from '~/langfuse/utils';
 import { decryptConfigSecret, encryptConfigSecretFields } from './secrets';
+import { ConfigValidationError, withImageValidation } from './config';
 import { scopeHeadersToDestination } from '~/langfuse/destinations';
+import { trackLangfuseTransition } from '~/langfuse/tracking';
 import { resolveLangfuseSession } from '~/langfuse/session';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { createAdminAuditEmitter } from './audit';
@@ -89,12 +93,7 @@ export interface LangfuseAdminConfig extends StoredBaseConfig {
   updatedAt?: Date;
 }
 
-export interface AdminLangfuseDeps {
-  findConfigByPrincipal: (
-    principalType: PrincipalType,
-    principalId: string,
-    options?: { includeInactive?: boolean },
-  ) => Promise<LangfuseAdminConfig | null>;
+export interface AdminLangfuseDeps extends ImageConfigDeps {
   /**
    * Sets the fields in one compare-and-swap write, re-reading on a concurrent change. An
    * omitted priority keeps the stored one (Base merges first whatever its priority).
@@ -105,12 +104,14 @@ export interface AdminLangfuseDeps {
     principalModel: PrincipalModel,
     fields: Record<string, unknown>,
     priority?: number,
-  ) => Promise<LangfuseAdminConfig | null>;
+  ) => Promise<ConfigRecord | null>;
   toggleConfigActive: (
     principalType: PrincipalType,
     principalId: string,
     isActive: boolean,
-  ) => Promise<LangfuseAdminConfig | null>;
+    session?: undefined,
+    options?: { expectedRevision: ConfigRevision },
+  ) => Promise<ConfigRecord | null>;
   getMessages: MessageMethods['getMessages'];
   syncPromptCatalog: LangfusePromptSyncRunner;
   invalidateConfigCaches?: (tenantId?: string) => Promise<void>;
@@ -563,15 +564,13 @@ export function createAdminLangfuseHandlers(deps: AdminLangfuseDeps): {
         verifiedProjectId = verification.projectId;
       }
 
-      const fields: Record<string, unknown> = {
-        'langfuse.enabled': enabled,
-        'langfuse.destination': persistedDestination,
-        'langfuse.publicKey': publicKey,
-      };
-      if (verifiedProjectId) {
+      /** A toggle writes the switch alone: the connection it read may have been replaced
+       * since, and writing those fields back would pair them with the newer secret. */
+      const fields: Record<string, unknown> = { 'langfuse.enabled': enabled };
+      if (connectionChanged) {
+        fields['langfuse.destination'] = persistedDestination;
+        fields['langfuse.publicKey'] = publicKey;
         fields['langfuse.projectId'] = verifiedProjectId;
-      }
-      if (secretKey) {
         fields['langfuse.secretKey'] = secretKey;
       }
 
@@ -586,10 +585,16 @@ export function createAdminLangfuseHandlers(deps: AdminLangfuseDeps): {
       let activationError: unknown;
       if (updated?.isActive === false) {
         try {
-          const activated = await toggleConfigActive(
-            PrincipalType.ROLE,
-            BASE_CONFIG_PRINCIPAL_ID,
-            true,
+          const base = updated;
+          const activated = await withImageValidation(
+            deps,
+            base,
+            { ...base, isActive: true },
+            base,
+            () =>
+              toggleConfigActive(PrincipalType.ROLE, BASE_CONFIG_PRINCIPAL_ID, true, undefined, {
+                expectedRevision: getConfigRevision(base),
+              }),
           );
           if (activated) {
             updated = activated;
@@ -602,6 +607,11 @@ export function createAdminLangfuseHandlers(deps: AdminLangfuseDeps): {
         }
       }
 
+      /** Recorded before the audit and the activation error, since the patch has committed.
+       * Reactivating Base also restores its stored prompt-sync switch. */
+      if (updated) {
+        trackLangfuseTransition(req, existing, updated, isLangfusePromptSyncAvailable());
+      }
       const status = buildStatus(updated ?? existing);
       const changes = getConnectionChanges(
         stored,
@@ -649,6 +659,11 @@ export function createAdminLangfuseHandlers(deps: AdminLangfuseDeps): {
         },
       });
 
+      if (activationError instanceof ConfigValidationError) {
+        return res
+          .status(400)
+          .json({ code: 'CONFIG_OVERRIDE_INVALID', issues: activationError.issues });
+      }
       if (activationError) {
         throw activationError;
       }
@@ -748,6 +763,10 @@ export function createAdminLangfuseHandlers(deps: AdminLangfuseDeps): {
     }
 
     try {
+      /** Read only to compare product facts. A failed read records no fact. */
+      const previous = req.productTracking?.enabled
+        ? await findBaseConfig({ includeInactive: true }).catch(() => undefined)
+        : undefined;
       // Omitting priority preserves the stored value. The patch also keeps
       // an inactive base config inactive.
       const updated = await patchConfigFields(
@@ -756,6 +775,10 @@ export function createAdminLangfuseHandlers(deps: AdminLangfuseDeps): {
         PrincipalModel.ROLE,
         { 'langfuse.promptSync.enabled': parsedBody.data.enabled },
       );
+      /** Recorded before the audit, which can fail closed after the patch has committed. */
+      if (updated && previous !== undefined) {
+        trackLangfuseTransition(req, previous, updated, isLangfusePromptSyncAvailable());
+      }
 
       invalidateConfigCaches?.(getTenantId(req))?.catch((err) =>
         logger.error('[adminLangfuse] Cache invalidation failed after prompt sync update:', err),
@@ -769,8 +792,7 @@ export function createAdminLangfuseHandlers(deps: AdminLangfuseDeps): {
       });
 
       // An inactive config is invisible to `getConnection` (which reads
-      // without `includeInactive`), so report the same empty status here
-      // rather than echoing back fields nobody else can see.
+      // without `includeInactive`), so report the same empty status here.
       return res.status(200).json(buildStatus(updated?.isActive === false ? null : updated));
     } catch (error) {
       logger.error('[adminLangfuse] updatePromptSync error:', error);

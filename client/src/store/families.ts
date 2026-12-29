@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { createSearchParams } from 'react-router-dom';
+import { isRetiredEndpoint } from 'librechat-data-provider';
 import { LocalStorageKeys, isEphemeralAgentId, Constants } from 'librechat-data-provider';
 import {
   atom,
@@ -17,7 +18,9 @@ import {
   storeEndpointSettings,
   logger,
 } from '~/utils';
+import { EDITOR_PARAMS } from '~/components/Workspace/Editor/params';
 import { useSetConvoContext } from '~/Providers/SetConvoContext';
+import { canWriteAccountStorage } from '~/utils/storageOwner';
 
 const conversationByIndex = atomFamily<TConversation | null, string | number>({
   key: 'conversationByIndex',
@@ -31,11 +34,8 @@ const conversationByIndex = atomFamily<TConversation | null, string | number>({
           newValue,
           oldValue,
         });
-        if (newValue?.assistant_id != null && newValue.assistant_id) {
-          localStorage.setItem(
-            `${LocalStorageKeys.ASST_ID_PREFIX}${index}${newValue.endpoint}`,
-            newValue.assistant_id,
-          );
+        if (!canWriteAccountStorage()) {
+          return;
         }
         if (newValue?.agent_id != null && !isEphemeralAgentId(newValue.agent_id)) {
           localStorage.setItem(`${LocalStorageKeys.AGENT_ID_PREFIX}${index}`, newValue.agent_id);
@@ -68,6 +68,7 @@ const conversationByIndex = atomFamily<TConversation | null, string | number>({
           index === 0 &&
           !disableParams &&
           newValue.createdAt === '' &&
+          newValue.conversationId === Constants.NEW_CONVO &&
           JSON.stringify(newValue) !== JSON.stringify(oldValue) &&
           (oldValue as TConversation)?.conversationId === Constants.NEW_CONVO;
 
@@ -75,6 +76,14 @@ const conversationByIndex = atomFamily<TConversation | null, string | number>({
           const newParams = createChatSearchParams(newValue);
           if (newValue.chatProjectId) {
             newParams.set('projectId', newValue.chatProjectId);
+          }
+          /* The editor dialog's params ride along, so a reload still opens it. */
+          const current = new URLSearchParams(window.location.search);
+          for (const key of EDITOR_PARAMS) {
+            const value = current.get(key);
+            if (value != null) {
+              newParams.set(key, value);
+            }
           }
           const searchParams = createSearchParams(newParams);
           const url = `${window.location.pathname}?${searchParams.toString()}`;
@@ -106,8 +115,10 @@ const conversationEndpointByIndex = selectorFamily<EModelEndpoint | null, string
   key: 'conversationEndpointByIndex',
   get:
     (index: string | number) =>
-    ({ get }) =>
-      get(conversationByIndex(index))?.endpoint ?? null,
+    ({ get }) => {
+      const endpoint = get(conversationByIndex(index))?.endpoint ?? null;
+      return isRetiredEndpoint(endpoint) ? null : (endpoint as EModelEndpoint | null);
+    },
 });
 
 /** Returns `endpointType ?? endpoint`, matching the effective endpoint used for feature gating. */
@@ -117,7 +128,10 @@ const effectiveEndpointByIndex = selectorFamily<EModelEndpoint | null, string | 
     (index: string | number) =>
     ({ get }) => {
       const convo = get(conversationByIndex(index));
-      return convo?.endpointType ?? convo?.endpoint ?? null;
+      if (isRetiredEndpoint(convo?.endpoint) || isRetiredEndpoint(convo?.endpointType)) {
+        return null;
+      }
+      return (convo?.endpointType ?? convo?.endpoint ?? null) as EModelEndpoint | null;
     },
 });
 
@@ -145,14 +159,6 @@ const conversationAgentIdByIndex = selectorFamily<string | null, string | number
       get(conversationByIndex(index))?.agent_id ?? null,
 });
 
-const conversationAssistantIdByIndex = selectorFamily<string | null, string | number>({
-  key: 'conversationAssistantIdByIndex',
-  get:
-    (index: string | number) =>
-    ({ get }) =>
-      get(conversationByIndex(index))?.assistant_id ?? null,
-});
-
 const activePromptByIndex = atomFamily<string | undefined, string | number | null>({
   key: 'activePromptByIndex',
   default: undefined,
@@ -171,25 +177,6 @@ const showPlusPopoverFamily = atomFamily<boolean, string | number | null>({
 const showPromptsPopoverFamily = atomFamily<boolean, string | number | null>({
   key: 'showPromptsPopoverByIndex',
   default: false,
-});
-
-/**
- * Text handed to a conversation's composer by a surface the user is leaving —
- * today, a subagent thread continued into a chat of its own, where the panel
- * and its composer unmount as the destination opens.
- *
- * Keyed by conversation rather than by composer index because the handoff
- * outlives the navigation that carries it: a first visit resolves its record
- * before the route moves, so the destination's composer mounts commits later.
- * `useTextarea` drains it when that conversation's composer is on screen.
- *
- * Deliberately in memory rather than in the composer draft store: nothing the
- * user has not sent should be written to storage they asked not to use, and
- * draft restoration is itself gated on the Save Drafts preference.
- */
-const pendingComposerTextByConvoId = atomFamily<string | undefined, string>({
-  key: 'pendingComposerTextByConvoId',
-  default: undefined,
 });
 
 const globalAudioURLFamily = atomFamily<string | null, string | number | null>({
@@ -245,7 +232,7 @@ function useClearConvoState() {
   const clearAllConversations = useRecoilCallback(
     ({ reset, snapshot }) =>
       async (skipFirst?: boolean) => {
-        const conversationKeys = await snapshot.getPromise(conversationKeysAtom);
+        const conversationKeys = snapshot.getLoadable(conversationKeysAtom).valueMaybe() ?? [];
 
         for (const conversationKey of conversationKeys) {
           if (skipFirst === true && conversationKey == 0) {
@@ -255,7 +242,9 @@ function useClearConvoState() {
           reset(conversationByIndex(conversationKey));
         }
 
-        reset(conversationKeysAtom);
+        if (conversationKeys.length > 0) {
+          reset(conversationKeysAtom);
+        }
       },
     [],
   );
@@ -299,7 +288,6 @@ export default {
   conversationModelByIndex,
   conversationSpecByIndex,
   conversationAgentIdByIndex,
-  conversationAssistantIdByIndex,
   conversationByKeySelector,
   useClearConvoState,
   useCreateConversationAtom,
@@ -312,6 +300,5 @@ export default {
   showPlusPopoverFamily,
   activePromptByIndex,
   showPromptsPopoverFamily,
-  pendingComposerTextByConvoId,
   updateConversationSelector,
 };

@@ -1,16 +1,13 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "baseUrl": ".",
-    "module": "commonjs",
-    "moduleResolution": "node"
-  },
   "ts-node": {
     "esm": false,
     "transpileOnly": true,
+    "moduleTypes": {
+      "../../vendor/code/*.js": "cjs"
+    },
     "compilerOptions": {
-      "module": "commonjs",
-      "moduleResolution": "node"
+      "module": "commonjs"
     }
   }
 }

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { HumanMessage } from '@librechat/agents/langchain';
+import { resolveSubagents } from 'librechat-data-provider';
 import type { Agent, RunFileProvenance, TFile, TAgentsEndpoint } from 'librechat-data-provider';
 import type { SubagentExecutionContext } from '@librechat/agents';
 import type { BaseMessage } from '@librechat/agents/langchain';
@@ -15,6 +16,7 @@ import type { RunArtifactDescriptor } from '~/files/code/publication';
 import type { RunFileSnapshotStore } from './snapshots';
 import type { RunFileMessageEncoder } from './encode';
 import { createRunFileManifest, describeRunFiles } from './manifest';
+import { RunFileAccessError, RunFileExpiredError } from './members';
 
 export interface SharedRunArtifact {
   id: string;
@@ -26,28 +28,29 @@ export interface SharedRunArtifact {
 /** Whether a root agent's run shares files with its subagents under the deployment policy. */
 export function isRunFileSharingRequested({
   policy,
+  capabilities,
   agent,
 }: {
   policy?: TAgentsEndpoint['fileSharing'];
+  capabilities: readonly string[];
   agent: Pick<Agent, 'subagents'>;
 }): boolean {
-  return (
-    policy?.enabled === true &&
-    agent.subagents?.enabled === true &&
-    agent.subagents.shareFiles === true
-  );
+  const subagents = resolveSubagents(agent.subagents, capabilities);
+  return policy?.enabled === true && subagents?.enabled === true && subagents.shareFiles === true;
 }
 
 export function getAuthorizedRunFileSnapshot({
   policy,
+  capabilities,
   agent,
   files,
 }: {
   policy?: TAgentsEndpoint['fileSharing'];
+  capabilities: readonly string[];
   agent: Pick<Agent, 'subagents'>;
   files: readonly TFile[];
 }): readonly TFile[] | undefined {
-  return isRunFileSharingRequested({ policy, agent }) ? files : undefined;
+  return isRunFileSharingRequested({ policy, capabilities, agent }) ? files : undefined;
 }
 
 export interface RunFilePreparation {
@@ -59,6 +62,8 @@ export interface RunFilePreparation {
 
 export interface RunFileSessionDeps {
   policy?: TAgentsEndpoint['fileSharing'];
+  /** Request-scoped deployment gates, applied to stored root and descendant settings. */
+  capabilities: readonly string[];
   userId: string;
   tenantId?: string;
   createdAt: number;
@@ -132,6 +137,11 @@ export interface RunFileSession {
     artifact: CapturedRunArtifact,
     codeExecutionContext?: RunArtifactDescriptor['codeExecutionContext'],
   ) => Promise<boolean>;
+  recordFiles?: (
+    agentId: string,
+    context: SubagentExecutionContext | undefined,
+    files: readonly TFile[],
+  ) => TFile[];
   withCodeExecution: <T>(
     agentId: string,
     context: SubagentExecutionContext | undefined,
@@ -151,7 +161,11 @@ export interface RunFileSession {
     signal: AbortSignal,
     mode?: RunFileReadMode,
   ) => Promise<void>;
-  actorFor: (agentId: string, context?: SubagentExecutionContext) => RunFileActor;
+  actorFor: (
+    agentId: string,
+    context?: SubagentExecutionContext,
+    purpose?: 'tools',
+  ) => RunFileActor;
   close: () => Promise<void>;
   isActive: () => boolean;
 }
@@ -167,7 +181,8 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
   const lifetime = new AbortController();
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   let runSignal: AbortSignal | undefined;
-  let closing: Promise<void> | undefined;
+  let cleanup: Promise<void> | undefined;
+  let ended = false;
   const codeOperations = new Map<string, Promise<void>>();
   const codeSignals = new Map<string, AbortSignal>();
   const preparations = new Map<string, number>();
@@ -184,10 +199,11 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
     const allowed = new Set<string>();
     for (const id of agentIds) {
       const agent = deps.getAgent(id);
-      if (!agent?.subagents?.enabled) continue;
-      if (agent.subagents.allowSelf !== false) allowed.add(id);
-      for (const childId of agent.subagents.agent_ids ?? []) allowed.add(childId);
-      for (const graph of agent.subagents.graphs ?? []) {
+      const subagents = resolveSubagents(agent?.subagents, deps.capabilities);
+      if (!subagents?.enabled) continue;
+      if (subagents.allowSelf !== false) allowed.add(id);
+      for (const childId of subagents.agent_ids ?? []) allowed.add(childId);
+      for (const graph of subagents.graphs ?? []) {
         for (const member of graph.agent_ids) allowed.add(member);
       }
     }
@@ -201,10 +217,11 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
     signal?: AbortSignal,
   ): boolean {
     const root = deps.getAgent(agentIds[0]);
+    const rootSubagents = resolveSubagents(root?.subagents, deps.capabilities);
     if (
       deps.policy?.enabled !== true ||
-      root?.subagents?.enabled !== true ||
-      root.subagents.shareFiles !== true
+      rootSubagents?.enabled !== true ||
+      rootSubagents.shareFiles !== true
     )
       return false;
     if (scope != null) {
@@ -232,22 +249,35 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
     });
     runSignal = signal;
     signal?.addEventListener('abort', endRun, { once: true });
-    expiryTimer = setTimeout(endRun, Math.max(0, deps.createdAt + deps.policy.ttlMs - Date.now()));
+    expiryTimer = setTimeout(expire, Math.max(0, deps.createdAt + deps.policy.ttlMs - Date.now()));
     expiryTimer.unref?.();
     if (signal?.aborted) endRun();
     return true;
   }
 
-  function actorFor(agentId: string, context?: SubagentExecutionContext): RunFileActor {
-    if (!scope || !manifest) throw new Error('Run file sharing is not active.');
-    lifetime.signal.throwIfAborted();
-    if (context == null) return { executionId: scope.runId, agentId };
-    const leaf = context.ancestry[context.ancestry.length - 1];
-    const registered = leaf && contexts.get(leaf.subagentRunId);
-    if (!registered || lineageKey(context) !== lineageKey(registered)) {
-      throw new Error('The child execution is not authorized for this shared-file run.');
+  function actorFor(
+    agentId: string,
+    context?: SubagentExecutionContext,
+    purpose?: 'tools',
+  ): RunFileActor {
+    if (!scope || !manifest) throw new RunFileAccessError('Run file sharing is not active.');
+    if (ended) throw new RunFileAccessError('This shared-file run has expired.');
+    if (purpose !== 'tools') lifetime.signal.throwIfAborted();
+    let executionId = scope.runId;
+    if (context != null) {
+      const leaf = context.ancestry[context.ancestry.length - 1];
+      const registered = leaf && contexts.get(leaf.subagentRunId);
+      if (!registered || lineageKey(context) !== lineageKey(registered)) {
+        throw new RunFileAccessError(
+          'The child execution is not authorized for this shared-file run.',
+        );
+      }
+      executionId = leaf.subagentRunId;
     }
-    return { executionId: leaf.subagentRunId, agentId };
+    if (purpose === 'tools' && !members.get(executionId)?.includes(agentId)) {
+      throw new RunFileAccessError('This agent execution cannot access the shared-file run.');
+    }
+    return { executionId, agentId };
   }
 
   function lineageKey(context: SubagentExecutionContext): string {
@@ -374,9 +404,12 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
     codeExecutionContext?: RunArtifactDescriptor['codeExecutionContext'],
   ): Promise<boolean> {
     if (!manifest || !context) return false;
-    const actor = actorFor(agentId, context);
-    const key = JSON.stringify(actor);
+    const actor = actorFor(agentId, context, 'tools');
     const incomingFiles = (artifact.files ?? []).filter((file) => file.inherited !== true);
+    // Stored skills can return an image or edit metadata without any sandbox output.
+    if (incomingFiles.length === 0) return true;
+    lifetime.signal.throwIfAborted();
+    const key = JSON.stringify(actor);
     const operationSignal = codeSignals.get(key);
     const captureSignal = operationSignal
       ? AbortSignal.any([lifetime.signal, operationSignal])
@@ -419,6 +452,26 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
       }
     }
     return true;
+  }
+
+  function recordFiles(
+    agentId: string,
+    context: SubagentExecutionContext | undefined,
+    incoming: readonly TFile[],
+  ): TFile[] {
+    if (!manifest || !context || incoming.length === 0) return [];
+    const actor = actorFor(agentId, context, 'tools');
+    const recorded: TFile[] = [];
+    try {
+      for (const file of incoming) {
+        const entry = manifest.recordFile(actor, file);
+        if (entry) recorded.push(entry);
+      }
+    } catch (error) {
+      if (ended || !(error instanceof RunFileExpiredError)) throw error;
+      return [];
+    }
+    return recorded;
   }
 
   function withCodeExecution<T>(
@@ -492,11 +545,19 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
 
   async function complete(input: RunFilePreparation, result: { content: string }) {
     if (!manifest) return result;
-    const memberFiles = await Promise.all(
-      input.memberAgentIds.map((agentId) =>
-        manifest!.getFiles(actorFor(agentId, input.executionContext), input.signal),
-      ),
+    const actors = input.memberAgentIds.map((agentId) =>
+      actorFor(agentId, input.executionContext, 'tools'),
     );
+    let memberFiles: TFile[][];
+    try {
+      memberFiles = await Promise.all(
+        actors.map((actor) => manifest!.getFiles(actor, input.signal)),
+      );
+    } catch (error) {
+      input.signal.throwIfAborted();
+      if (ended || !(error instanceof RunFileExpiredError)) throw error;
+      return result;
+    }
     const ancestry = input.executionContext.ancestry;
     const executionId = ancestry[ancestry.length - 1]?.subagentRunId;
     const published = [
@@ -520,7 +581,8 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
     mode: RunFileReadMode = 'refresh',
   ) {
     if (!manifest) return;
-    const actor = actorFor(agentId, context);
+    const actor = actorFor(agentId, context, 'tools');
+    lifetime.signal.throwIfAborted();
     const revision = nextPreparation(actor);
     await deps.prepareAgent({
       actor,
@@ -535,24 +597,31 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
     void close();
   }
 
-  function close(): Promise<void> {
-    if (closing) return closing;
+  // File expiry releases snapshots immediately. The live graph still needs its registered
+  // identities to authorize independent tools until the run actually ends.
+  function expire(): Promise<void> {
+    if (cleanup) return cleanup;
     clearTimeout(expiryTimer);
-    runSignal?.removeEventListener('abort', endRun);
-    lifetime.abort(new Error('This shared-file run has expired. Attach the file to a new turn.'));
+    lifetime.abort(new RunFileExpiredError());
     codeOperations.clear();
     codeSignals.clear();
     manifest?.close();
     staged.clear();
-    contexts.clear();
-    members.clear();
     preparations.clear();
     resumedExecutions.clear();
-    closing = deps.snapshots.close().catch(() => {
+    cleanup = deps.snapshots.close().catch(() => {
       if (scope)
         deps.audit?.({ action: 'cleanup_failed', scope, executionId: scope.runId, fileIds: [] });
     });
-    return closing;
+    return cleanup;
+  }
+
+  function close(): Promise<void> {
+    ended = true;
+    runSignal?.removeEventListener('abort', endRun);
+    contexts.clear();
+    members.clear();
+    return expire();
   }
 
   return {
@@ -561,6 +630,7 @@ export function createRunFileSession(deps: RunFileSessionDeps): RunFileSession {
     complete,
     list,
     capture,
+    recordFiles,
     withCodeExecution,
     publish,
     prepareTools,

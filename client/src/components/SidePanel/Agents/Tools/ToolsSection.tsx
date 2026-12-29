@@ -1,8 +1,15 @@
-import { useState, useMemo, useCallback } from 'react';
-import { Plus } from 'lucide-react';
+import { useId, useState, useMemo, useEffect, useCallback } from 'react';
+import { Wrench, Plus } from 'lucide-react';
 import { useFormContext, useWatch } from 'react-hook-form';
-import { Label, OGDialog, OGDialogTemplate, useToastContext } from '@librechat/client';
 import {
+  EmptyState,
+  InfoHoverCard,
+  OGDialog,
+  OGDialogTemplate,
+  useToastContext,
+} from '@librechat/client';
+import {
+  Constants,
   PermissionTypes,
   Permissions,
   SkillsScope,
@@ -12,7 +19,9 @@ import {
 } from 'librechat-data-provider';
 import type { TPlugin } from 'librechat-data-provider';
 import type { CapabilityFileCounts } from './items/capabilities';
-import type { AgentItem } from './items/types';
+import type { AgentItem, BuiltinItem } from './items/types';
+import type { SecretLine } from '~/components/Secrets/line';
+import type { LoadFailure } from '~/hooks/useLoadFailure';
 import type { AgentForm } from '~/common';
 import {
   useAgentFileEntries,
@@ -20,17 +29,29 @@ import {
   useResolvedSkills,
   useUninstallToolCredentials,
 } from './hooks';
-import { useSkillsInfiniteQuery, useDeleteAgentAction } from '~/data-provider';
+import {
+  useAgentSecretsQuery,
+  useDeleteAgentAction,
+  useSkillsInfiniteQuery,
+} from '~/data-provider';
 import { setSubagentsEnabled, removeHandoffs } from './items/orchestration';
+import { allowsSecrets, isStoredAgent } from '~/components/Secrets/shown';
+import { AddButton, RowHead } from '~/components/Workspace/Page/Section';
+import { compareMCPServerNames } from '~/components/MCP/mcpServerUtils';
+import { useWorkspace } from '~/components/Workspace/presentation';
 import { requiresFileManagerRemoval } from './items/capabilities';
+import { getMemoryChoice, getMemoryLabel } from './items/memory';
 import { useRemoveMCPTool, useVisibleTools } from '~/hooks/MCP';
 import ToolsMarketplaceDialog from './ToolsMarketplaceDialog';
+import { KIND_ORDER, mcpAllToken } from './items/selectors';
+import { useSecretLine } from '~/components/Secrets/line';
 import { computeToggleAction } from './items/mutations';
 import { useLocalize, useHasAccess } from '~/hooks';
 import { useAgentPanelContext } from '~/Providers';
+import { Panel, isEphemeralAgent } from '~/common';
 import ItemDialog from './ItemDialog/ItemDialog';
-import { mcpAllToken } from './items/selectors';
-import { isEphemeralAgent } from '~/common';
+import Secrets from '~/components/Secrets/Entry';
+import { LoadError } from '~/components/ui';
 import SkillsSection from './SkillsSection';
 import SkillsDialog from './SkillsDialog';
 import ToolRow from './ToolRow';
@@ -38,6 +59,9 @@ import ToolRow from './ToolRow';
 interface Props {
   agentId: string;
 }
+
+const isMemoryItem = (item: AgentItem): item is BuiltinItem =>
+  item.kind === 'builtin' && item.id === AgentCapabilities.memory;
 
 export default function ToolsSection({ agentId }: Props) {
   const localize = useLocalize();
@@ -49,19 +73,47 @@ export default function ToolsSection({ agentId }: Props) {
   const [pendingMcpRemoval, setPendingMcpRemoval] = useState<string | null>(null);
 
   const { control, getValues, setValue } = useFormContext<AgentForm>();
-  const { agentsConfig, regularTools, mcpServersMap } = useAgentPanelContext();
+  const { activePanel, agentsConfig, regularTools, mcpServersMap, catalogFailure } =
+    useAgentPanelContext();
+  const isStored = isStoredAgent(agentId);
+  const mayUseSecrets = allowsSecrets(agentsConfig);
+  const { data: secretsData } = useAgentSecretsQuery(agentId, isStored && agentsConfig != null);
+  /** Where the operator turned secrets off, the way to those saved before stays, to remove them. */
+  const showsSecrets = isStored && (mayUseSecrets || (secretsData?.secrets.length ?? 0) > 0);
+  const codingSecrets = mayUseSecrets
+    ? (secretsData?.secrets.filter(({ uses }) => uses.coding).length ?? 0)
+    : 0;
+  const secretLine = useSecretLine(secretsData, !mayUseSecrets);
+  const secretsOf = (item: AgentItem): SecretLine | undefined => {
+    if (item.kind === 'mcp') {
+      return secretLine(`${Constants.mcp_prefix}${item.server.serverName}`);
+    }
+    if (item.kind === 'builtin' && item.id === AgentCapabilities.execute_code) {
+      return codingSecrets > 0
+        ? { text: localize('com_ui_secret_count_used', { count: codingSecrets }) }
+        : undefined;
+    }
+    return item.kind === 'tool' || item.kind === 'builtin' ? secretLine(item.id) : undefined;
+  };
+  /** The page of the secrets opens from the dialogs here, which would otherwise stay above it. */
+  const isAway = activePanel === Panel.secrets;
+  useEffect(() => {
+    if (!isAway) return;
+    setOpen(false);
+    setDialogItem(null);
+  }, [isAway]);
   const mcpServerNames = useMemo(() => Array.from(mcpServersMap?.keys() ?? []), [mcpServersMap]);
   const { removeTool: removeMCPTool } = useRemoveMCPTool({ serverNames: mcpServerNames });
   const deleteAgentAction = useDeleteAgentAction({
     onSuccess: () => {
       showToast({
-        message: localize('com_assistants_delete_actions_success'),
+        message: localize('com_ui_delete_action_success'),
         status: 'success',
       });
     },
     onError: (error) => {
       showToast({
-        message: (error as Error).message || localize('com_assistants_delete_actions_error'),
+        message: (error as Error).message || localize('com_ui_delete_action_error'),
         status: 'error',
       });
     },
@@ -99,7 +151,7 @@ export default function ToolsSection({ agentId }: Props) {
 
   const uninstallToolCredentials = useUninstallToolCredentials();
 
-  const { selected, tools } = useAgentItems({
+  const { catalog, selected, tools } = useAgentItems({
     agentId,
     skills: resolvedSkills,
     skillsPermission: showSkills,
@@ -129,9 +181,18 @@ export default function ToolsSection({ agentId }: Props) {
           setDialogItem(item);
           break;
         case 'subagents':
-          setValue('subagents', setSubagentsEnabled(getValues('subagents'), patch.enabled), {
-            shouldDirty: true,
-          });
+          setValue(
+            'subagents',
+            setSubagentsEnabled(getValues('subagents'), patch.enabled, agentsConfig?.capabilities),
+            { shouldDirty: true },
+          );
+          break;
+        case 'graphs-remove':
+          setValue(
+            'subagents',
+            { ...getValues('subagents'), graphsEnabled: false },
+            { shouldDirty: true },
+          );
           break;
         case 'handoffs-remove':
           setValue('edges', removeHandoffs(getValues('edges')), { shouldDirty: true });
@@ -175,7 +236,13 @@ export default function ToolsSection({ agentId }: Props) {
           break;
       }
     },
-    [getValues, setValue, uninstallToolCredentials, opensFileManagerOnRemove],
+    [
+      getValues,
+      setValue,
+      uninstallToolCredentials,
+      opensFileManagerOnRemove,
+      agentsConfig?.capabilities,
+    ],
   );
 
   const confirmMcpRemoval = useCallback(() => {
@@ -208,39 +275,63 @@ export default function ToolsSection({ agentId }: Props) {
     mcpServersMap ?? new Map(),
   );
 
-  /** MCP servers still referenced by the agent's tools but absent from the available
-   * servers map (removed from config, or a legacy server-only token). The catalog is
-   * built from available servers, so these would otherwise be invisible and
-   * unremovable — surface them as removable "needs setup" rows, mirroring the old
-   * UnconfiguredMCPTool. */
-  const orphanedMcpItems = useMemo<AgentItem[]>(
-    () =>
-      attachedMcpServers
-        .filter((name) => mcpServersMap?.has(name) !== true)
-        .map((name) => ({
+  /** The attachable catalog omits consume-only servers, but their persisted
+   * tools still run through shared agents. Show every attached server absent
+   * from the selected catalog, retaining live metadata when available. */
+  const unlistedMcpItems = useMemo<AgentItem[]>(() => {
+    const listed = new Set(selected.filter((item) => item.kind === 'mcp').map((item) => item.id));
+    return attachedMcpServers
+      .filter((name) => !listed.has(name))
+      .map((name) => {
+        const server = mcpServersMap?.get(name);
+        return {
           kind: 'mcp',
           id: name,
-          name,
-          description: '',
+          name: server?.metadata?.name || name,
+          description: server?.metadata?.description ?? '',
           iconKey: 'mcp',
-          status: 'needs_setup',
+          status: server?.isConfigured ? undefined : 'needs_setup',
           toolCount: 0,
-          server: {
+          server: server ?? {
             serverName: name,
             tools: [],
             isConfigured: false,
             isConnected: false,
             metadata: { name, pluginKey: name, description: '' } as TPlugin,
           },
-        })),
-    [attachedMcpServers, mcpServersMap],
-  );
+        };
+      });
+  }, [attachedMcpServers, mcpServersMap, selected]);
+
+  const memoryTool = useWatch({ control, name: 'memory' });
+  const memoryAccess = useWatch({ control, name: 'memory_access' });
+  /** Listed whatever the choice is: an agent without the memory tool can still read memories. */
+  const listed = useMemo(() => {
+    const memory = catalog.find(isMemoryItem);
+    if (!memory) {
+      return selected;
+    }
+    const choice = getMemoryChoice({ memory: memoryTool, memory_access: memoryAccess });
+    const item: BuiltinItem = { ...memory, detail: getMemoryLabel(choice) };
+    return [...selected.filter((entry) => !isMemoryItem(entry)), item];
+  }, [catalog, selected, memoryTool, memoryAccess]);
 
   /** MCP rows show how many of the server's tools are enabled for this agent, not
    * the total the server exposes, so the count reflects what the agent can use. */
   const toolItems = useMemo(() => {
     const enabled = new Set(tools);
-    const withCounts = selected
+    const sortsServers = unlistedMcpItems.length > 0;
+    const combined = [...listed, ...unlistedMcpItems].sort((a, b) => {
+      const kindDiff = KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind);
+      if (kindDiff !== 0) {
+        return kindDiff;
+      }
+      if (sortsServers && a.kind === 'mcp' && b.kind === 'mcp') {
+        return compareMCPServerNames(a.name, a.id, b.name, b.id);
+      }
+      return 0;
+    });
+    return combined
       .filter((item) => item.kind !== 'skill')
       .map((item) =>
         item.kind === 'mcp'
@@ -252,8 +343,7 @@ export default function ToolsSection({ agentId }: Props) {
             }
           : item,
       );
-    return [...withCounts, ...orphanedMcpItems];
-  }, [selected, orphanedMcpItems, tools]);
+  }, [listed, unlistedMcpItems, tools]);
   const skillItems = useMemo(() => selected.filter((item) => item.kind === 'skill'), [selected]);
 
   return (
@@ -264,10 +354,13 @@ export default function ToolsSection({ agentId }: Props) {
         emptyLabel={localize('com_ui_tools_empty')}
         emptyHint={localize('com_ui_tools_empty_hint')}
         items={toolItems}
+        failure={tools.length > 0 ? catalogFailure : null}
         onAdd={() => setOpen(true)}
         onInfo={setDialogItem}
         onRemove={handleQuickRemove}
+        secretsOf={secretsOf}
       />
+      {showsSecrets && <Secrets secrets={secretsData?.secrets} isOff={!mayUseSecrets} />}
       {showSkills && (
         <SkillsSection
           items={skillItems}
@@ -294,9 +387,9 @@ export default function ToolsSection({ agentId }: Props) {
           title={localize('com_ui_delete_action')}
           className="max-w-[28.125rem]"
           main={
-            <Label className="text-start text-sm font-medium">
+            <p className="text-text-primary text-start text-sm font-medium">
               {localize('com_ui_delete_action_confirm')}
-            </Label>
+            </p>
           }
           selection={{
             selectHandler: confirmActionRemoval,
@@ -319,9 +412,9 @@ export default function ToolsSection({ agentId }: Props) {
           title={localize('com_ui_delete_tool')}
           className="max-w-[28.125rem]"
           main={
-            <Label className="text-start text-sm font-medium">
+            <p className="text-text-primary text-start text-sm font-medium">
               {localize('com_ui_delete_tool_confirm')}
-            </Label>
+            </p>
           }
           selection={{
             selectHandler: confirmMcpRemoval,
@@ -341,9 +434,13 @@ interface SelectedSectionProps {
   emptyLabel: string;
   emptyHint: string;
   items: AgentItem[];
+  /** Set when some of the agent's tools could not be looked up, so the list may be short. */
+  failure?: LoadFailure | null;
   onAdd: () => void;
   onInfo: (item: AgentItem) => void;
   onRemove: (item: AgentItem) => void;
+  /** Which secrets of the agent an item uses, in a few words. */
+  secretsOf: (item: AgentItem) => SecretLine | undefined;
 }
 
 function SelectedSection({
@@ -352,46 +449,88 @@ function SelectedSection({
   emptyLabel,
   emptyHint,
   items,
+  failure,
   onAdd,
   onInfo,
   onRemove,
+  secretsOf,
 }: SelectedSectionProps) {
   const localize = useLocalize();
+  const workspace = useWorkspace();
+  const headingId = useId();
+  const notice = failure != null && (
+    <LoadError
+      beside
+      className="mb-1.5"
+      title={localize('com_ui_tools_load_error')}
+      failure={failure}
+    />
+  );
+  if (workspace) {
+    /* A page row: the label, a line about it while it is empty, and Add at the end. */
+    return (
+      <div className="flex flex-col pb-2">
+        <RowHead label={title} info={emptyHint}>
+          <AddButton label={addLabel} onClick={onAdd} />
+        </RowHead>
+        {notice}
+        {items.length > 0 && (
+          <ul className="-mx-2 flex flex-col">
+            {items.map((item) => (
+              <li key={`${item.kind}:${item.id}`}>
+                <ToolRow
+                  item={item}
+                  onInfo={onInfo}
+                  onRemove={isMemoryItem(item) ? undefined : onRemove}
+                  secrets={secretsOf(item)}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+  }
   return (
-    <div className="mb-3 flex flex-col">
-      <div className="mb-1 flex items-center justify-between">
-        <label className="text-text-secondary text-2xs block font-medium tracking-wide uppercase">
-          {title}
-        </label>
+    <section aria-labelledby={headingId} className="mb-3 flex flex-col">
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <h3
+            id={headingId}
+            className="text-text-secondary text-2xs truncate font-medium tracking-wide uppercase"
+          >
+            {title}
+          </h3>
+          <InfoHoverCard text={emptyHint} />
+        </div>
         <button
           type="button"
           onClick={onAdd}
           aria-label={addLabel}
-          className="text-text-secondary hover:bg-surface-secondary hover:text-text-primary focus-visible:ring-ring-primary inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition focus:outline-hidden focus-visible:ring-2"
+          data-return-focus
+          className="text-text-secondary hover:bg-surface-secondary hover:text-text-primary focus-visible:ring-focus-control inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition focus:outline-hidden focus-visible:ring-2"
         >
           <Plus className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
           {localize('com_ui_add')}
         </button>
       </div>
+      {notice}
       {items.length === 0 ? (
-        <button
-          type="button"
-          onClick={onAdd}
-          className="border-border-medium text-text-secondary hover:border-border-heavy hover:bg-surface-secondary hover:text-text-primary focus-visible:ring-ring-primary flex w-full flex-col items-center gap-1 rounded-xl border border-dashed px-2 py-4 transition-colors focus:outline-hidden focus-visible:ring-2"
-        >
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          <span className="text-xs">{emptyLabel}</span>
-          <span className="text-text-secondary text-2xs">{emptyHint}</span>
-        </button>
+        !notice && <EmptyState icon={Wrench} title={emptyLabel} />
       ) : (
         <ul className="flex flex-col gap-1.5">
           {items.map((item) => (
             <li key={`${item.kind}:${item.id}`}>
-              <ToolRow item={item} onInfo={onInfo} onRemove={onRemove} />
+              <ToolRow
+                item={item}
+                onInfo={onInfo}
+                onRemove={isMemoryItem(item) ? undefined : onRemove}
+                secrets={secretsOf(item)}
+              />
             </li>
           ))}
         </ul>
       )}
-    </div>
+    </section>
   );
 }

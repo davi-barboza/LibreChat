@@ -1,12 +1,9 @@
+import { logger } from '@librechat/data-schemas';
 import { EToolResources } from 'librechat-data-provider';
 import type { AgentToolResources } from 'librechat-data-provider';
 
-/**
- * Every `EToolResources` member that can carry `file_ids` on an agent document.
- * `code_interpreter` is intentionally omitted — it's part of `EToolResources`
- * for the Assistants API but not a key of the agent-side `AgentToolResources`
- * shape, so including it would be a type lie and generate dead MongoDB clauses.
- */
+import { convertOcrToContextInPlace } from './legacy';
+
 export const TOOL_RESOURCE_KEYS: ReadonlyArray<keyof AgentToolResources> = [
   EToolResources.execute_code,
   EToolResources.file_search,
@@ -99,4 +96,110 @@ export function stripFileIdsFromToolResources(
     removedCount += before - resource.file_ids.length;
   }
   return { tool_resources, removedCount };
+}
+
+type OwnedFileRecord = {
+  file_id: string;
+  user?: { toString(): string } | string | null;
+};
+
+/**
+ * Removes file IDs from `tool_resources` unless they already exist on the agent
+ * or are owned by an allowed uploader. Rejects on lookup failure so a transient
+ * read error can never be mistaken for missing files.
+ */
+export async function pruneToolResourceFileIds({
+  tool_resources,
+  ownerIds,
+  existingToolResources,
+  logPrefix,
+  getFiles,
+}: {
+  tool_resources: AgentToolResources | undefined | null;
+  ownerIds: string | { toString(): string } | Array<string | { toString(): string }>;
+  existingToolResources?: AgentToolResources | null;
+  logPrefix: string;
+  getFiles: (
+    filter: { file_id: { $in: string[] } },
+    sort: null,
+    select: { file_id: 1; user: 1 },
+  ) => Promise<OwnedFileRecord[] | null | undefined>;
+}): Promise<number> {
+  const referencedFileIds = collectToolResourceFileIds(tool_resources);
+  if (referencedFileIds.length === 0) {
+    return 0;
+  }
+  const ownerIdSet = new Set(
+    (Array.isArray(ownerIds) ? ownerIds : [ownerIds])
+      .filter(Boolean)
+      .map((ownerId) => ownerId.toString()),
+  );
+  const existingFileIds = new Set(collectToolResourceFileIds(existingToolResources ?? {}));
+
+  const files = await getFiles({ file_id: { $in: referencedFileIds } }, null, {
+    file_id: 1,
+    user: 1,
+  });
+  if (!Array.isArray(files)) {
+    throw new Error('File ownership check returned an invalid result');
+  }
+  const allowedIds = new Set(
+    files
+      .filter((file) => {
+        if (!file.user) {
+          return false;
+        }
+        return existingFileIds.has(file.file_id) || ownerIdSet.has(file.user.toString());
+      })
+      .map((file) => file.file_id),
+  );
+  const disallowedIds = referencedFileIds.filter((id) => !allowedIds.has(id));
+  if (disallowedIds.length > 0) {
+    logger.warn(`${logPrefix} Pruning ${disallowedIds.length} invalid file reference(s)`);
+    return stripFileIdsFromToolResources(tool_resources, disallowedIds).removedCount;
+  }
+  return 0;
+}
+
+/**
+ * Builds the `tool_resources` an Agent copy starts from. Every agent-scoped
+ * file partition the source holds is carried onto the duplicate, so Code
+ * Interpreter, File Search and image-edit uploads survive the copy instead of
+ * being dropped. Returns `undefined` when the source holds none, which leaves
+ * the Agent schema default in place.
+ *
+ * Each partition is copied rather than aliased, so the ownership pruning the
+ * duplicate path runs afterwards cannot reach back into the source document.
+ * Ownership itself is decided there, not here.
+ *
+ * Legacy `ocr` uploads fold into `context` through the same converter the rest
+ * of the Agent pipeline uses.
+ */
+export function resolveDuplicateToolResources(
+  tool_resources: AgentToolResources | undefined | null,
+): AgentToolResources | undefined {
+  if (!tool_resources || typeof tool_resources !== 'object' || Array.isArray(tool_resources)) {
+    return undefined;
+  }
+  const duplicate: AgentToolResources = {};
+  for (const key of TOOL_RESOURCE_KEYS) {
+    const resource = tool_resources[key];
+    if (!resource || typeof resource !== 'object' || Array.isArray(resource)) {
+      continue;
+    }
+    duplicate[key] = {
+      ...resource,
+      ...(Array.isArray(resource.file_ids) && { file_ids: [...resource.file_ids] }),
+      ...(Array.isArray(resource.files) && { files: [...resource.files] }),
+      ...('vector_store_ids' in resource &&
+        Array.isArray(resource.vector_store_ids) && {
+          vector_store_ids: [...resource.vector_store_ids],
+        }),
+    };
+  }
+  if (Object.keys(duplicate).length === 0) {
+    return undefined;
+  }
+  convertOcrToContextInPlace({ tool_resources: duplicate });
+  return duplicate;
 }

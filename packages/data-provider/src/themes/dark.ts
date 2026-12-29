@@ -167,7 +167,7 @@ export const darkTheme: IThemeRGB = {
   'rgb-button-neutral-text': '255 255 240', // #fffff0
   'rgb-button-neutral-hover': '66 66 66', // #424242 (gray-600)
   'rgb-link-inline': '82 160 255', // #52a0ff
-  'rgb-toast-edge': '67 90 111', // #435a6f
+  'rgb-toast-edge': '0 0 0', // #000000
   'rgb-stroke-ink': '255 255 255', // #ffffff at 30%
   'rgb-file-document': '255 85 136', // #ff5588
   'rgb-file-sheet': '16 163 127', // #10a37f
@@ -186,10 +186,10 @@ export const darkTheme: IThemeRGB = {
   'rgb-syntax-comment': '144 144 144', // #909090
   'rgb-syntax-meta': '166 166 166', // #a6a6a6
   'rgb-syntax-builtin': '233 149 12', // #e9950c
-  'rgb-syntax-keyword': '46 149 211', // #2e95d3
+  'rgb-syntax-keyword': '49 151 212', // #3197d4
   'rgb-syntax-string': '0 166 125', // #00a67d
-  'rgb-syntax-attr': '223 48 121', // #df3079
-  'rgb-syntax-title': '242 44 61', // #f22c3d
+  'rgb-syntax-attr': '230 94 151', // #e65e97
+  'rgb-syntax-title': '245 87 100', // #f55764
 
   /** Categorical series scale — the same eight hues stepped for the #212121
    *  surface: worst adjacent CVD ΔE 13.0, normal-vision ΔE 19.0, all ≥ 3:1.

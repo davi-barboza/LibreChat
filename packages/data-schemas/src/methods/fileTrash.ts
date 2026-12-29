@@ -1,0 +1,418 @@
+import type {
+  FileListSortOrder,
+  FilePageOptions,
+  TrashPage,
+  TrashedFile,
+} from 'librechat-data-provider';
+import type { QueryFilter, Model, SortOrder } from 'mongoose';
+import type { IMongoFile } from '~/types';
+import { buildCursorPredicate, decodeFileCursor, encodeFileCursor } from './fileCursor';
+import { deletionCutoff, getSettledSearchUploads } from './fileStorage';
+import { createDatabaseClock } from './resourceLock';
+import { escapeRegExp } from '~/utils/string';
+
+type Scope = { userId: string; tenantId?: string | null };
+type Target = Scope & { fileId: string };
+type TrashRecord = {
+  user: string;
+  file_id: string;
+  tenantId?: string;
+  source?: string;
+  purgeStartedAt: Date;
+  /** The Trash deadline to give back if this attempt removes nothing. Absent when an earlier
+   *  attempt may have removed something, or when the deadline had already passed. */
+  restorableUntil?: Date;
+};
+type StoredTrash = Omit<TrashedFile, 'trashedAt' | 'purgeAfter' | 'deletion'> & {
+  _id: { toString(): string };
+  trashedAt: Date;
+  purgeAfter: Date;
+  purgeStartedAt?: Date | null;
+  purgeRetryable?: boolean;
+  storageOperations?: { deletionPending?: boolean; heartbeat?: Date };
+};
+
+const DEFAULT_LEASE_HOURS = 24;
+
+function getLeaseEnd(now: Date, leaseHours = DEFAULT_LEASE_HOURS): Date {
+  return new Date(now.getTime() - leaseHours * 3_600_000);
+}
+
+/** A trashed record that still exists was not deleted. Says what became of an attempt. */
+function getDeletionState(
+  { purgeStartedAt, purgeRetryable, storageOperations }: StoredTrash,
+  leaseEnd: Date,
+  heartbeatCutoff?: Date,
+): TrashedFile['deletion'] {
+  if (storageOperations?.heartbeat && heartbeatCutoff) {
+    return storageOperations.heartbeat > heartbeatCutoff ? 'running' : 'failed';
+  }
+  if (purgeStartedAt != null) {
+    return !purgeRetryable && purgeStartedAt > leaseEnd ? 'running' : 'failed';
+  }
+  return storageOperations?.deletionPending ? 'failed' : undefined;
+}
+
+export type ListTrashedFilesOptions = Scope &
+  FilePageOptions & {
+    cursor?: string;
+    search?: string;
+    sortOrder?: FileListSortOrder;
+    includeTotal?: boolean;
+    cursorFormat?: 'opaque' | 'legacy';
+    /** After this long without an answer, a purge claim counts as failed. */
+    leaseHours?: number;
+  };
+
+interface FileTrashMethods {
+  isTrashedFilePath(userId: string, paths: string[]): Promise<boolean>;
+  /** Takes local paths, and full URLs for images kept in remote storage. */
+  isTrashedImagePath(userId: string, paths: string[]): Promise<boolean>;
+  hasOtherImageReference(userId: string, path: string, fileId: string): Promise<boolean>;
+  /** Search uploads without an answer count as finished when they started before `settledBefore`. */
+  trashFile(target: Target, now: Date, purgeAfter: Date, settledBefore?: Date): Promise<boolean>;
+  restoreFile(target: Target, now: Date): Promise<boolean>;
+  /** Keeps files whose deletion started, so a failed one can be tried again. */
+  listTrashedFiles(scope: ListTrashedFilesOptions, now?: Date): Promise<TrashPage>;
+  /** `untouched` says the attempt removed nothing, which returns the file to plain Trash. */
+  retryTrashedFile(record: TrashRecord, untouched?: boolean): Promise<void>;
+  failTrashedFiles(targets: Target[]): Promise<void>;
+  claimTrashedFile(now: Date, target?: Target, leaseHours?: number): Promise<TrashRecord | null>;
+}
+
+export function createFileTrashMethods(mongoose: typeof import('mongoose')): FileTrashMethods {
+  const readTime = createDatabaseClock(mongoose);
+  const files = () => mongoose.models.File as Model<IMongoFile>;
+  const owner = ({ userId, tenantId }: Scope) => ({ user: userId, tenantId: tenantId ?? null });
+
+  async function isTrashedFilePath(userId: string, paths: string[]) {
+    return (
+      (await files().exists({
+        user: userId,
+        filepath: { $in: paths },
+        trashedAt: { $ne: null },
+      })) != null
+    );
+  }
+
+  // Query and fragment decorate an image URL without identifying different bytes.
+  function physicalPaths(userId: string, paths: string[], remote = false) {
+    const prefix = `/images/${userId}/`;
+    const clean = [...new Set(paths.map((path) => path.split(/[?#]/, 1)[0]))];
+    return clean
+      .filter((path) => {
+        const index = path.lastIndexOf(prefix);
+        const name = index < 0 ? '' : path.slice(index + prefix.length);
+        return (
+          (remote ? /^https?:\/\//.test(path) : path.startsWith('/')) &&
+          name !== '' &&
+          name !== '.' &&
+          name !== '..' &&
+          !/[/\\]/.test(name)
+        );
+      })
+      .map((path) => new RegExp(`^${escapeRegExp(path)}(?:[?#]|$)`));
+  }
+
+  async function isTrashedImagePath(userId: string, paths: string[]) {
+    return (
+      (await files().exists({
+        user: userId,
+        trashedAt: { $ne: null },
+        $or: [
+          { source: { $in: ['local', null] }, filepath: { $in: physicalPaths(userId, paths) } },
+          {
+            source: { $nin: ['local', null] },
+            filepath: { $in: physicalPaths(userId, paths, true) },
+          },
+        ],
+      })) != null
+    );
+  }
+
+  async function hasOtherImageReference(userId: string, path: string, fileId: string) {
+    return (
+      (await files().exists({
+        user: userId,
+        file_id: { $ne: fileId },
+        source: { $in: ['local', null] },
+        filepath: { $in: physicalPaths(userId, [path]) },
+        purgeStartedAt: null,
+      })) != null
+    );
+  }
+
+  async function trashFile(target: Target, now: Date, purgeAfter: Date, settledBefore?: Date) {
+    const scope = { ...owner(target), file_id: target.fileId, trashedAt: null };
+    const source = await files()
+      .findOne(scope)
+      .select('expiresAt expiredAt storageOperations')
+      .lean();
+    if (!source) return false;
+    const searchUploads = getSettledSearchUploads(source.storageOperations, settledBefore);
+    if (!searchUploads) return false;
+    const deadline = new Date(
+      Math.min(
+        purgeAfter.getTime(),
+        source.expiredAt?.getTime() ?? Infinity,
+        source.expiresAt?.getTime() ?? Infinity,
+      ),
+    );
+    if (deadline <= now) return false;
+    // Match both observed deadlines so a concurrent lease update cannot be overwritten.
+    const result = await files().updateOne(
+      {
+        ...scope,
+        expiredAt: source.expiredAt ?? null,
+        expiresAt: source.expiresAt ?? null,
+        'storageOperations.deleting': null,
+        'storageOperations.deletionPending': { $ne: true },
+        ...(searchUploads.length > 0
+          ? { 'storageOperations.provisioning': { $eq: searchUploads.map(({ token }) => token) } }
+          : { 'storageOperations.provisioning.0': { $exists: false } }),
+      },
+      {
+        $set: { trashedAt: now, purgeAfter: deadline },
+        $rename: { expiresAt: 'trashUploadExpiry' },
+      },
+      { timestamps: false },
+    );
+    return result.modifiedCount === 1;
+  }
+
+  async function restoreFile(target: Target, now: Date) {
+    const result = await files().updateOne(
+      {
+        ...owner(target),
+        file_id: target.fileId,
+        trashedAt: { $ne: null },
+        purgeAfter: { $gt: now },
+        purgeStartedAt: null,
+        'storageOperations.deleting': null,
+        'storageOperations.deletionPending': { $ne: true },
+      },
+      {
+        $rename: { trashUploadExpiry: 'expiresAt' },
+        $unset: { trashedAt: 1, purgeAfter: 1 },
+      },
+      { timestamps: false },
+    );
+    return result.modifiedCount === 1;
+  }
+
+  async function listTrashedFiles(
+    {
+      limit = 100,
+      before,
+      cursor,
+      search,
+      sortOrder = 'desc',
+      includeTotal = false,
+      cursorFormat = 'opaque',
+      leaseHours,
+      ...scope
+    }: ListTrashedFilesOptions,
+    now = new Date(),
+  ): Promise<TrashPage> {
+    let decoded = null;
+    if (cursor) {
+      decoded = decodeFileCursor(cursor, {
+        sortBy: 'trashedAt',
+        sortOrder,
+        allowLegacyTimestamp: true,
+      });
+    } else if (before) {
+      decoded = {
+        sortBy: 'trashedAt' as const,
+        sortOrder,
+        value: new Date(before.time),
+        id: before.id,
+      };
+    }
+
+    // A deadline alone would hide a failure: claiming ends it, and it can pass after one.
+    const baseScope: Record<string, unknown> = {
+      ...owner(scope),
+      trashedAt: { $exists: true, $ne: null },
+      $or: [
+        { purgeAfter: { $gt: now } },
+        { purgeStartedAt: { $ne: null } },
+        { 'storageOperations.deletionPending': true },
+      ],
+    };
+    const filterClauses: Record<string, unknown>[] = [];
+    if (search) {
+      const pattern = new RegExp(escapeRegExp(search), 'i');
+      filterClauses.push({ $or: [{ filename: pattern }, { originalName: pattern }] });
+    }
+
+    const baseFilter: QueryFilter<IMongoFile> =
+      filterClauses.length > 0 ? { $and: [baseScope, ...filterClauses] } : baseScope;
+    const leaseEnd = getLeaseEnd(now, leaseHours);
+    const pageFilter: QueryFilter<IMongoFile> = decoded
+      ? {
+          $and: [
+            baseScope,
+            ...filterClauses,
+            buildCursorPredicate(decoded, { nullableField: false }),
+          ],
+        }
+      : baseFilter;
+
+    const direction: SortOrder = sortOrder === 'asc' ? 1 : -1;
+    const shouldCount = includeTotal && !decoded;
+
+    const [rows, total] = await Promise.all([
+      files()
+        .find(pageFilter)
+        .select(
+          'file_id filename originalName context type bytes trashedAt purgeAfter ' +
+            'purgeStartedAt purgeRetryable storageOperations.deletionPending storageOperations.heartbeat',
+        )
+        .sort({ trashedAt: direction, _id: direction })
+        .limit(limit + 1)
+        .lean<StoredTrash[]>(),
+      shouldCount ? files().countDocuments(baseFilter) : Promise.resolve(undefined),
+    ]);
+
+    const more = rows.length > limit;
+    if (more) rows.pop();
+    const cutoff = rows.some((row) => row.storageOperations?.heartbeat)
+      ? deletionCutoff(await readTime())
+      : undefined;
+    const last = rows[rows.length - 1];
+    let nextCursor: string | null = null;
+    if (more && last) {
+      if (cursorFormat === 'legacy' && sortOrder === 'desc') {
+        nextCursor = `${last.trashedAt.getTime()}.${last._id.toString()}`;
+      } else {
+        nextCursor = encodeFileCursor({
+          sortBy: 'trashedAt',
+          sortOrder,
+          value: last.trashedAt,
+          id: last._id.toString(),
+        });
+      }
+    }
+    return {
+      files: rows.map((stored) => {
+        const deletion = getDeletionState(stored, leaseEnd, cutoff);
+        const {
+          _id,
+          purgeStartedAt: _startedAt,
+          purgeRetryable: _retryable,
+          storageOperations: _operations,
+          ...row
+        } = stored;
+        return {
+          ...row,
+          trashedAt: row.trashedAt.toISOString(),
+          purgeAfter: row.purgeAfter.toISOString(),
+          ...(deletion && { deletion }),
+        };
+      }),
+      nextCursor,
+      ...(total !== undefined ? { total } : {}),
+    };
+  }
+
+  /** A claimed file cannot be restored after provider cleanup has started. An abandoned
+   * claim becomes retryable; provider-level deletion still owns the storage lock. */
+  async function claimTrashedFile(now: Date, target?: Target, leaseHours?: number) {
+    const leaseEnd = getLeaseEnd(now, leaseHours);
+    // The record as it was: whether this is the first attempt decides what a failure may undo.
+    const record = await files()
+      .findOneAndUpdate(
+        {
+          ...(target
+            ? { ...owner(target), file_id: target.fileId }
+            : { purgeAfter: { $lte: now } }),
+          trashedAt: { $ne: null },
+          $or: [
+            {
+              'storageOperations.heartbeat': { $lte: deletionCutoff(await readTime()) },
+              ...(target
+                ? {}
+                : { $or: [{ purgeStartedAt: null }, { purgeStartedAt: { $lt: now } }] }),
+            },
+            {
+              'storageOperations.heartbeat': null,
+              $or: [
+                { purgeStartedAt: null },
+                { purgeStartedAt: { $lte: leaseEnd } },
+                target
+                  ? { purgeRetryable: true }
+                  : { purgeRetryable: true, purgeStartedAt: { $lt: now } },
+              ],
+            },
+          ],
+        },
+        { $set: { purgeStartedAt: now }, $min: { purgeAfter: now }, $unset: { purgeRetryable: 1 } },
+        { returnDocument: 'before', timestamps: false, sort: { purgeAfter: 1 } },
+      )
+      .select({ text: 0 })
+      .lean();
+    if (!record) return null;
+    const { purgeStartedAt, purgeAfter } = record;
+    const untried = purgeStartedAt == null && purgeAfter != null && purgeAfter > now;
+    return {
+      ...record,
+      user: record.user.toString(),
+      purgeStartedAt: now,
+      purgeRetryable: undefined,
+      purgeAfter: purgeAfter != null && purgeAfter < now ? purgeAfter : now,
+      ...(untried && { restorableUntil: purgeAfter }),
+    };
+  }
+
+  async function retryTrashedFile(record: TrashRecord, untouched?: boolean) {
+    const claim = {
+      file_id: record.file_id,
+      user: record.user,
+      tenantId: record.tenantId ?? null,
+      purgeStartedAt: record.purgeStartedAt,
+    };
+    if (untouched && record.restorableUntil && record.restorableUntil > new Date()) {
+      const released = await files().updateOne(
+        { ...claim, 'storageOperations.deletionPending': { $ne: true } },
+        {
+          $set: { purgeAfter: record.restorableUntil },
+          $unset: { purgeStartedAt: 1, purgeRetryable: 1 },
+        },
+        { timestamps: false },
+      );
+      if (released.modifiedCount === 1) return;
+    }
+    await files().updateOne(claim, { $set: { purgeRetryable: true } }, { timestamps: false });
+  }
+
+  /**
+   * For a delete that did not claim these files through Trash and failed after removing part of
+   * them: those in Trash are marked like a failed purge, so restore is not offered for them.
+   */
+  async function failTrashedFiles(targets: Target[]): Promise<void> {
+    if (targets.length === 0) return;
+    /* A `file_id` is not unique across people, so each record is matched with its owner. */
+    await files().updateMany(
+      {
+        $or: targets.map((target) => ({ ...owner(target), file_id: target.fileId })),
+        trashedAt: { $ne: null },
+        purgeStartedAt: null,
+      },
+      { $set: { purgeStartedAt: new Date(), purgeRetryable: true } },
+      { timestamps: false },
+    );
+  }
+
+  return {
+    failTrashedFiles,
+    isTrashedFilePath,
+    isTrashedImagePath,
+    hasOtherImageReference,
+    trashFile,
+    restoreFile,
+    listTrashedFiles,
+    claimTrashedFile,
+    retryTrashedFile,
+  };
+}

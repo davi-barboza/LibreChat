@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { EModelEndpoint } from 'librechat-data-provider';
 import type { Request, RequestHandler, Response as HttpResponse } from 'express';
 import type { ResponseOwner } from '@librechat/data-schemas';
 import type { createBackgroundResponseService, BackgroundResponseResult } from './background';
@@ -7,6 +8,11 @@ import { validateResponseRequest, sendResponsesErrorResponse } from './service';
 import { createAgentRunEnvelope, AgentRunEnvelopeError } from '../envelope';
 import { getBackgroundResponseWorkerRecord } from './worker';
 import { responseTenantId } from './scope';
+
+type RequestedAgent = NonNullable<Parameters<typeof validateResponseRequest>[1]>['agent'];
+
+/** A request as key sign-in leaves it. */
+type KeyRequest = Request & { apiKeyId?: { toString(): string }; apiKeyBound?: boolean };
 
 export interface BackgroundResponseHttpDependencies {
   /** Fail before any durable reservation; ordinary and worker execution do not use producer admission. */
@@ -22,8 +28,21 @@ function owner(req: Request): ResponseOwner | null {
   return user?.id ? { userId: user.id, tenantId: responseTenantId(user.tenantId) } : null;
 }
 
+type StoredResult = Extract<BackgroundResponseResult, { ok: true }>['response'];
+
+/**
+ * A stored response as a route sends it. A channel reads why its run failed inside the server;
+ * the public API has no such field.
+ */
+export function publicResponse({
+  reason: _reason,
+  ...response
+}: StoredResult): Omit<StoredResult, 'reason'> {
+  return response;
+}
+
 function send(res: HttpResponse, result: BackgroundResponseResult, accepted = false): void {
-  if (result.ok) return void res.status(accepted ? 202 : 200).json(result.response);
+  if (result.ok) return void res.status(accepted ? 202 : 200).json(publicResponse(result.response));
   return void sendResponsesErrorResponse(
     res,
     result.status,
@@ -61,7 +80,11 @@ export function createBackgroundResponseHttpHandlers(deps: BackgroundResponseHtt
           'server_error',
           'response_service_unavailable',
         );
-      const validation = validateResponseRequest(req.body);
+      const validation = validateResponseRequest(req.body, {
+        agent: (req as Request & { agent?: RequestedAgent }).agent,
+        toolSchemaLimits: (req as ServerRequest).config?.endpoints?.[EModelEndpoint.agents]
+          ?.responsesToolSchemaLimits,
+      });
       if (!validation.valid || !validation.request)
         return void sendResponsesErrorResponse(
           res,
@@ -70,7 +93,7 @@ export function createBackgroundResponseHttpHandlers(deps: BackgroundResponseHtt
           'invalid_request',
         );
       const principal = owner(req);
-      const key = (req as Request & { apiKeyId?: { toString(): string } }).apiKeyId;
+      const { apiKeyId: key, apiKeyBound }: KeyRequest = req;
       if (!principal || !key)
         return void sendResponsesErrorResponse(
           res,
@@ -97,7 +120,7 @@ export function createBackgroundResponseHttpHandlers(deps: BackgroundResponseHtt
         });
         return send(
           res,
-          await deps.service(req).create(envelope, idempotency, key.toString()),
+          await deps.service(req).create(envelope, idempotency, key.toString(), apiKeyBound),
           true,
         );
       } catch (error) {

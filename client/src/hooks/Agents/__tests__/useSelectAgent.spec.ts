@@ -33,15 +33,15 @@ jest.mock('~/Providers/AgentsMapContext', () => ({
   useAgentsMapContext: jest.fn(() => mockAgentsMap),
 }));
 
-jest.mock('~/utils', () => ({
-  logger: { log: jest.fn() },
-  specDisplayFieldReset: {
-    spec: null,
-    iconURL: null,
-    modelLabel: null,
-    greeting: undefined,
-  },
-}));
+jest.mock('~/utils', () => {
+  const endpoints = jest.requireActual('~/utils/endpoints');
+  return {
+    logger: { log: jest.fn() },
+    getModelSpecPreset: endpoints.getModelSpecPreset,
+    resolveAgentSpec: endpoints.resolveAgentSpec,
+    specDisplayFieldReset: endpoints.specDisplayFieldReset,
+  };
+});
 
 import { resetCatalogWarmup, useCatalogReady } from '~/hooks/useCatalogWarmup';
 import useSelectAgent from '../useSelectAgent';
@@ -93,9 +93,9 @@ describe('useSelectAgent', () => {
     consoleError.mockRestore();
   });
 
-  it('keeps the composer for the assistants path as well', async () => {
+  it('starts a fresh chat when selecting an agent from a retired chat', async () => {
     mockGetConversation.mockResolvedValue({
-      endpoint: EModelEndpoint.assistants,
+      endpoint: 'assistants',
     } as TConversation);
     mockFetchQuery.mockResolvedValue({ id: 'agent-1', name: 'Full Agent' });
     const { result } = renderHook(() => useSelectAgent());
@@ -108,6 +108,20 @@ describe('useSelectAgent', () => {
     expect(mockNewConversation.mock.calls[0][0].keepComposerState).toBeUndefined();
     expect(mockFetchQuery).not.toHaveBeenCalled();
   });
+
+  it.each([EModelEndpoint.agents, EModelEndpoint.openAI])(
+    'hands the pick over as a change of the open chat’s target (from %s)',
+    async (endpoint) => {
+      mockGetConversation.mockResolvedValue({ conversationId: 'new', endpoint } as TConversation);
+      const { result } = renderHook(() => useSelectAgent());
+
+      await act(async () => {
+        await result.current.onSelect('agent-1');
+      });
+
+      expect(mockNewConversation).toHaveBeenCalledWith(expect.objectContaining({ retarget: true }));
+    },
+  );
 
   it('clears model spec display fields when selecting an agent', async () => {
     mockGetConversation.mockResolvedValue({

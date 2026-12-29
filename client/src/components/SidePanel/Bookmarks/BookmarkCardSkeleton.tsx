@@ -1,7 +1,14 @@
 import { Skeleton } from '@librechat/client';
+import { useWorkspace } from '~/components/Workspace/presentation';
+import { TileSkeletons } from '~/components/Workspace/Skeletons';
 
-/** Mirrors BookmarkCard: drag handle, then the tag name */
+/** Mirrors the list: a grid of tiles on the page; in the sidebar the card, a drag handle and
+ *  then the tag name */
 export default function BookmarkCardSkeleton({ count = 6 }: { count?: number }) {
+  const workspace = useWorkspace();
+  if (workspace) {
+    return <TileSkeletons lines={1} meta />;
+  }
   return (
     <div className="flex flex-col gap-2" aria-hidden="true">
       {Array.from({ length: count }, (_, i) => (

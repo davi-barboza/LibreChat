@@ -12,6 +12,13 @@ const jwt = require('jsonwebtoken');
 
 // ── Mocks ──────────────────────────────────────────────────────────────
 
+jest.mock('../checkBan', () => (req, res, next) => {
+  if (req.user?.id === 'blocked') {
+    return res.status(403).json({ message: 'Blocked' });
+  }
+  next();
+});
+
 let mockPassportError = null;
 let mockRegisteredStrategies = new Set(['jwt']);
 /** The post-mint retirement read; defaults to an account no recovery has touched. */
@@ -81,6 +88,7 @@ jest.mock('@librechat/api', () => {
     normalizeContextValue(req.headers?.['x-correlation-id']);
   return {
     isEnabled: jest.fn(() => false),
+    continueAfterAccountCheck: actualApi.continueAfterAccountCheck,
     createRequiredTwoFactorGate: actualApi.createRequiredTwoFactorGate,
     createTermsAcceptanceGate: actualApi.createTermsAcceptanceGate,
     createTermsRouteGate: actualApi.createTermsRouteGate,
@@ -213,6 +221,20 @@ describe('requireJwtAuth tenant context chaining', () => {
     expect(getTenantId()).toBeUndefined();
   });
 
+  it('applies the account block to signed-in reads and allows logout', async () => {
+    const visit = (method, baseUrl, path) =>
+      new Promise((resolve) => {
+        const req = mockReq({ id: 'blocked' }, { method, baseUrl, path });
+        const res = mockRes();
+        res.json.mockImplementation((body) => resolve(body));
+        requireJwtAuth(req, res, () => resolve('allowed'));
+      });
+
+    await expect(visit('GET', '/api/messages', '/')).resolves.toEqual({ message: 'Blocked' });
+    await expect(visit('GET', '/api/share', '/')).resolves.toEqual({ message: 'Blocked' });
+    await expect(visit('POST', '/api/auth', '/logout')).resolves.toBe('allowed');
+  });
+
   it('sets ALS tenant context after passport auth succeeds', async () => {
     const tenantId = await runAuth({ tenantId: 'tenant-abc', role: 'user' });
     expect(tenantId).toBe('tenant-abc');
@@ -234,6 +256,7 @@ describe('requireJwtAuth tenant context chaining', () => {
   });
 
   it('blocks protected API access for unenrolled local users', async () => {
+    mockGetAppConfig.mockResolvedValueOnce({ twoFactor: { setupTtlSeconds: 45 } });
     isTwoFactorEnrollmentRequired.mockReturnValue(true);
     const req = mockReq(
       { id: 'user-123', provider: 'local', twoFactorEnabled: false },
@@ -245,7 +268,9 @@ describe('requireJwtAuth tenant context chaining', () => {
     requireJwtAuth(req, res, next);
     await flushPolicy();
 
-    expect(generateTwoFactorSetupToken).toHaveBeenCalledWith('user-123', process.env.JWT_SECRET);
+    expect(generateTwoFactorSetupToken).toHaveBeenCalledWith('user-123', process.env.JWT_SECRET, {
+      setupTtlSeconds: 45,
+    });
     expect(clearCloudFrontCookies).toHaveBeenCalledWith(res, {
       userId: 'user-123',
       tenantId: undefined,

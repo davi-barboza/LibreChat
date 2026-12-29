@@ -23,6 +23,12 @@ html[data-input-modality='pointer'] .lc-field:not([aria-invalid='true']):focus-v
   border-color: rgb(var(--border-light) / var(--border-light-alpha, 1));
 }
 
+/* `border-light` has the color of a tray's own fill in dark, where the field would vanish. */
+html[data-input-modality='pointer'] .lc-field-tray:not([aria-invalid='true']):focus,
+html[data-input-modality='pointer'] .lc-field-tray:not([aria-invalid='true']):focus-visible {
+  border-color: rgb(var(--border-medium) / var(--border-medium-alpha, 1));
+}
+
 @container style(--theme-field-focus-style: border) {
   html[data-input-modality='pointer'] .lc-field:not([aria-invalid='true']):is(:root *):focus,
   html[data-input-modality='pointer']
@@ -141,6 +147,19 @@ html[data-input-modality='pointer'] .lc-field.webkit-dark-styles:focus-visible {
     &.composer-text {
       font-size: max(16px, var(--markdown-font-size, var(--font-size-base, 1rem)));
     }
+  }
+}
+
+/* The floored text needs a field tall enough to hold it. At a small UI scale the field height roles
+   shrink with the root font size (20px at 0.5) while the text above stays at 16px and fills the
+   field edge to edge, so on touch devices the roles (`h-theme-field`, `h-theme-field-lg`,
+   `h-theme-auth-field`) never draw under one 16px line at a 1.5 line height, 24px, the floor the
+   Button height already keeps. A field beside a Button stays one height with it. The floor sits on
+   the roles rather than as a minimum on the field, so a field a caller sizes to share a row (the
+   `inline` variant, an explicit height beside icon buttons) keeps that row's height. */
+@media (any-pointer: coarse) {
+  :root {
+    --lc-field-floor: 24px;
   }
 }
 

@@ -53,10 +53,16 @@ function settledEvidenceForReceipt(
     return {
       clientRequestId: receipt.clientRequestId,
       status: 'admitted',
+      ...(receipt.generationCreatedAt != null && {
+        generationCreatedAt: receipt.generationCreatedAt,
+      }),
+      ...(receipt.userMessageId && { userMessageId: receipt.userMessageId }),
+      ...(receipt.responseMessageId && { responseMessageId: receipt.responseMessageId }),
       ...(receipt.effectivePredecessorCreatedAt != null && {
         effectivePredecessorCreatedAt: receipt.effectivePredecessorCreatedAt,
       }),
       ...(receipt.rootPredecessor === true && { rootPredecessor: true }),
+      ...(receipt.afterStop === true && { afterStop: true }),
     };
   }
   if (receipt.status === 'admitted') {
@@ -179,6 +185,7 @@ export function reconcileServerQueuedTurns(
         ...(receipt.expectedPredecessorCreatedAt != null && {
           expectedPredecessorCreatedAt: receipt.expectedPredecessorCreatedAt,
         }),
+        ...(receipt.afterStop === true && { afterStop: true }),
         ...(files != null && files.length > 0 && { files }),
         ...(receipt.quotes != null && receipt.quotes.length > 0 && { quotes: receipt.quotes }),
         ...(receipt.manualSkills != null &&
@@ -193,6 +200,7 @@ export function reconcileServerQueuedTurns(
           id: receipt.queuedTurnId,
           status,
           revision: receipt.revision,
+          ...(receipt.waiting === true && { waiting: true }),
           ...(boundaryPending && {
             uncertainSince: optimistic?.server?.uncertainSince ?? Date.now(),
           }),

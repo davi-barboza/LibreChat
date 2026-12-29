@@ -1,13 +1,20 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import {
+  Constants,
   ErrorTypes,
   SystemRoles,
   ContentTypes,
   ViolationTypes,
   EModelEndpoint,
 } from 'librechat-data-provider';
-import type { Agent, TConversation, TMessage } from 'librechat-data-provider';
+import type {
+  Agent,
+  TMessage,
+  AgentDisplay,
+  TConversation,
+  EndpointsDropParamsMap,
+} from 'librechat-data-provider';
 import type { ReactElement } from 'react';
 import { AgentsMapContext } from '~/Providers/AgentsMapContext';
 import { MessageContext } from '~/Providers/MessageContext';
@@ -21,8 +28,14 @@ let mockEndpointsData: Record<string, Record<string, unknown>> | undefined = {
   openAI: { userProvide: true },
 };
 let mockStartupData: {
-  compactionEnabled: boolean;
-  interface?: { contextUsage?: boolean; currency?: { code: string; rate: number } };
+  compactionEnabled?: boolean;
+  interface?: {
+    parameters?: boolean;
+    contextUsage?: boolean;
+    currency?: { code: string; rate: number };
+  };
+  modelSpecs?: { enforce: boolean };
+  endpointsDropParamsMap?: EndpointsDropParamsMap;
   balance?: { enabled: boolean; display: string };
 } = {
   compactionEnabled: false,
@@ -50,19 +63,19 @@ jest.mock('~/hooks', () => ({
   useHasAccess: ({ permission }: { permission: string }) => mockAccess[permission] === true,
 }));
 
-jest.mock('@librechat/chat/components', () => ({
-  ...jest.requireActual('@librechat/chat/components'),
-  /** Mirrors the real hook's contract — a grid style plus a ref — without pulling `useMediaQuery`
-   *  and its `matchMedia` dependency into a spec that asserts copy, not motion. */
-  useExpandCollapse: (isExpanded: boolean) => ({
-    style: {
-      display: 'grid',
-      gridTemplateRows: isExpanded ? '1fr' : '0fr',
-      opacity: isExpanded ? 1 : 0,
-    },
-    ref: { current: null },
-  }),
+jest.mock('~/hooks/MCP', () => ({
+  useMCPServerNames: () => [],
+  useMCPIconMap: () => new Map(),
+  useMCPTitleMap: () => new Map([['sales', 'Sales figures']]),
 }));
+
+let mockPresetTargets: AgentDisplay[] = [];
+jest.mock('~/data-provider/Agents/queries', () => ({
+  useModelSpecHandoffsQuery: () => ({ data: mockPresetTargets }),
+}));
+afterEach(() => {
+  mockPresetTargets = [];
+});
 
 jest.mock('~/data-provider', () => ({
   useGetEndpointsQuery: jest.fn(() => ({ data: mockEndpointsData })),
@@ -174,6 +187,15 @@ describe('LibreChat attachment limits', () => {
     expect(screen.getByText(detail)).toBeVisible();
   });
 
+  it('does not blame the provider for a file over the size limit for its model', () => {
+    const detail =
+      'The attached file "big.csv" is over the 4.5 MB limit for a file sent to this model. Remove it or attach a smaller file, then try again.';
+    renderError(detail, providerMessage);
+    expect(screen.getByText(catalog.com_error_attachment_limit)).toBeInTheDocument();
+    expect(screen.queryByText('OpenAI could not complete this request.')).not.toBeInTheDocument();
+    expect(screen.getByText(detail)).toBeVisible();
+  });
+
   it.each(['attachment count', 'total attachment size', 'extracted document text'])(
     'does not blame the provider for the local %s limit',
     (label) => {
@@ -278,6 +300,35 @@ describe('Error — reader-facing provider and fallback copy', () => {
     expect(screen.getByText(catalog[key])).toBeInTheDocument();
     expect(screen.getByText(info)).toBeInTheDocument();
     expectReadable();
+  });
+
+  it.each([
+    [ErrorTypes.MODEL_RATE_LIMIT, 'com_error_model_rate_limit'],
+    [ErrorTypes.MODEL_NOT_FOUND, 'com_error_model_not_found'],
+  ])('keeps a long, multi-line gateway explanation of %s in view', (type, key) => {
+    const info = [
+      'You reached the budget assigned to your team for this month; it resets on the first.',
+      'To keep working now, request a higher budget at https://service.example.com/ai/budget and include your user id, the model you were using and the reason you need more.',
+    ].join('\n');
+    renderError({ type, info });
+
+    expect(info.length).toBeGreaterThan(240);
+    expect(screen.getByText(catalog[key])).toBeInTheDocument();
+    expect(
+      screen.getByText((_, element) => element?.textContent === info && element.tagName === 'DIV'),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: catalog.com_error_details_provider }),
+    ).not.toBeInTheDocument();
+    expectReadable();
+  });
+
+  it('does not promise that waiting clears a rate or spending limit', () => {
+    renderError({ type: ErrorTypes.MODEL_RATE_LIMIT });
+
+    const headline = screen.getByText(catalog.com_error_model_rate_limit);
+    expect(headline.textContent).toMatch(/rate or spending limit/);
+    expect(headline.textContent).not.toMatch(/wait a moment/i);
   });
 
   it('keeps provider text for a LangChain code without localized copy, minus the URL', () => {
@@ -624,7 +675,7 @@ describe('Error — user key and limits', () => {
       renderError(
         {
           type: ErrorTypes.INVALID_BASE_URL,
-          message: 'Base URL for OpenRouter targets a restricted address.',
+          message: 'The base URL for OpenRouter cannot be used.',
         },
         customRow,
       );
@@ -998,6 +1049,58 @@ describe('Error — manual compaction', () => {
   });
 });
 
+describe('Error: output budget exhausted', () => {
+  it.each([
+    ['the code alone', JSON.stringify({ type: ErrorTypes.OUTPUT_BUDGET_EXHAUSTED })],
+    [
+      'the failed-run text the server persists',
+      `An error occurred while processing the request: ${JSON.stringify({
+        type: ErrorTypes.OUTPUT_BUDGET_EXHAUSTED,
+      })}`,
+    ],
+  ])('renders the reasoning-budget notice from %s', (_label, text) => {
+    renderError(text, { endpoint: EModelEndpoint.google, model: 'gemini-3-pro' } as TMessage);
+
+    expect(screen.getByText(catalog.com_error_output_budget_exhausted)).toBeInTheDocument();
+  });
+});
+
+describe('Error: model stopped without an answer', () => {
+  it.each([
+    [ErrorTypes.MODEL_TOOL_CALL_FAILED, catalog.com_error_model_tool_call_failed],
+    [ErrorTypes.TOOL_CALL_TRUNCATED, catalog.com_error_tool_call_truncated],
+    [ErrorTypes.MODEL_NO_ANSWER, catalog.com_error_model_no_answer],
+  ])('renders the localized notice for %s', (type, copy) => {
+    renderError(JSON.stringify({ type }), {
+      endpoint: EModelEndpoint.google,
+      model: 'gemini-3-pro',
+    } as TMessage);
+
+    expect(screen.getByText(copy)).toBeInTheDocument();
+  });
+});
+
+describe('Error: files the code tool did not get', () => {
+  it.each([
+    [EModelEndpoint.bedrock, 'AWS Bedrock'],
+    [EModelEndpoint.openAI, 'OpenAI'],
+  ])('does not say that %s failed', (endpoint, provider) => {
+    for (const [type, copy] of [
+      [ErrorTypes.CODE_FILES_REFUSED, catalog.com_error_code_files_refused],
+      [ErrorTypes.CODE_FILES_RATE_LIMITED, catalog.com_error_code_files_rate_limited],
+    ]) {
+      const { container, unmount } = renderError(JSON.stringify({ type }), {
+        endpoint,
+        model: 'some-model',
+      } as TMessage);
+
+      expect(screen.getByText(copy)).toBeInTheDocument();
+      expect(container).not.toHaveTextContent(provider);
+      unmount();
+    }
+  });
+});
+
 describe('Error — identity of the row an error part belongs to', () => {
   const failedTurn = { endpoint: EModelEndpoint.anthropic, model: 'claude-sonnet-4-5' } as TMessage;
 
@@ -1215,6 +1318,127 @@ describe('Error — agent provider guidance', () => {
   });
 });
 
+describe('Error — an agent whose MCP servers were refused a sign-in', () => {
+  const refusal = { type: ErrorTypes.MCP_SIGN_IN_REFUSED, servers: ['sales', 'mail'] };
+
+  it.each([
+    ['a run', refusal],
+    ['a chat that could not start', { ...refusal, status: 503, code: 'TOOLS_UNAVAILABLE' }],
+  ])('names each server and what the reader can do, for %s', (_where, payload) => {
+    renderError(payload);
+
+    for (const name of ['Sales figures', 'mail']) {
+      expect(
+        screen.getByText(localized('com_ui_mcp_error_sign_in_refused', name)),
+      ).toBeInTheDocument();
+    }
+  });
+});
+
+describe('Error — tools refused because the model reasons', () => {
+  const payload = { type: ErrorTypes.REASONING_TOOLS_REFUSED };
+  const row = { endpoint: EModelEndpoint.openAI, model: 'gpt-6-luna' } as TMessage;
+  const agentRow = { endpoint: EModelEndpoint.agents, model: 'agent_ops' } as TMessage;
+  const opsAgent = {
+    id: 'agent_ops',
+    name: 'Ops',
+    provider: EModelEndpoint.openAI,
+    model: 'gpt-6-luna',
+    isEditable: true,
+  } satisfies Partial<Agent> as Agent;
+  const chat = { conversation: { endpoint: EModelEndpoint.openAI, model: 'gpt-6-luna' } };
+  const agentChat = { conversation: { endpoint: EModelEndpoint.agents, agent_id: opsAgent.id } };
+  const responses = localized(
+    'com_error_reasoning_tools_responses',
+    catalog.com_endpoint_use_responses_api,
+  );
+  const effort = localized(
+    'com_error_reasoning_tools_effort',
+    catalog.com_endpoint_reasoning_effort,
+    catalog.com_ui_none,
+  );
+
+  beforeEach(() => {
+    mockEndpointsData = { agents: {}, openAI: {} };
+    mockStartupData = { interface: { parameters: true } };
+    mockAccess = { USE: true, CREATE: true };
+  });
+
+  it('points a chat without an agent to its parameters', () => {
+    renderError(payload, row, chat);
+
+    expect(screen.getByText(catalog.com_error_reasoning_tools)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        localized('com_error_reasoning_tools_parameters', catalog.com_sidepanel_parameters),
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      responses,
+      effort,
+    ]);
+    expectReadable();
+  });
+
+  it('points a reader who can edit the agent to the builder', () => {
+    renderError(payload, agentRow, { ...agentChat, agents: { [opsAgent.id]: opsAgent } });
+
+    expect(screen.getByText(catalog.com_error_reasoning_tools_editable)).toBeInTheDocument();
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+  });
+
+  it('names the owner of an agent the reader cannot edit', () => {
+    const agent = { ...opsAgent, isEditable: false, owner_contact: { name: 'Dana' } };
+    renderError(payload, agentRow, { ...agentChat, agents: { [agent.id]: agent } });
+
+    expect(
+      screen.getByText(localized('com_error_reasoning_tools_owner', 'Dana')),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    ['parameters are hidden', { interface: { parameters: false } }, chat],
+    [
+      'the model spec is enforced',
+      { interface: { parameters: true }, modelSpecs: { enforce: true } },
+      chat,
+    ],
+    ['the reader is outside the chat', { interface: { parameters: true } }, {}],
+  ])('sends the reader to an administrator when %s', (_label, startup, surface) => {
+    mockStartupData = startup;
+    renderError(payload, row, surface);
+
+    expect(screen.getByText(catalog.com_error_reasoning_tools_admin)).toBeInTheDocument();
+  });
+
+  it('leaves out a setting the deployment drops', () => {
+    mockStartupData = {
+      interface: { parameters: true },
+      endpointsDropParamsMap: { openAI: ['useResponsesApi'] },
+    };
+    renderError(payload, row, chat);
+
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual([effort]);
+  });
+
+  it('sends the reader to an administrator when the deployment drops both settings', () => {
+    mockStartupData = {
+      interface: { parameters: true },
+      endpointsDropParamsMap: { openAI: { 'gpt-6-luna': ['useResponsesApi', 'reasoning_effort'] } },
+    };
+    renderError(payload, row, chat);
+
+    expect(screen.getByText(catalog.com_error_reasoning_tools_admin)).toBeInTheDocument();
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+  });
+
+  it('does not offer an effort of none to a model that always reasons', () => {
+    renderError(payload, { ...row, model: 'gpt-6.2-sol' } as TMessage, chat);
+
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual([responses]);
+  });
+});
+
 describe('Error — agent handoffs within a row', () => {
   const rootAgent = {
     id: 'agent_root',
@@ -1323,5 +1547,24 @@ describe('Error — agent handoffs within a row', () => {
 
     expect(screen.getByText(catalog.com_error_no_user_key_generic)).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('Google');
+  });
+});
+
+describe('preset handoff error identity', () => {
+  const id = Constants.MODEL_SPEC_AGENT_PREFIX + 'abc123';
+  const source = { endpoint: EModelEndpoint.agents, model: id } as TMessage;
+  test('uses the actual provider and model rather than the graph hash', () => {
+    mockPresetTargets = [
+      { id, name: 'Preset Specialist', provider: 'openAI', model: 'gpt-4o', avatar: null },
+    ];
+    renderError({ type: ErrorTypes.REFUSAL }, source, { source });
+    expect(document.body.textContent).toContain('gpt-4o');
+    expect(document.body.textContent).not.toContain('model_spec');
+    expect(document.body.textContent).not.toContain('abc123');
+  });
+  test('does not expose a retired preset hash as an endpoint or model', () => {
+    renderError({ type: ErrorTypes.REFUSAL }, source, { source });
+    expect(document.body.textContent).not.toContain('model_spec');
+    expect(document.body.textContent).not.toContain('abc123');
   });
 });

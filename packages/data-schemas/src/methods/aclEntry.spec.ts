@@ -1055,6 +1055,33 @@ describe('AclEntry Model Tests', () => {
     });
   });
 
+  describe('revokePermission', () => {
+    test("removes one user's entry given string ids and keeps another user's", async () => {
+      const other = new mongoose.Types.ObjectId();
+      for (const principal of [userId.toString(), other.toString()]) {
+        await methods.grantPermission(
+          PrincipalType.USER,
+          principal,
+          ResourceType.MCPSERVER,
+          resourceId,
+          PermissionBits.VIEW,
+          grantedById,
+        );
+      }
+
+      const removed = await methods.revokePermission({
+        principalType: PrincipalType.USER,
+        principalId: userId.toString(),
+        resourceType: ResourceType.MCPSERVER,
+        resourceId: resourceId.toString(),
+      });
+
+      expect(removed).toBe(1);
+      expect(await AclEntry.countDocuments({ principalId: userId })).toBe(0);
+      expect(await AclEntry.countDocuments({ principalId: other })).toBe(1);
+    });
+  });
+
   describe('deletePrincipalAclEntries', () => {
     const grantTo = (principalType: PrincipalType, principalId: string | mongoose.Types.ObjectId) =>
       methods.grantPermission(
@@ -1297,6 +1324,54 @@ describe('AclEntry Model Tests', () => {
 
       const entry = await AclEntry.findOne({ principalId: userId, resourceId }).lean();
       expect(entry?.permBits).toBe(PermissionBits.VIEW | PermissionBits.EDIT);
+    });
+  });
+
+  describe('findSharedResourceIds', () => {
+    test('finds the resources anyone besides their owner holds a grant on', async () => {
+      const owner = new mongoose.Types.ObjectId();
+      const [own, withUser, withPublic] = [1, 2, 3].map(() => new mongoose.Types.ObjectId());
+      for (const id of [own, withUser, withPublic]) {
+        await methods.grantPermission(
+          PrincipalType.USER,
+          owner,
+          ResourceType.SKILL,
+          id,
+          PermissionBits.VIEW | PermissionBits.EDIT,
+          owner,
+        );
+      }
+      await methods.grantPermission(
+        PrincipalType.USER,
+        userId,
+        ResourceType.SKILL,
+        withUser,
+        PermissionBits.EDIT,
+        owner,
+      );
+      await methods.grantPermission(
+        PrincipalType.PUBLIC,
+        null,
+        ResourceType.SKILL,
+        withPublic,
+        PermissionBits.VIEW,
+        owner,
+      );
+
+      const shared = await methods.findSharedResourceIds(
+        ResourceType.SKILL,
+        [own, withUser, withPublic].map(String),
+        owner.toString(),
+      );
+
+      expect(shared.sort()).toEqual([withUser, withPublic].map(String).sort());
+      const editable = await methods.findSharedResourceIds(
+        ResourceType.SKILL,
+        [own, withUser, withPublic].map(String),
+        owner.toString(),
+        PermissionBits.EDIT,
+      );
+      expect(editable).toEqual([String(withUser)]);
     });
   });
 
@@ -1759,6 +1834,116 @@ describe('AclEntry Model Tests', () => {
           expect(result).toHaveLength(2);
         });
       });
+
+      describe('bounded ordered limit', () => {
+        test('merges overlapping user, group, and role grants in descending id order while skipping expired and insufficient grants', async () => {
+          const groupA = new mongoose.Types.ObjectId();
+          const groupB = new mongoose.Types.ObjectId();
+          const ids = Array.from({ length: 6 }, () => new mongoose.Types.ObjectId()).sort((a, b) =>
+            a.toString() < b.toString() ? -1 : 1,
+          );
+          const past = new Date(Date.now() - 60_000);
+          /** ids[5] expired, ids[4] lacks VIEW, ids[0..3] active across overlapping principals. */
+          await methods.grantPermission(
+            PrincipalType.USER,
+            userId,
+            ResourceType.LISTING,
+            ids[5],
+            PermissionBits.VIEW,
+            grantedById,
+            undefined,
+            undefined,
+            past,
+          );
+          await methods.grantPermission(
+            PrincipalType.GROUP,
+            groupA,
+            ResourceType.LISTING,
+            ids[4],
+            PermissionBits.EDIT,
+            grantedById,
+          );
+          for (const id of [ids[3], ids[2], ids[1]]) {
+            await methods.grantPermission(
+              PrincipalType.GROUP,
+              groupA,
+              ResourceType.LISTING,
+              id,
+              PermissionBits.VIEW,
+              grantedById,
+            );
+            await methods.grantPermission(
+              PrincipalType.GROUP,
+              groupB,
+              ResourceType.LISTING,
+              id,
+              PermissionBits.VIEW,
+              grantedById,
+            );
+          }
+          await methods.grantPermission(
+            PrincipalType.USER,
+            userId,
+            ResourceType.LISTING,
+            ids[3],
+            PermissionBits.VIEW,
+            grantedById,
+          );
+          await methods.grantPermission(
+            PrincipalType.ROLE,
+            'MEMBER',
+            ResourceType.LISTING,
+            ids[0],
+            PermissionBits.VIEW,
+            grantedById,
+          );
+          await methods.grantPermission(
+            PrincipalType.ROLE,
+            'MEMBER',
+            ResourceType.LISTING,
+            ids[2],
+            PermissionBits.VIEW,
+            grantedById,
+          );
+
+          const principals = [
+            { principalType: PrincipalType.USER, principalId: userId },
+            { principalType: PrincipalType.GROUP, principalId: groupA },
+            { principalType: PrincipalType.GROUP, principalId: groupB },
+            { principalType: PrincipalType.ROLE, principalId: 'MEMBER' },
+          ];
+          const top3 = await methods.findAccessibleResources(
+            principals,
+            ResourceType.LISTING,
+            PermissionBits.VIEW,
+            undefined,
+            false,
+            3,
+          );
+          expect(top3.map(String)).toEqual([ids[3], ids[2], ids[1]].map(String));
+
+          const all = await methods.findAccessibleResources(
+            principals,
+            ResourceType.LISTING,
+            PermissionBits.VIEW,
+            undefined,
+            false,
+            10,
+          );
+          expect(all.map(String)).toEqual([ids[3], ids[2], ids[1], ids[0]].map(String));
+
+          expect(
+            await methods.findAccessibleResources(
+              principals,
+              ResourceType.LISTING,
+              PermissionBits.VIEW,
+              undefined,
+              false,
+              0,
+            ),
+          ).toEqual([]);
+        });
+      });
     });
 
     describe('findPublicResourceIds', () => {
@@ -2076,11 +2261,11 @@ describe('AclEntry Model Tests', () => {
   });
 
   describe('permissionBitSupersets', () => {
-    test('requiredBits=0 matches every permBits value in [0, 31]', () => {
+    test('requiredBits=0 matches every permBits value in [0, 63]', () => {
       const result = permissionBitSupersets(0);
-      expect(result).toHaveLength(32);
+      expect(result).toHaveLength(64);
       expect([...result].sort((a, b) => a - b)).toEqual(
-        Array.from({ length: 32 }, (_, value) => value),
+        Array.from({ length: 64 }, (_, value) => value),
       );
     });
 
@@ -2090,9 +2275,10 @@ describe('AclEntry Model Tests', () => {
           PermissionBits.EDIT |
           PermissionBits.DELETE |
           PermissionBits.SHARE |
-          PermissionBits.VIEW_INSIGHTS,
+          PermissionBits.VIEW_INSIGHTS |
+          PermissionBits.COMMENT,
       );
-      expect([...result].sort((a, b) => a - b)).toEqual([31]);
+      expect([...result].sort((a, b) => a - b)).toEqual([63]);
     });
 
     test('every returned value is a bitwise superset of requiredBits', () => {
@@ -2102,6 +2288,7 @@ describe('AclEntry Model Tests', () => {
         PermissionBits.DELETE,
         PermissionBits.SHARE,
         PermissionBits.VIEW_INSIGHTS,
+        PermissionBits.COMMENT,
         PermissionBits.VIEW | PermissionBits.VIEW_INSIGHTS,
         PermissionBits.VIEW | PermissionBits.EDIT,
         PermissionBits.VIEW | PermissionBits.EDIT | PermissionBits.DELETE,
@@ -2116,12 +2303,12 @@ describe('AclEntry Model Tests', () => {
     test('returns exactly the values satisfying $bitsAllSet semantics', () => {
       /**
        * Parity check against the literal definition: for every required mask,
-       * the returned set must equal the set of all v in [0,31] whose bits
+       * the returned set must equal the set of all v in [0,63] whose bits
        * include `required`.
        */
-      for (let required = 0; required <= 31; required++) {
+      for (let required = 0; required <= 63; required++) {
         const expected: number[] = [];
-        for (let v = 0; v <= 31; v++) {
+        for (let v = 0; v <= 63; v++) {
           if ((v & required) === required) {
             expected.push(v);
           }
@@ -2162,7 +2349,8 @@ describe('AclEntry Model Tests', () => {
         PermissionBits.EDIT |
         PermissionBits.DELETE |
         PermissionBits.SHARE |
-        PermissionBits.VIEW_INSIGHTS;
+        PermissionBits.VIEW_INSIGHTS |
+        PermissionBits.COMMENT;
       const FIRST_TRUNCATED_32_BIT_VALUE = 2 ** 32;
       const SHARED_EMPTY = permissionBitSupersets(MAX + 1);
 
@@ -2274,7 +2462,8 @@ describe('AclEntry Model Tests', () => {
       PermissionBits.EDIT |
       PermissionBits.DELETE |
       PermissionBits.SHARE |
-      PermissionBits.VIEW_INSIGHTS;
+      PermissionBits.VIEW_INSIGHTS |
+      PermissionBits.COMMENT;
 
     test('accepts permBits at the upper bound (all enum bits set)', async () => {
       const resource = new mongoose.Types.ObjectId();

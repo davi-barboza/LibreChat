@@ -1,8 +1,10 @@
-import { FileSources, resolveModelCatalogKey } from 'librechat-data-provider';
+import { FileSources, APP_REVISION_HEADER, resolveModelCatalogKey } from 'librechat-data-provider';
 import type { TModelsConfig } from 'librechat-data-provider';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { Response } from 'express';
+import type { TurnCaller } from '~/agents/scope';
 import type { ServerRequest } from '~/types';
+import { createAppRevision } from '~/app/revision';
 import { createModelsService } from './service';
 
 function request(endpoint?: unknown, config: AppConfig = { endpoints: {} } as AppConfig) {
@@ -84,6 +86,27 @@ describe('model discovery service', () => {
     await modelController(req, http);
     expect(res.send).toHaveBeenCalledWith({ openAI: ['default'], Custom: ['custom'] });
     expect(deps.getAppConfig).not.toHaveBeenCalled();
+  });
+
+  it('names the settings the full catalog was made from', async () => {
+    const { deps, modelController } = setup({ endpoints: {}, revision: 'r1' } as AppConfig);
+    const appRevision = createAppRevision({ html: '<head></head>', secret: 'test-secret' });
+    const req = request();
+    delete req.config;
+    const setHeader = jest.fn();
+    const { http } = response();
+    await modelController(
+      Object.assign(req, { app: { locals: { appRevision } } }),
+      Object.assign(http, { setHeader }),
+    );
+    expect(deps.getAppConfig).toHaveBeenCalledTimes(1);
+    expect(deps.loadConfigModels).toHaveBeenCalledWith(
+      expect.objectContaining({ config: expect.objectContaining({ revision: 'r1' }) }),
+    );
+    expect(setHeader).toHaveBeenCalledWith(
+      APP_REVISION_HEADER,
+      expect.stringMatching(/^[0-9a-f]{12}\.[0-9a-f]{12}$/),
+    );
   });
 
   it('loads only the requested built-in and never probes unrelated Google credentials', async () => {
@@ -247,8 +270,6 @@ describe('per-endpoint model loading', () => {
     anthropic: ['claude-default'],
     google: ['gemini-default'],
     azureOpenAI: ['azure-default'],
-    assistants: ['assistant-default'],
-    azureAssistants: ['azure-assistant-default'],
     bedrock: ['bedrock-default'],
   };
   const served: TModelsConfig = {
@@ -279,11 +300,7 @@ describe('per-endpoint model loading', () => {
       defaultEndpointsConfig: { openAI: { userProvide: false } },
       loadAsyncEndpoints: jest.fn().mockResolvedValue({}),
       loadDefaultEndpointModels: jest.fn(
-        async (
-          _req: ServerRequest,
-          _config: AppConfig,
-          endpoint: string,
-        ): Promise<TModelsConfig> =>
+        async (_req: TurnCaller, _config: AppConfig, endpoint: string): Promise<TModelsConfig> =>
           hasOwn(builtIns, endpoint) ? { [endpoint]: builtIns[endpoint] } : {},
       ),
     };

@@ -1,7 +1,7 @@
 import { AgentCapabilities, Constants } from 'librechat-data-provider';
 import type { AgentItem } from '../types';
+import { deriveSelectedItems, isMcpServerMarker, matchesMcpServer } from '../selectors';
 import { makePlugin, makeSkill, makeMcpServer, makeAction } from 'test/itemFactories';
-import { deriveSelectedItems, matchesMcpServer } from '../selectors';
 
 const mcpServerToken = (serverName: string) =>
   `${Constants.mcp_server}${Constants.mcp_delimiter}${serverName}`;
@@ -297,6 +297,26 @@ describe('matchesMcpServer', () => {
   });
 });
 
+describe('isMcpServerMarker', () => {
+  test('distinguishes server-only markers from concrete, legacy, and wildcard tool ids', () => {
+    expect(isMcpServerMarker(mcpServerToken('srv'), 'srv')).toBe(true);
+    expect(isMcpServerMarker('srv', 'srv')).toBe(true);
+    expect(isMcpServerMarker('mcp_srv', 'srv')).toBe(true);
+    expect(isMcpServerMarker(mcpServerToken('Connector: Company'), 'Connector: Company')).toBe(
+      true,
+    );
+    expect(isMcpServerMarker(mcpServerToken('Connector__Company'), 'Connector: Company')).toBe(
+      true,
+    );
+    expect(isMcpServerMarker('mcp_Connector__Company', 'Connector: Company')).toBe(true);
+
+    expect(isMcpServerMarker('search_mcp_srv', 'srv')).toBe(false);
+    expect(isMcpServerMarker('acme_search_mcp_acme', 'acme')).toBe(false);
+    expect(isMcpServerMarker(`sys__all__sys${Constants.mcp_delimiter}srv`, 'srv')).toBe(false);
+    expect(isMcpServerMarker('search_mcp_Connector: Company', 'Connector: Company')).toBe(false);
+  });
+});
+
 describe('selection — ask_user_question builtin rides agent.tools', () => {
   const catalogWithAsk: AgentItem[] = [
     ...sampleCatalog,
@@ -319,5 +339,55 @@ describe('selection — ask_user_question builtin rides agent.tools', () => {
 
     const none = deriveSelectedItems(emptyFormState, catalogWithAsk, []);
     expect(none.map((i) => i.id)).not.toContain('ask_user_question');
+  });
+});
+
+describe('selection — agent_builder builtin rides agent.tools', () => {
+  const catalogWithBuilder: AgentItem[] = [
+    ...sampleCatalog,
+    {
+      kind: 'builtin',
+      id: 'agent_builder',
+      name: 'com_ui_agent_builder',
+      description: 'com_agents_agent_builder_info',
+      iconKey: 'agent_builder',
+    },
+  ];
+
+  test('selected iff agent.tools contains the marker', () => {
+    const selected = deriveSelectedItems(
+      { ...emptyFormState, tools: ['agent_builder'] },
+      catalogWithBuilder,
+      [],
+    );
+    expect(selected.map((i) => i.id)).toEqual(['agent_builder']);
+
+    const none = deriveSelectedItems(emptyFormState, catalogWithBuilder, []);
+    expect(none.map((i) => i.id)).not.toContain('agent_builder');
+  });
+});
+
+describe('selection — artifacts and the artifact library', () => {
+  const builtin = (id: 'artifacts' | 'artifact_tools'): AgentItem => ({
+    kind: 'builtin',
+    id,
+    name: id,
+    description: id,
+    iconKey: id,
+  });
+  const catalog = [builtin('artifacts'), builtin('artifact_tools')];
+  const form = { ...emptyFormState, artifacts: 'default', tools: ['artifact_tools'] };
+
+  test('an agent saved with both shows the library where it is available', () => {
+    const selected = deriveSelectedItems(form, catalog, [], ['artifacts', 'artifact_tools']);
+    expect(selected.map((i) => i.id)).toEqual(['artifact_tools']);
+  });
+
+  test('and artifacts where it is not, because those are what runs', () => {
+    /** Switched off here, or not allowed for the role of this user. */
+    for (const capabilities of [['artifacts'], ['artifacts', 'artifact_tools']]) {
+      const selected = deriveSelectedItems(form, catalog.slice(0, 1), [], capabilities);
+      expect(selected.map((i) => i.id)).toEqual(['artifacts']);
+    }
   });
 });

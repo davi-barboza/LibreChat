@@ -20,32 +20,36 @@
  */
 const express = require('express');
 const {
+  keyRunContext,
   reportLocatorTraversalFailure,
   createAgentEventBindingHandlers,
   createAgentTriggerIngressHandlers,
   createMessageFilterPii,
+  createContentFilter,
+  extractEventContent,
+  createStoredChatReader,
 } = require('@librechat/api');
+const { ListModelsController, GetModelController } = require('~/server/controllers/agents/openai');
 const {
-  OpenAIChatCompletionController,
-  ListModelsController,
-  GetModelController,
-} = require('~/server/controllers/agents/openai');
-const {
-  configMiddleware,
+  checkBan,
+  agentRunLimiters,
   agentEventUserLimiter,
   requireTermsAcceptance,
+  strictConfigMiddleware,
 } = require('~/server/middleware');
 const {
   enqueueAgentTrigger,
   getAgentTriggerDeliveryStatus,
 } = require('~/server/services/Agents/triggers');
 const {
-  checkAgentPermission,
   checkAgentTriggerPermission,
   preAuthTenantMiddleware,
   requireRemoteAgentAuth,
   checkRemoteAgentsFeature,
 } = require('./middleware');
+const redaction = require('~/server/services/Agents/redaction');
+const runIngress = require('~/server/services/Agents/host');
+const { chatCompletion } = require('./execution');
 const db = require('~/models');
 
 const router = express.Router();
@@ -58,15 +62,18 @@ const eventBindingHandlers = createAgentEventBindingHandlers({
   getConvo: db.getConvo,
   getBinding: db.getAgentEventBinding,
   getMessage: db.getMessage,
+  findKeyAnswer: db.findKeyAnswer,
   deleteConvos: db.deleteConvos,
   reserveThread: db.reserveSubagentThread,
 });
 
 router.use(preAuthTenantMiddleware);
 router.use(requireRemoteAgentAuth);
+router.use(checkBan);
 router.use(requireTermsAcceptance);
-router.use(configMiddleware);
+router.use(strictConfigMiddleware);
 router.use(checkRemoteAgentsFeature);
+router.use(keyRunContext);
 
 /**
  * @route POST /v1/events/bindings
@@ -88,9 +95,14 @@ router.post(
 router.post(
   '/events',
   agentEventUserLimiter,
+  redaction.events,
   createMessageFilterPii({
     onTraversalFailure: reportLocatorTraversalFailure,
     getConfig: (req) => req.config?.messageFilter?.pii,
+  }),
+  createContentFilter({
+    getFilters: (req) => req.config?.filters,
+    extract: (req) => extractEventContent(req.body),
   }),
   eventBindingHandlers.resolve,
   checkAgentTriggerPermission,
@@ -125,7 +137,17 @@ router.get('/events/:id', eventHandlers.getEvent);
  * Response (non-streaming):
  * - Standard OpenAI chat.completion format
  */
-router.post('/chat/completions', checkAgentPermission, OpenAIChatCompletionController);
+router.post(
+  '/chat/completions',
+  ...agentRunLimiters,
+  redaction.completions,
+  runIngress.handOver('chat.completions'),
+  ...chatCompletion,
+);
+
+const storedChat = { getMessages: db.getMessages, getConvo: db.getConvo };
+router.get('/chat/completions/:id', createStoredChatReader(storedChat));
+router.get('/chat/completions/:id/messages', createStoredChatReader(storedChat, true));
 
 /**
  * @route GET /v1/models

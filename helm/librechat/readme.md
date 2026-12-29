@@ -30,7 +30,9 @@ Releases installed before auth became the default have a data volume with no roo
 
 The chart does not detect this case at render time (it cannot tell a fresh install from an unauthenticated volume), so `NOTES.txt` prints a notice on every upgrade with auth enabled.
 
-The ingress is enabled by default. Set `ingress.tls` (a `secretName` and `hosts`) for any non-local install; `helm install` prints a warning for every ingress host that no `ingress.tls` entry covers.
+The ingress is enabled by default. Set `ingress.tls` (a `secretName` and `hosts`) for any non-local install; `helm install` prints a warning for every ingress host that no `ingress.tls` entry covers. When exposing LibreChat through a `LoadBalancer` Service instead (`service.type: LoadBalancer`), set `service.loadBalancerClass` to target a specific load balancer controller (for example, `tailscale` or `io.cilium/l2-announcer`); the field is omitted unless `service.type` is `LoadBalancer` and `service.loadBalancerClass` is non-empty.
+
+Behind an ingress, set `librechat.configEnv.TRUST_PROXY` to the number of proxies in front of LibreChat, as a string (`"1"` for the ingress controller alone). The chart does not set it, and without it LibreChat trusts no proxy: all users share one address for login and message limits, and OpenID sign-in can fail. `helm install` prints a note while the ingress is enabled and neither `librechat.configEnv` nor `global.librechat.env` sets it.
 
 ## Setup
 
@@ -53,8 +55,12 @@ bulk Secret reference:
   `valueFrom.secretKeyRef`. Use this mechanism for per-key Secret injection.
 
 Clearing the LibreChat reference does **not** clear the bundled Meilisearch
-reference. With `meilisearch.enabled: true` (the default), also provision the
-Secret named by `meilisearch.auth.existingMasterKeySecret`, which defaults to
+reference. With `meilisearch.enabled: true` (the default), the chart sets
+`MEILI_HOST` and defaults `SEARCH` to `"true"` unless `SEARCH` is already
+defined in `librechat.configEnv` or `global.librechat.env` (keys in
+`global.librechat.existingSecretName` also take precedence over ConfigMap
+values). Also provision the Secret named by
+`meilisearch.auth.existingMasterKeySecret`, which defaults to
 `librechat-credentials-env`. It must contain `MEILI_MASTER_KEY`, and LibreChat's
 `MEILI_MASTER_KEY` must match it. If you rename that Secret, update
 `meilisearch.auth.existingMasterKeySecret` as well. Injecting a key into the
@@ -118,6 +124,134 @@ also register this LibreChat callback URL with your identity provider:
 ```text
 https://<librechat-domain>/api/admin/oauth/openid/callback
 ```
+
+## Graceful shutdown
+
+On SIGTERM, LibreChat marks itself not ready (`/readyz` returns 503), stops
+accepting connections, waits for in-flight provider streams to drain, then
+claims and finalizes the remaining runs and promotes their queued steers. It
+force-exits after 60 seconds whatever is left.
+
+`terminationGracePeriodSeconds` (default `75`) must stay above that budget. If
+Kubernetes kills the pod first, its runs are not claimed at shutdown: with
+Redis another replica recovers them only after the stale reap (about 20
+minutes), and without Redis queued steers are lost. A preStop hook configured
+through `lifecycle` runs before SIGTERM and counts against the same grace
+period, so add its duration on top. Setting the value to `null` falls back to
+the Kubernetes default of 30 seconds, and the chart notes print a warning for
+anything at or below 60.
+
+## Agent runs in their own process
+
+`agentHost.enabled=true` adds a second Deployment of the same image that executes agent runs. The web process hands runs to it and passes their answers on. The default is `false`, and then nothing about the release changes.
+
+What each process gets:
+
+| | Web process | Run process |
+| --- | --- | --- |
+| Secret | `global.librechat.existingSecretName` | `agentHost.existingSecretName`, which has to be another one |
+| `librechat.configEnv` | all of it | without the names only the web process uses, plus `agentHost.configEnv` |
+| `global.librechat.env`, `volumes` | yes | no; it has `agentHost.env` and `agentHost.volumes` |
+| `librechat.yaml` and the token of `agentHost.tokenSecret` | yes | yes |
+| ServiceAccount | the chart's | its own, without an API token |
+
+Both processes need the same `AGENT_SIGNING_KEY`, a new value from `openssl rand -hex 32`. It signs what a run hands out and the web process checks later, such as the sign-in links of actions.
+
+The run process does not start with a secret that only the web process uses, such as `JWT_SECRET`, `CREDS_KEY`, `RAG_JWT_SECRET`, `CODEAPI_JWT_PRIVATE_KEY`, `OPENID_CLIENT_SECRET` or the variable that `pairing.tokenEnv` names in `librechat.yaml` (`CODE_BRIDGE_ADMIN_TOKEN`). It asks the web process for the stored keys of a run and for the state of a person's own computer. The other `CODEAPI_JWT_*` settings go to both.
+
+The run process has a database login with only the rights that runs need, by collection. It reads users without their passwords, second factors and sessions, and creates or drops no collection and no index. It starts from a copy of `node` that its user can start but not read, so Linux does not let other programs of the same user, such as MCP servers of type `stdio`, read its environment or memory.
+
+Setup:
+
+1. Redis is required: `redis.enabled=true`, or your own with `USE_REDIS=true`. `image.tag` has to be a release that contains `api/server/agent-host.js`; both Deployments use the same tag.
+2. Create a database login for the run process. The image prints the rights that its release needs. For the bundled MongoDB:
+
+   ```
+   docker run --rm registry.librechat.ai/librechat-ai/librechat:<tag> npm run --silent agent-host:rights -- LibreChat > rights.json
+   kubectl exec -i deployment/<release>-mongodb -- sh -c 'cat > /tmp/rights.json' < rights.json
+   kubectl exec -it deployment/<release>-mongodb -- mongosh admin -u root -p
+   ```
+
+   Then enter:
+
+   ```
+   const privileges = JSON.parse(fs.readFileSync("/tmp/rights.json", "utf8"))
+   db.createRole({ role: "agent-host", privileges, roles: [] })
+   db.createUser({ user: "agent-host", pwd: passwordPrompt(), roles: ["agent-host"] })
+   ```
+
+   If `librechat.yaml` renames the checkpoint collections, replace `agent_checkpoints` and `agent_checkpoint_writes` in `rights.json` with those names first. The web process also needs a right to update the view `run_users`, which `root` has and `readWrite` has not. For that, and for Amazon DocumentDB 5 and older, see [With another MongoDB](../../docs/agent-host.md#with-another-mongodb).
+
+3. Add `AGENT_SIGNING_KEY` to the Secret of the web process.
+4. Create the two Secrets of the run process. `run.env` holds `MONGO_URI` (`mongodb://agent-host:<password>@<release>-mongodb:27017/LibreChat?authSource=admin`), `AGENT_SIGNING_KEY`, the provider keys agents use, every other variable that `librechat.yaml` names for models, MCP servers or tools, and `METRICS_SECRET` if you scrape metrics. A password in `MONGO_URI` has to be URL-safe.
+
+   ```
+   kubectl create secret generic librechat-agent-host --from-env-file=run.env
+   openssl rand -hex 32 | tr -d '\n' | kubectl create secret generic librechat-agent-host-token --from-file=token=/dev/stdin
+   ```
+
+5. Set the values. If `DOMAIN_CLIENT`, `DOMAIN_SERVER` or another setting that runs use comes from `global.librechat.env` or the web process's Secret instead of `librechat.configEnv`, add it to `agentHost.configEnv`. The chart names the address of each process when the block in `librechat.yaml` is missing:
+
+   ```yaml
+   agentHost:
+     enabled: true
+     existingSecretName: librechat-agent-host
+     tokenSecret:
+       name: librechat-agent-host-token
+   librechat:
+     configYamlContent: |
+       version: 1.3.21
+       endpoints:
+         agents:
+           host:
+             url: http://<release>-librechat-agent-host:3081
+             webUrl: http://<release>-librechat:3080
+             tokenFile: /etc/librechat/agent-host/token
+   ```
+
+   With `librechat.existingConfigYaml`, put the block into that ConfigMap before the upgrade that sets `agentHost.enabled`. The web process builds what the run process needs in the database, and only when it starts with the block. The chart does not see changes to your own ConfigMap, so after each one restart both, without waiting for one before the other:
+
+   ```
+   kubectl rollout restart deployment/<release>-librechat deployment/<release>-librechat-agent-host
+   ```
+
+   Otherwise the run process never gets ready, and `helm upgrade --wait` ends with a timeout.
+
+**Files.** Object storage is the better choice: keep files in S3, Azure or Firebase and set `agentHost.sharedImageVolume=false`. With local file storage both processes have to see the same files, so the chart asks for two shared volumes:
+
+- images: `agentHost.sharedImageVolume=true`, which needs `librechat.imageVolume.accessModes: ReadWriteMany`;
+- other uploads: a `ReadWriteMany` volume of your own at `/app/uploads` in both Deployments. It also keeps these files, which otherwise end with the pod.
+
+  ```yaml
+  volumes: &volumes
+    - name: uploads
+      persistentVolumeClaim:
+        claimName: librechat-uploads
+  volumeMounts: &mounts
+    - name: uploads
+      mountPath: /app/uploads
+  agentHost:
+    volumes: *volumes
+    volumeMounts: *mounts
+  ```
+
+**Network.** `agentHost.networkPolicy` allows the web process, other replicas of the run process and `metricsFrom` in, and out to DNS, the web process, those replicas, the bundled services and public addresses on `publicPorts`. A database, model or MCP server on a private address outside this chart needs an entry in `networkPolicy.egress`. It has an effect only if the network plugin of the cluster enforces policies. It applies to the run process only. The web process calls remote A2A agents as well, so a policy of your own for it has to allow the way out to them.
+
+**MCP servers of type `stdio`.** The run process starts their programs, also for tool lists and MCP Apps; the web process starts none.
+
+- Files that a program needs go into `agentHost.volumes` and `agentHost.volumeMounts`. The folder of `DEPLOYMENT_PLUGINS_DIR`, if you use one, has to be in both Deployments.
+- Variables that `librechat.yaml` names for such a server, or for a remote A2A agent, have to have the same value in both processes. For such a server it cannot name one that the run process does not start with, such as `JWT_SECRET`.
+- A limit in `agentHost.resources` has to count the programs of all web replicas and all users.
+- Replicas of the run process pass messages on to each other at the pod address where a connection came in, on the container's port. The network policy of this chart allows it. With more than one replica, a sidecar that hands connections over from a loopback address breaks it.
+- The settings `programPingMs` and `programIdleMs`, and what a proxy between the two processes has to allow, are described in [MCP servers of type `stdio`](../../docs/agent-host.md#mcp-servers-of-type-stdio).
+
+**Probes and metrics.** `/livez` answers as soon as the process listens. `/readyz` also needs Redis, the indexes that the web process builds and a view `run_users` that leaves out all that this release leaves out. It returns 503 during shutdown. While an index, the view or a right is missing, the log of the run process names it. `/metrics` on the same port needs `Authorization: Bearer <METRICS_SECRET>`.
+
+**Shutdown.** The run process has the same 60 seconds as described above and the same rule for `agentHost.terminationGracePeriodSeconds`; a longer value alone does not give runs more time. `agentHost.lifecycle` waits 5 seconds before SIGTERM so that the Service stops sending runs there first.
+
+**Upgrades.** Before each one, print the rights with the new tag, copy them as in step 2 and enter the first line there, then `db.updateRole("agent-host", { privileges })`. Both Deployments roll at the same time, in no particular order. If `mcpServers` changed, a run process that starts before the new web process knows only the old servers until the web process is up.
+
+**Changing the token.** The file may hold several tokens, one per line: all are accepted and the first is sent. Add the new one as the second line, then move it to the first, then remove the old one, and restart both Deployments after each step.
 
 ## Generation protocol compatibility
 
@@ -190,3 +324,25 @@ analytics endpoints, or embedded frames.
 The chart does not set CSP at the ingress layer: the policy carries a nonce that
 has to be freshly generated for each HTML response and matched against the
 `<script>` tags in that same response, which only the app can do.
+
+## RAG API ServiceAccount
+
+The `librechat-rag-api` subchart leaves `serviceAccountName` unset on the RAG API
+Deployment by default so upgrades do not modify existing pods or create extra
+resources. To attach workload identity (such as EKS Pod Identity, IRSA, or GKE
+Workload Identity) to the RAG API pod, configure `serviceAccount` under
+`librechat-rag-api` (or at the root when deploying `helm/librechat-rag-api`
+standalone):
+
+```yaml
+librechat-rag-api:
+  enabled: true
+  serviceAccount:
+    create: true
+    automount: true
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/rag-api
+    # Optional: override the generated <release>-librechat-rag-api name, or set
+    # create: false with name: <existing-sa> to bind an existing ServiceAccount.
+    name: ""
+```

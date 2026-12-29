@@ -13,6 +13,24 @@ describe('mergeQuerySettingsWithSpec', () => {
     temperature: 0.7,
   };
 
+  it('keeps an agent preset only for links that stay on that agent', () => {
+    const preset: TPreset = {
+      endpoint: EModelEndpoint.agents,
+      agent_id: 'agent_1',
+      spec: 'coder',
+      model: 'first-model',
+      promptPrefix: 'First agent only',
+      instructions: 'Use the attached workspace',
+      codeEnvironmentMode: 'attached',
+      codeWorkspaces: [{ environmentId: 'vm', workspaceId: 'project' }],
+    };
+    const link = { endpoint: EModelEndpoint.agents, agent_id: 'agent_2' };
+    expect(mergeQuerySettingsWithSpec(preset, link)).toEqual({ ...link, ...specDisplayFieldReset });
+    expect(
+      mergeQuerySettingsWithSpec(preset, { ...link, agent_id: 'agent_1', temperature: 0 }),
+    ).toEqual({ ...preset, ...specDisplayFieldReset, temperature: 0 });
+  });
+
   describe('when specPreset is active and query has no spec', () => {
     it('clears all spec display fields for agent share links', () => {
       const querySettings: TPreset = {
@@ -41,16 +59,15 @@ describe('mergeQuerySettingsWithSpec', () => {
       expect(result.temperature).toBe(0.7);
     });
 
-    it('clears spec display fields for assistant share links', () => {
+    it('clears spec display fields for explicit model share links', () => {
       const querySettings: TPreset = {
-        assistant_id: 'asst_abc',
-        endpoint: EModelEndpoint.assistants,
+        endpoint: EModelEndpoint.anthropic,
+        model: 'claude-sonnet',
       };
 
       const result = mergeQuerySettingsWithSpec(specPreset, querySettings);
 
-      expect(result.assistant_id).toBe('asst_abc');
-      expect(result.endpoint).toBe(EModelEndpoint.assistants);
+      expect(result.endpoint).toBe(EModelEndpoint.anthropic);
       expect(result.spec).toBeNull();
       expect(result.iconURL).toBeNull();
       expect(result.modelLabel).toBeNull();

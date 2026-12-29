@@ -1,22 +1,32 @@
-import { useContext, useRef } from 'react';
-import { useStore } from 'jotai';
-import { useRecoilCallback } from 'recoil';
+import { useCallback, useContext, useRef } from 'react';
+import { useSetAtom, useStore } from 'jotai';
 import { useToastContext } from '@librechat/client';
+import { ErrorAction, ErrorActions } from '@librechat/chat/components';
 import {
   ForkOptions,
   ContentTypes,
   findMessageById,
   messageCarriesFiles,
-  isAssistantsEndpoint,
+  isRetiredEndpoint,
 } from 'librechat-data-provider';
+import {
+  isCountLimitError,
+  isAttachmentError,
+  collectOlderFileIds,
+  mayBeAttachmentError,
+  findAttachmentRecovery,
+  findAttachmentRecoveryForTurn,
+} from '@librechat/chat';
 import {
   pendingQuotesByConvoId,
   getReasoningStateKey,
+  useComposerRestoreHost,
   pendingManualSkillsByConvoId,
+  pendingComposerTextByConvoId,
   pendingReasoningOverrideFamily,
 } from '@librechat/chat/react';
+import type { AttachmentRecovery } from '@librechat/chat';
 import type { TMessage } from 'librechat-data-provider';
-import type { AttachmentRecovery } from './attachments';
 import type { TranslationKeys } from '~/hooks';
 import {
   useMessagesIsSubmitting,
@@ -24,14 +34,17 @@ import {
   useOptionalMessagesOperations,
   useOptionalMessagesConversation,
 } from '~/Providers/MessagesViewContext';
-import { findAttachmentRecovery, isAttachmentError, mayBeAttachmentError } from './attachments';
+import {
+  useForkConvoMutation,
+  useFileExclusionQuery,
+  useFileExclusionMutation,
+} from '~/data-provider';
+import { runPlaygroundAction } from '~/components/Chat/Playground/state';
 import useGetAddedConvo from '~/hooks/Conversations/useGetAddedConvo';
 import { useMessageContext } from '~/Providers/MessageContext';
 import { useLocalize, useNavigateToConvo } from '~/hooks';
-import { useForkConvoMutation } from '~/data-provider';
+import { isSubmittableMessage } from '~/utils/messages';
 import { ChatContext } from '~/Providers/ChatContext';
-import { ErrorAction, ErrorActions } from './parts';
-import store from '~/store';
 
 /** What the card says the actions do, matched to the ones it offers. */
 function getExplanationKey({ canRetry, branchTargetId }: AttachmentRecovery): TranslationKeys {
@@ -67,23 +80,36 @@ const getStatus = (error: unknown): number | undefined => {
 
 /**
  * The way out of a turn that fails because of the files its branch carries. Every later turn
- * resends those files, so a plain retry fails the same way; this offers to send the failed message
- * again without its own files, and, when earlier turns carry files too, to continue in a copy of
- * the conversation that has none. Both leave the original untouched: the retry is a new version of
- * the message beside the old one, and the copy is a new conversation.
+ * resends those files, so a plain retry fails the same way. When earlier turns carry files, the
+ * first offer is to leave those out of the conversation and send the failed message again with
+ * its own: the newest files are the ones the reader just asked about, and anything left out can
+ * be switched back on in the session rail. It also offers to send the failed message again
+ * without its own files, and to continue in a copy of the conversation that has none. All leave
+ * the original untouched: a retry is a new version of the message beside the old one, and the
+ * copy is a new conversation.
  */
 function RecoveryActions({
   text,
   recovery,
   conversationId,
+  fromHeld = false,
 }: {
   text: string;
   recovery: AttachmentRecovery;
   conversationId: string;
+  fromHeld?: boolean;
 }) {
   const localize = useLocalize();
-  const isSubmitting = useMessagesIsSubmitting();
-  const { ask } = useOptionalMessagesOperations();
+  const run = useSetAtom(runPlaygroundAction);
+  const chat = useContext(ChatContext);
+  const { submit } = useComposerRestoreHost();
+  const viewSubmitting = useMessagesIsSubmitting();
+  const isSubmitting = viewSubmitting || chat?.isSubmitting === true;
+  const { ask: viewAsk, getMessages: viewGetMessages } = useOptionalMessagesOperations();
+  const { conversation: viewConversation } = useOptionalMessagesConversation();
+  const ask = fromHeld && viewConversation == null ? (chat?.ask ?? viewAsk) : viewAsk;
+  const getMessages =
+    fromHeld && viewConversation == null ? (chat?.getMessages ?? viewGetMessages) : viewGetMessages;
   const getAddedConvo = useGetAddedConvo();
   const { navigateToConvo } = useNavigateToConvo();
   const { showToast } = useToastContext();
@@ -97,27 +123,27 @@ function RecoveryActions({
    * the Save Drafts preference may switch off), and its quotes, manual skills and reasoning
    * override through their compose-time atoms. Only its files stay behind.
    */
-  const stageFailedTurn = useRecoilCallback(
-    ({ set }) =>
-      (forkedId: string, turn: TMessage): boolean => {
-        const hasText = turn.text.trim() !== '';
-        if (hasText) {
-          set(store.pendingComposerTextByConvoId(forkedId), turn.text);
-        }
-        if ((turn.quotes?.length ?? 0) > 0) {
-          reasoningStore.set(pendingQuotesByConvoId(forkedId), turn.quotes ?? []);
-        }
-        if ((turn.manualSkills?.length ?? 0) > 0) {
-          reasoningStore.set(pendingManualSkillsByConvoId(forkedId), turn.manualSkills ?? []);
-        }
-        if (turn.reasoningOverride != null) {
-          reasoningStore.set(
-            pendingReasoningOverrideFamily(getReasoningStateKey(forkedId, 0)),
-            turn.reasoningOverride,
-          );
-        }
-        return hasText;
-      },
+  const stageFailedTurn = useCallback(
+    (forkedId: string, turn: TMessage): boolean => {
+      /* Words about a selected area say nothing without it, and the copy cannot carry it. */
+      const hasText = turn.imageEdit == null && turn.text.trim() !== '';
+      if (hasText) {
+        reasoningStore.set(pendingComposerTextByConvoId(forkedId), turn.text);
+      }
+      if ((turn.quotes?.length ?? 0) > 0) {
+        reasoningStore.set(pendingQuotesByConvoId(forkedId), turn.quotes ?? []);
+      }
+      if ((turn.manualSkills?.length ?? 0) > 0) {
+        reasoningStore.set(pendingManualSkillsByConvoId(forkedId), turn.manualSkills ?? []);
+      }
+      if (turn.reasoningOverride != null) {
+        reasoningStore.set(
+          pendingReasoningOverrideFamily(getReasoningStateKey(forkedId, 0)),
+          turn.reasoningOverride,
+        );
+      }
+      return hasText;
+    },
     [reasoningStore],
   );
 
@@ -153,17 +179,69 @@ function RecoveryActions({
     },
   });
 
-  const { parent, canRetry, branchTargetId } = recovery;
-  const busy = isSubmitting || forkConvo.isLoading;
+  const exclusion = useFileExclusionMutation();
+  const { parent, canRetry, branchTargetId, olderCarryFiles } = recovery;
+  const busy = isSubmitting || forkConvo.isLoading || exclusion.isLoading;
+  const countLimit = isCountLimitError(text);
+  /** A count limit is about the turn's own files, which leaving older ones out does not change. */
+  const mayDropOlder =
+    olderCarryFiles && !countLimit && isSubmittableMessage(parent.text, parent.files?.length ?? 0);
+  /** What is already left out, so a turn that failed again after it is not offered it again. */
+  const { data: excluded } = useFileExclusionQuery(conversationId, { enabled: mayDropOlder });
+  const leftOut = excluded?.excludedFiles;
+  const olderIncluded = (): string[] => {
+    const left = new Set(leftOut ?? []);
+    return collectOlderFileIds(getMessages(), parent).filter((fileId) => !left.has(fileId));
+  };
+  const canDropOlder =
+    mayDropOlder && (leftOut == null || leftOut.length === 0 || olderIncluded().length > 0);
+
+  const retryWithoutOlderFiles = () => {
+    const fileIds = olderIncluded();
+    if (fileIds.length === 0) {
+      return;
+    }
+    exclusion.mutate(
+      { conversationId, fileIds, excluded: true },
+      {
+        onSuccess: () => {
+          if (fromHeld && submit()) {
+            return;
+          }
+          ask(
+            { text: parent.text, parentMessageId: parent.parentMessageId, conversationId },
+            {
+              overrideFiles: parent.files ?? [],
+              overrideManualSkills: parent.manualSkills ?? [],
+              overrideQuotes: parent.quotes ?? [],
+              overrideReasoning: parent.reasoningOverride ?? null,
+              overrideImageEdit: parent.imageEdit,
+              addedConvo: getAddedConvo() || undefined,
+            },
+          );
+        },
+        onError: () => {
+          showToast({
+            message: localize('com_ui_retry_without_older_files_error'),
+            status: 'error',
+          });
+        },
+      },
+    );
+  };
 
   const retryWithoutFiles = () => {
+    if (fromHeld && submit({ withoutFiles: true })) {
+      return;
+    }
     ask(
       { text: parent.text, parentMessageId: parent.parentMessageId, conversationId },
       {
         overrideFiles: [],
-        overrideManualSkills: parent.manualSkills,
-        overrideQuotes: parent.quotes,
+        overrideManualSkills: parent.manualSkills ?? [],
+        overrideQuotes: parent.quotes ?? [],
         overrideReasoning: parent.reasoningOverride ?? null,
+        overrideImageEdit: parent.imageEdit,
         addedConvo: getAddedConvo() || undefined,
       },
     );
@@ -173,24 +251,40 @@ function RecoveryActions({
     if (branchTargetId == null) {
       return;
     }
-    failedTurnRef.current = parent;
-    forkConvo.mutate({
-      conversationId,
-      messageId: branchTargetId,
-      option: ForkOptions.DIRECT_PATH,
-      excludeFiles: true,
+    run(() => {
+      failedTurnRef.current = parent;
+      forkConvo.mutate({
+        conversationId,
+        messageId: branchTargetId,
+        option: ForkOptions.DIRECT_PATH,
+        excludeFiles: true,
+      });
     });
   };
 
   return (
     <div className="mt-2 flex flex-col gap-2">
       <p className="text-text-secondary">
-        {isAttachmentError(text) && <>{localize('com_error_attachments_cause')} </>}
-        {localize(getExplanationKey(recovery))}
+        {countLimit && <>{localize('com_error_attachments_count_cause')} </>}
+        {!countLimit && isAttachmentError(text) && <>{localize('com_error_attachments_cause')} </>}
+        {canDropOlder && localize('com_error_attachments_older_info')}
+        {!canDropOlder && localize(getExplanationKey(recovery))}
       </p>
+      {canDropOlder && (
+        <p className="text-text-secondary">{localize(getExplanationKey(recovery))}</p>
+      )}
       <ErrorActions>
+        {canDropOlder && (
+          <ErrorAction onClick={retryWithoutOlderFiles} disabled={busy}>
+            {localize('com_ui_retry_without_older_files')}
+          </ErrorAction>
+        )}
         {canRetry && (
-          <ErrorAction onClick={retryWithoutFiles} disabled={busy}>
+          <ErrorAction
+            onClick={retryWithoutFiles}
+            disabled={busy}
+            variant={canDropOlder ? 'outline' : undefined}
+          >
             {localize('com_ui_retry_without_files')}
           </ErrorAction>
         )}
@@ -198,7 +292,7 @@ function RecoveryActions({
           <ErrorAction
             onClick={branchWithoutFiles}
             disabled={busy}
-            variant={canRetry ? 'outline' : undefined}
+            variant={canRetry || canDropOlder ? 'outline' : undefined}
           >
             {localize('com_ui_branch_without_files')}
           </ErrorAction>
@@ -216,36 +310,57 @@ function RecoveryActions({
 export default function AttachmentRecoveryActions({
   text,
   messageId: rowMessageId,
+  failedTurn,
 }: {
   text: string;
   messageId?: string;
+  failedTurn?: TMessage;
 }) {
   const chat = useContext(ChatContext);
   const readOnly = useIsMessagesViewReadOnly();
-  const { conversation } = useOptionalMessagesConversation();
-  const { getMessages } = useOptionalMessagesOperations();
+  const { conversation: viewConversation } = useOptionalMessagesConversation();
+  const { getMessages: viewGetMessages } = useOptionalMessagesOperations();
   const { messageId: contextMessageId, partIndex } = useMessageContext();
+  const conversation = viewConversation ?? chat?.conversation;
 
-  /** An assistants thread keeps its own copy of every attachment upstream, so neither a retry
-   *  nor a local copy leaves them behind; those endpoints offer no fork for the same reason. */
   if (
     chat == null ||
     readOnly ||
     conversation?.subagentThread != null ||
-    isAssistantsEndpoint(conversation?.endpoint) ||
+    isRetiredEndpoint(conversation?.endpoint) ||
+    isRetiredEndpoint(conversation?.endpointType) ||
     !mayBeAttachmentError(text)
   ) {
     return null;
   }
-  const messages = getMessages();
-  const message = findMessageById(messages, rowMessageId ?? contextMessageId);
-  if (message == null || !isLastErrorPart(message, rowMessageId ? undefined : partIndex)) {
-    return null;
+  const messages =
+    failedTurn != null && viewConversation == null
+      ? (chat.getMessages?.() ?? [])
+      : viewGetMessages();
+  let recovery: AttachmentRecovery | null;
+  if (failedTurn != null) {
+    recovery = findAttachmentRecoveryForTurn(messages, failedTurn);
+  } else {
+    const message = findMessageById(messages, rowMessageId ?? contextMessageId);
+    if (
+      message == null ||
+      message.metadata?.projectRefused === true ||
+      !isLastErrorPart(message, rowMessageId ? undefined : partIndex)
+    ) {
+      return null;
+    }
+    recovery = findAttachmentRecovery(messages, message);
   }
-  const recovery = findAttachmentRecovery(messages, message);
   const conversationId = recovery?.parent.conversationId ?? conversation?.conversationId;
   if (recovery == null || !conversationId) {
     return null;
   }
-  return <RecoveryActions text={text} recovery={recovery} conversationId={conversationId} />;
+  return (
+    <RecoveryActions
+      text={text}
+      recovery={recovery}
+      conversationId={conversationId}
+      fromHeld={failedTurn != null}
+    />
+  );
 }

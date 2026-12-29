@@ -31,11 +31,14 @@ const tenantId = 'cleanup-tenant';
 const scope = <T>(work: () => Promise<T>) => tenantStorage.run({ tenantId }, work);
 beforeAll(async () => {
   mongo = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
-  await mongoose.connect(mongo.getUri());
+  await mongoose.connect(mongo.getUri(), { autoIndex: false, autoCreate: false });
   createModels(mongoose);
   db = createMethods(mongoose);
   storage = createChannelRunStorage(mongoose);
-  await Promise.all([mongoose.models.ChannelRun.init(), mongoose.models.ChannelLane.init()]);
+  await Promise.all([
+    mongoose.models.ChannelRun.createIndexes(),
+    mongoose.models.ChannelLane.createIndexes(),
+  ]);
 });
 afterAll(async () => {
   await mongoose.disconnect();
@@ -229,6 +232,50 @@ it('recovers deleting parents with no remaining runs after a storage outage', as
   deletion.mockRestore();
   await restart();
   expect(await scope(() => db.getAgentChannelMetadata('channel'))).toBeNull();
+});
+
+it('removes what was stored for an account after its deletion, and nothing of other accounts', async () => {
+  const { run } = await admit();
+  const { ChannelRun, ChannelLane, ResponseScope } = mongoose.models;
+  const lane = { tenantId, channelId: 'channel', laneId: 'other', nextSequence: 1 };
+  await scope(() => ChannelLane.create({ ...lane, userId: 'user-b', unchecked: true }));
+  // The account was deleted while a server was storing the run, and that server stopped.
+  await ResponseScope.updateMany({}, { $set: { closed: true } });
+  allowed = false;
+  await runtime.initialize();
+  expect(retired).toMatchObject([{ runId: run.runId }]);
+  await runAsSystem(async () => {
+    expect(await ChannelRun.countDocuments()).toBe(0);
+    expect(await ChannelLane.find().lean()).toMatchObject([{ userId: 'user-b' }]);
+    expect(await ChannelLane.countDocuments({ unchecked: true })).toBe(0);
+  });
+  expect(deps.onError).not.toHaveBeenCalled();
+});
+
+it('checks the Slack apps before the runs that depend on them', async () => {
+  const { run } = await admit();
+  allowed = false;
+  deps.checkApps = jest.fn(async () => {
+    allowed = true;
+    return true;
+  });
+  await runtime.initialize();
+  expect(deps.checkApps).toHaveBeenCalledWith(2, 60_000);
+  expect(await scope(() => storage.read(tenantId, 'channel', run.runId))).toMatchObject({
+    state: 'queued',
+  });
+  expect(retired).toHaveLength(0);
+});
+
+it('cleans up although the Slack app check failed', async () => {
+  await admit();
+  allowed = false;
+  deps.checkApps = async () => {
+    throw new Error('database unavailable');
+  };
+  await runtime.initialize();
+  expect(deps.onError).toHaveBeenCalledTimes(1);
+  expect(retired).toHaveLength(1);
 });
 
 it('does not convert authority lookup outages into cleanup', async () => {

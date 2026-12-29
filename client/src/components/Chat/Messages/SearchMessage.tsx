@@ -4,8 +4,8 @@ import {
   SubRow,
   MessageRow,
   AuthorHeader,
-  getHeaderModelName,
   MinimalHoverButtons,
+  resolveHeaderHoverLabel,
   getMessageRowWidthClass,
 } from '@librechat/chat/components';
 import type { TMessage } from 'librechat-data-provider';
@@ -13,6 +13,7 @@ import type { TMessageProps, TMessageIcon } from '~/common';
 import { getHeaderPrefixForScreenReader, getMessageAriaLabel } from '~/utils';
 import SearchContent, { rendersMarkdownLite } from './Content/SearchContent';
 import Icon from '~/components/Chat/Messages/MessageIcon';
+import { useGetEndpointsQuery } from '~/data-provider';
 import { useAuthContext, useLocalize } from '~/hooks';
 import SearchButtons from './SearchButtons';
 import { cn } from '~/utils';
@@ -62,6 +63,7 @@ export function areSearchMessagePropsEqual(
     a.iconURL === b.iconURL &&
     /** `SearchContent` renders an incomplete-response notice on `unfinished`. */
     a.unfinished === b.unfinished &&
+    a.finish_reason === b.finish_reason &&
     /** `SearchContent` renders a failed row through the error dispatcher, not as markdown. */
     a.error === b.error &&
     /** `SearchButtons` renders `title` and navigates by `conversationId`, so a
@@ -75,6 +77,7 @@ export function areSearchMessagePropsEqual(
 function SearchMessage({ message }: Pick<TMessageProps, 'message'>) {
   const UsernameDisplay = useRecoilValue<boolean>(store.UsernameDisplay);
   const { user } = useAuthContext();
+  const { data: endpointsConfig } = useGetEndpointsQuery();
   const localize = useLocalize();
 
   const iconData: TMessageIcon = useMemo(
@@ -128,7 +131,12 @@ function SearchMessage({ message }: Pick<TMessageProps, 'message'>) {
           id={message.messageId}
           icon={<Icon iconData={iconData} />}
           label={messageLabel}
-          hoverLabel={getHeaderModelName(message.model)}
+          hoverLabel={resolveHeaderHoverLabel(
+            endpointsConfig,
+            message.endpoint,
+            false,
+            message.model,
+          )}
           timestamp={message.createdAt ?? message.clientTimestamp}
           ariaLabel={getMessageAriaLabel(message, localize)}
           headerPrefix={getHeaderPrefixForScreenReader(message, localize)}

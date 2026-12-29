@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { assertMCPAppsPhaseResults } from './results.mjs';
 
-const baseUrl = new URL(process.env.E2E_BASE_URL || 'http://127.0.0.1:3080');
+const baseUrl = new URL(process.env.E2E_BASE_URL || 'http://127.0.0.1:3180');
 const sandboxHost = baseUrl.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
 const sandboxUrl = new URL('/api/mcp/sandbox', baseUrl);
 sandboxUrl.hostname = sandboxHost;
@@ -68,8 +68,10 @@ const phases = [
 
 let mongo;
 try {
-  // Build like an official prebuilt image: the browser must receive its Sandbox URL at runtime.
-  await run('npm', ['run', 'e2e:prepare'], { VITE_MCP_SANDBOX_URL: '' });
+  if (process.env.E2E_SKIP_PREPARE !== '1') {
+    // Build like an official prebuilt image: the browser must receive its Sandbox URL at runtime.
+    await run('npm', ['run', 'e2e:prepare'], { VITE_MCP_SANDBOX_URL: '' });
+  }
   mongo = await MongoMemoryServer.create({
     instance: { ip: '127.0.0.1', dbName: 'LibreChat-e2e' },
   });

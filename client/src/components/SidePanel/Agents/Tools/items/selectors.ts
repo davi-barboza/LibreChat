@@ -1,5 +1,7 @@
 import {
   Constants,
+  AgentCapabilities,
+  isSubagentGraphsEnabled,
   splitMCPToolKey,
   normalizeServerName,
   buildServerNameAliases,
@@ -24,7 +26,7 @@ export interface FormSelection {
   code_files: Array<[string, unknown]>;
 }
 
-const KIND_ORDER: AgentItemKind[] = ['builtin', 'mcp', 'tool', 'skill', 'action'];
+export const KIND_ORDER: AgentItemKind[] = ['builtin', 'mcp', 'tool', 'skill', 'action'];
 const MCP_PREFIX = 'mcp_';
 
 /**
@@ -36,7 +38,16 @@ export function itemKey(item: Pick<AgentItem, 'kind' | 'id'>): string {
   return `${item.kind}:${item.id}`;
 }
 
-function isBuiltinSelected(item: AgentItem, form: FormSelection): boolean {
+const isBuiltin =
+  (id: AgentCapabilities) =>
+  (item: AgentItem): boolean =>
+    item.kind === 'builtin' && item.id === id;
+
+function isBuiltinSelected(
+  item: AgentItem,
+  form: FormSelection,
+  capabilities?: readonly string[],
+): boolean {
   if (item.kind !== 'builtin') return false;
   switch (item.id) {
     /** File-backed built-ins share their on/off rule with removal and persistence
@@ -53,6 +64,11 @@ function isBuiltinSelected(item: AgentItem, form: FormSelection): boolean {
       return Boolean(form.artifacts);
     case 'context':
       return form.context_files.length > 0;
+    case 'subagent_graphs':
+      return (
+        isSubagentGraphsEnabled(form.subagents, capabilities) &&
+        (form.subagents?.graphs?.length ?? 0) > 0
+      );
     case 'subagents':
       return form.subagents?.enabled === true;
     case 'handoffs':
@@ -60,6 +76,14 @@ function isBuiltinSelected(item: AgentItem, form: FormSelection): boolean {
     case 'ask_user_question':
       // Native tool presented as a builtin — selection lives in agent.tools.
       return form.tools.includes('ask_user_question');
+    case 'agent_builder':
+      return form.tools.includes(AgentCapabilities.agent_builder);
+    case 'artifact_tools':
+      return form.tools.includes(AgentCapabilities.artifact_tools);
+    case 'schedule':
+      return form.tools.includes(AgentCapabilities.schedule);
+    case 'subscribe':
+      return form.tools.includes(AgentCapabilities.subscribe);
     default:
       return false;
   }
@@ -89,6 +113,22 @@ export function mcpServerToken(serverName: string): string {
  */
 export function mcpAllToken(serverName: string): string {
   return `${Constants.mcp_all}${Constants.mcp_delimiter}${serverName}`;
+}
+
+/**
+ * Whether a token is a server-level marker entry (placeholder pin or legacy
+ * bare/prefixed server reference) rather than a concrete tool or wildcard
+ * choice for that server.
+ */
+export function isMcpServerMarker(token: string, serverName: string): boolean {
+  const normalized = normalizeServerName(serverName);
+  return (
+    token === mcpServerToken(serverName) ||
+    token === serverName ||
+    token === `${MCP_PREFIX}${serverName}` ||
+    (normalized !== serverName &&
+      (token === mcpServerToken(normalized) || token === `${MCP_PREFIX}${normalized}`))
+  );
 }
 
 /**
@@ -181,10 +221,11 @@ export function deriveSelectedItems(
   form: FormSelection,
   catalog: AgentItem[],
   agentActions: Action[],
+  capabilities?: readonly string[],
 ): AgentItem[] {
   const allServerNames = mcpServerIds(catalog);
   const selected = catalog.filter((item) => {
-    if (item.kind === 'builtin') return isBuiltinSelected(item, form);
+    if (item.kind === 'builtin') return isBuiltinSelected(item, form, capabilities);
     if (item.kind === 'tool') return isToolSelected(item, form);
     if (item.kind === 'mcp') return isMcpSelected(item, form, allServerNames);
     if (item.kind === 'skill') return isSkillSelected(item, form);
@@ -192,5 +233,11 @@ export function deriveSelectedItems(
     return false;
   });
 
-  return selected.sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind));
+  /** An agent saved with both uses the library, for everyone whose catalog has it. */
+  const hasLibrary = selected.some(isBuiltin(AgentCapabilities.artifact_tools));
+  const active = hasLibrary
+    ? selected.filter((item) => !isBuiltin(AgentCapabilities.artifacts)(item))
+    : selected;
+
+  return active.sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind));
 }

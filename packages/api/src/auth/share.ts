@@ -1,10 +1,15 @@
 import jwt from 'jsonwebtoken';
 import { SystemRoles } from 'librechat-data-provider';
 import type { NextFunction, Request, Response } from 'express';
+import type { IUser } from '@librechat/data-schemas';
 import type { StoredTwoFactorAccount, TokenIssuance } from './twoFactor';
 import type { CloudFrontCookieScope } from '~/cdn/cloudfront-cookies';
+import type { ServerRequest } from '~/types/http';
 import { isTokenRetired, isTwoFactorEnrollmentRequired } from './twoFactor';
-import { clearEnrollmentViewer } from './gates';
+import { clearEnrollmentViewer, isAnonymousViewer } from './gates';
+import { tenantContextMiddleware } from '~/middleware/tenant';
+import { isAuthUserDeletionFenced } from './userDocCache';
+import { JWT_USER_PROJECTION } from './jwt';
 import { isEnabled } from '~/utils';
 
 type ShareUser = Pick<
@@ -19,7 +24,8 @@ type ShareUser = Pick<
   | 'twoFactorEnabled'
   | 'twoFactorEnrolledAt'
   | 'credentialsChangedAt'
->;
+> &
+  Pick<IUser, 'agentTriggerDeletionStartedAt'>;
 type ShareRequest = Request & {
   user?: ShareUser;
   authStrategy?: string;
@@ -28,6 +34,7 @@ type ShareRequest = Request & {
 type VerifiedUser = TokenIssuance & { userId: string };
 
 export interface ShareFileAuthDependencies {
+  isBanned: (id: string) => Promise<boolean>;
   parseCookie: (header: string) => Record<string, string>;
   getUserById: (userId: string, projection: string) => Promise<ShareUser | null>;
   findSession: (filter: { userId: string; refreshToken: string }) => Promise<object | null>;
@@ -37,6 +44,18 @@ export interface ShareFileAuthDependencies {
   enrollmentRequired?: typeof isTwoFactorEnrollmentRequired;
   tokenRetired?: typeof isTokenRetired;
   enabled?: typeof isEnabled;
+}
+
+/**
+ * For a file an `<img>` asks for, after the two optional sign-ins: somebody must be signed in, and
+ * the request enters their tenant, which signing in by cookie leaves to the route.
+ */
+export function requireFileViewer(req: ServerRequest, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({ message: 'Unauthorized' });
+    return;
+  }
+  tenantContextMiddleware(req, res, next);
 }
 
 export function createOptionalShareFileAuth(deps: ShareFileAuthDependencies) {
@@ -93,6 +112,10 @@ export function createOptionalShareFileAuth(deps: ShareFileAuthDependencies) {
   };
 
   return async (req: ShareRequest, res: Response, next: NextFunction): Promise<void> => {
+    if (isAnonymousViewer(req)) {
+      next();
+      return;
+    }
     if (req.user) {
       clearEnrollmentViewer(req, res, req.user, deps);
       next();
@@ -115,16 +138,19 @@ export function createOptionalShareFileAuth(deps: ShareFileAuthDependencies) {
       }
 
       // This read precedes the share tenant, so it must use system context.
-      const user = await deps.runAsSystem(() =>
-        deps.getUserById(verified.userId, '-password -__v -totpSecret -backupCodes'),
-      );
+      const [user, blocked] = await Promise.all([
+        deps.runAsSystem(() => deps.getUserById(verified.userId, JWT_USER_PROJECTION)),
+        deps.isBanned(verified.userId),
+      ]);
       if (!user) {
         next();
         return;
       }
       if (
         (deps.enrollmentRequired ?? isTwoFactorEnrollmentRequired)(user) ||
-        (deps.tokenRetired ?? isTokenRetired)(verified, user)
+        (deps.tokenRetired ?? isTokenRetired)(verified, user) ||
+        isAuthUserDeletionFenced(user) ||
+        blocked
       ) {
         clearCookies(res, user);
         next();
@@ -135,11 +161,8 @@ export function createOptionalShareFileAuth(deps: ShareFileAuthDependencies) {
         user.role = SystemRoles.USER;
       }
       req.user = user;
-    } catch (error) {
-      deps.warn(
-        '[optionalShareFileAuth] cookie auth failed:',
-        error instanceof Error ? error.message : undefined,
-      );
+    } catch {
+      deps.warn('[optionalShareFileAuth] cookie auth failed');
     }
     next();
   };

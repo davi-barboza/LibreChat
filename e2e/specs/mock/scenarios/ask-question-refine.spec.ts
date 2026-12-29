@@ -1,13 +1,14 @@
 import { expect, test } from '@playwright/test';
 import type { Page, Request } from '@playwright/test';
 import type { AgentDetail } from '../agents.helpers';
-import { cleanupAgent, openAgentBuilder, uniqueAgentName } from '../agents.helpers';
+import { abortPausedRun, cleanupAgent, openAgentBuilder, uniqueAgentName } from '../agents.helpers';
 import {
   MOCK_ENDPOINTS,
   NEW_CHAT_PATH,
   escapeRegExp,
   getAccessToken,
   messagesView,
+  mockReply,
   requestJson,
   sendMessage,
 } from '../helpers';
@@ -86,7 +87,7 @@ async function selectAgent(page: Page, agent: AgentDetail) {
   await form.getByRole('combobox', { name: 'Agent', exact: true }).click();
   await page.getByRole('option', { name: agent.name }).click();
   await expect(form.getByLabel('Agent name')).toHaveValue(agent.name ?? '');
-  await form.getByRole('button', { name: 'Select Agent' }).click();
+  await form.getByRole('button', { name: 'Select agent' }).click();
 }
 
 /**
@@ -127,6 +128,18 @@ const answerField = (scope: Scope, question: string) =>
 
 const optionRow = (scope: Scope, name: string) =>
   scope.getByRole('button', { name: new RegExp(`${escapeRegExp(name)}$`) });
+
+/** How far a computed `box-shadow` reaches below its element: the largest y offset plus blur plus
+ *  spread over its outer layers. An inset layer paints inside the box and reaches nothing. */
+const shadowReach = (boxShadow: string): number =>
+  boxShadow
+    .split(/,(?![^(]*\))/)
+    .filter((layer) => !layer.includes('inset'))
+    .reduce((reach, layer) => {
+      const lengths = layer.replace(/\([^)]*\)/g, '').match(/-?\d*\.?\d+/g) ?? [];
+      const [, y = 0, blur = 0, spread = 0] = lengths.map(Number);
+      return Math.max(reach, y + blur + spread);
+    }, 0);
 
 test.describe('ask question batch refinements', () => {
   test('Enter in an answer field confirms the step instead of sending the composer @scenario:ask-batch-enter-confirms-answer', async ({
@@ -181,6 +194,51 @@ test.describe('ask question batch refinements', () => {
       });
       expect(generationStarts).toEqual([]);
     } finally {
+      await abortPausedRun(page);
+      await cleanupAgent(page, agentId);
+    }
+  });
+
+  test('an answer written with Shift+Enter is sent and recorded as two lines @scenario:ask-batch-answer-keeps-lines', async ({
+    page,
+  }) => {
+    test.setTimeout(120000);
+    const label = `${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
+    const questions = buildBatch(label);
+    let agentId: string | undefined;
+
+    try {
+      const agent = await createAgent(page);
+      agentId = agent.id;
+      const card = await openBatch(page, agent, label);
+      for (const question of questions.slice(0, 2)) {
+        const field = answerField(card, question.question);
+        await field.fill('typed-answer');
+        await field.press('Enter');
+      }
+
+      const last = answerField(card, questions[2].question);
+      await last.click();
+      await page.keyboard.type('first line');
+      await page.keyboard.press('Shift+Enter');
+      await page.keyboard.type('second line');
+      const [resume] = await Promise.all([
+        page.waitForRequest(isResumeRequest),
+        last.press('Enter'),
+      ]);
+      expect((resume.postDataJSON() as AskResumeBody).answers?.[questions[2].id]).toBe(
+        'first line\nsecond line',
+      );
+
+      await expect(mockReply(page)).toBeVisible({ timeout: 30000 });
+      await expect(page.getByTestId('stop-generation-button')).toBeHidden({ timeout: 30000 });
+      await card.getByTestId('ask-user-question-call').getByRole('button').click();
+      /* The test id marks the record's header row; the answers open beside it. */
+      const answer = card.getByText('first line');
+      await expect(answer).toBeVisible();
+      expect(await answer.innerText()).toContain('first line\nsecond line');
+    } finally {
+      await abortPausedRun(page);
       await cleanupAgent(page, agentId);
     }
   });
@@ -233,6 +291,7 @@ test.describe('ask question batch refinements', () => {
       });
       await expect(popover.getByRole('textbox')).toBeInViewport();
     } finally {
+      await abortPausedRun(page);
       await cleanupAgent(page, agentId);
     }
   });
@@ -269,6 +328,7 @@ test.describe('ask question batch refinements', () => {
       await expect(row).toBeDisabled();
       expectNoFade(await fadeOf(row));
     } finally {
+      await abortPausedRun(page);
       await cleanupAgent(page, agentId);
     }
   });
@@ -303,6 +363,7 @@ test.describe('ask question batch refinements', () => {
       await expect(card.getByRole('button', { name: MOVE_TO_COMPOSER })).toBeVisible();
       await expect(answerField(card, questions[0].question)).toHaveValue('kept-across-surfaces');
     } finally {
+      await abortPausedRun(page);
       await cleanupAgent(page, agentId);
     }
   });
@@ -348,6 +409,41 @@ test.describe('ask question batch refinements', () => {
         .poll(async () => (await composer.boundingBox())?.height ?? 0)
         .toBeGreaterThan(640 * 0.4);
     } finally {
+      await abortPausedRun(page);
+      await cleanupAgent(page, agentId);
+    }
+  });
+
+  test('the batch card leaves no shadow band between it and the composer @scenario:ask-batch-card-leaves-no-shadow-band', async ({
+    page,
+  }) => {
+    test.setTimeout(120000);
+    const label = `${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
+    let agentId: string | undefined;
+
+    try {
+      const agent = await createAgent(page);
+      agentId = agent.id;
+      await openBatch(page, agent, label);
+      const popover = await openPopover(page);
+      const surface = page.getByTestId('composer-surface');
+
+      /* The card floats a small gap above the composer. A shadow that reaches further than that
+         gap never fades out inside it: the whole strip stays tinted and reads as a dark band
+         under the card's own border. */
+      const slack = async () => {
+        const [card, composer, boxShadow] = await Promise.all([
+          popover.boundingBox(),
+          surface.boundingBox(),
+          popover.evaluate((element) => getComputedStyle(element).boxShadow),
+        ]);
+        expect(card).not.toBeNull();
+        expect(composer).not.toBeNull();
+        return composer!.y - (card!.y + card!.height) - shadowReach(boxShadow);
+      };
+      await expect.poll(slack, { timeout: 5000 }).toBeGreaterThanOrEqual(0);
+    } finally {
+      await abortPausedRun(page);
       await cleanupAgent(page, agentId);
     }
   });
@@ -385,6 +481,7 @@ test.describe('ask question batch refinements', () => {
       await expect(production).toBeEnabled();
       await expect(staging).toHaveAttribute('aria-pressed', 'false');
     } finally {
+      await abortPausedRun(page);
       await cleanupAgent(page, agentId);
     }
   });
@@ -424,6 +521,7 @@ test.describe('ask question batch refinements', () => {
       await expect(composer).toBeEnabled();
       await expect(composer).toBeInViewport();
     } finally {
+      await abortPausedRun(page);
       await cleanupAgent(page, agentId);
     }
   });

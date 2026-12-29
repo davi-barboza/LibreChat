@@ -4,9 +4,11 @@ import type { PluginHookSource } from '~/agents/hooks/source';
 import type { MCPToolAlias } from '~/tools/classification';
 import type { ToolApprovalHookContext } from './hooks';
 import { healToolApprovalPolicy, isHITLEnabled, matchesToolApprovalPatterns } from './policy';
+import { isLockedChatQuestion, SEND_MESSAGE, START_SESSION } from '../sessions/contract';
 import { buildToolApprovalHooks, resolvedToolApprovalHooksCanMatch } from './hooks';
 import { isStatefulCodeEnvironmentToolName } from './byom';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { getEquivalentToolNames } from './names';
 
 /** Default for `toolApproval.allowAlwaysMaxTools`: remembered tools per conversation. */
 export const MAX_CONVERSATION_TOOL_ALLOWS = 64;
@@ -46,7 +48,7 @@ export function isToolAllowAlwaysEnabled(
  * The name is stored and matched literally, so it must not contain the glob wildcard.
  * Admin `deny` and `ask` matches are ineligible (an `ask` entry is the admin's
  * "always prompt" rule), and LibreChat's native code tools stay under the code
- * approval picker instead.
+ * approval picker instead. Session writes require one-time approval of the exact payload.
  */
 export function isToolAllowAlwaysEligible(
   policy: TToolApprovalPolicy | undefined,
@@ -63,33 +65,17 @@ export function isToolAllowAlwaysEligible(
   ) {
     return false;
   }
-  if (isStatefulCodeEnvironmentToolName(toolName)) {
+  if (
+    toolName === SEND_MESSAGE ||
+    toolName === START_SESSION ||
+    isStatefulCodeEnvironmentToolName(toolName)
+  ) {
     return false;
   }
   return (
     !matchesToolApprovalPatterns(policy.deny, toolName) &&
     !matchesToolApprovalPatterns(policy.ask, toolName)
   );
-}
-
-/**
- * Every spelling the runtime can present for one tool: the name itself plus the other MCP
- * key spelling of any alias pair it belongs to. Only exact alias pairs are followed, so a
- * different tool with a similar name is never included.
- */
-export function getEquivalentToolNames(
-  toolName: string,
-  aliases: readonly MCPToolAlias[] = [],
-): string[] {
-  const names = new Set([toolName]);
-  for (const { name, aliasName } of aliases) {
-    if (name === toolName) {
-      names.add(aliasName);
-    } else if (aliasName === toolName) {
-      names.add(name);
-    }
-  }
-  return [...names];
 }
 
 /** Eligible only when every spelling of the tool is, so a `deny`/`ask` on either spelling wins. */
@@ -160,6 +146,11 @@ export interface MarkToolApprovalAllowAlwaysOptions {
   hookContext?: ToolApprovalHookContext;
   /** Deployment plugin hooks the run registers after the policy hooks. */
   pluginHookSource?: PluginHookSource;
+  /**
+   * Whether something beyond the policy and its hooks asks about any of these spellings on
+   * every use, such as a schedule whose owner approves the tool call by call.
+   */
+  asksEveryUse?: (toolNames: readonly string[]) => boolean;
 }
 
 /**
@@ -178,6 +169,7 @@ export function markToolApprovalAllowAlways(
     storedTools = [],
     hookContext = {},
     pluginHookSource,
+    asksEveryUse,
   }: MarkToolApprovalAllowAlwaysOptions,
 ): Agents.ToolApprovalInterruptPayload {
   if (!isToolAllowAlwaysEnabled(policy)) {
@@ -193,13 +185,23 @@ export function markToolApprovalAllowAlways(
     payload.action_requests.map((request) => [request.tool_call_id, request.name]),
   );
   const offeredNames = new Set<string>();
+  const onceOnly = new Set(
+    payload.action_requests.filter(isLockedChatQuestion).map(({ tool_call_id }) => tool_call_id),
+  );
   let changed = false;
   const review_configs = payload.review_configs.map((config) => {
     const name = nameByToolCallId.get(config.tool_call_id);
     if (
+      onceOnly.has(config.tool_call_id) ||
       !config.allowed_decisions.includes('approve') ||
-      !isToolAllowAlwaysGroupEligible(effective, name, aliases) ||
-      toolApprovalHookCanApply(getEquivalentToolNames(name, aliases), hookContext, pluginHookSource)
+      !isToolAllowAlwaysGroupEligible(effective, name, aliases)
+    ) {
+      return config;
+    }
+    const spellings = getEquivalentToolNames(name, aliases);
+    if (
+      toolApprovalHookCanApply(spellings, hookContext, pluginHookSource) ||
+      asksEveryUse?.(spellings) === true
     ) {
       return config;
     }
@@ -240,7 +242,11 @@ export function collectAllowAlwaysAliases(
   }
   const kept = aliases
     .filter(({ name, aliasName }) => offered.has(name) || offered.has(aliasName))
-    .map(({ name, aliasName }) => ({ name, aliasName }));
+    .map(({ name, aliasName, present }) => ({
+      name,
+      aliasName,
+      ...(present != null && { present }),
+    }));
   return kept.length > 0 ? kept : undefined;
 }
 
@@ -333,7 +339,7 @@ export function resolveRunToolApprovalAllows(
 /**
  * Fold a conversation's remembered tools into the static policy as exact-name `allow`
  * entries, one per spelling in `aliases` so a tool keeps its approval across its legacy and
- * stripped MCP keys. A tool with any `deny`/`ask`-matched spelling adds nothing. The SDK checks `deny` then `ask` before `allow`, and programmatic hooks fold
+ * stripped MCP keys. The tool of an action keeps it under the approved name only. A tool with any `deny`/`ask`-matched spelling adds nothing. The SDK checks `deny` then `ask` before `allow`, and programmatic hooks fold
  * `deny > ask > allow` on top, so a remembered tool can never loosen an admin rule.
  * Call this AFTER alias healing so healed `deny`/`ask` names still take precedence.
  */
@@ -346,9 +352,10 @@ export function applyConversationToolAllows(
     return policy;
   }
   const additions = new Set<string>();
+  const spellings = aliases.filter(({ present }) => present == null);
   for (const name of allowedTools.slice(0, getToolAllowAlwaysMaxTools(policy))) {
     if (isToolAllowAlwaysGroupEligible(policy, name, aliases)) {
-      getEquivalentToolNames(name, aliases).forEach((spelling) => additions.add(spelling));
+      getEquivalentToolNames(name, spellings).forEach((spelling) => additions.add(spelling));
     }
   }
   if (additions.size === 0) {
@@ -369,6 +376,8 @@ export interface RecordToolApprovalAllowsInput {
   hookContext?: ToolApprovalHookContext;
   /** Deployment plugin hooks the rebuilt run registers after the policy hooks. */
   pluginHookSource?: PluginHookSource;
+  /** As on the offer: something beyond the policy asks about the tool on every use. */
+  asksEveryUse?: (toolNames: readonly string[]) => boolean;
   /** Request-scoped conversation reused by the resumed run's initialization. */
   request: {
     resolvedConversation?: { conversationId?: string; toolApprovalAllows?: unknown } | null;
@@ -398,6 +407,7 @@ export async function recordToolApprovalAllows({
   agents,
   hookContext = {},
   pluginHookSource,
+  asksEveryUse,
   request,
   addConvoToolApprovalAllows,
 }: RecordToolApprovalAllowsInput): Promise<string[]> {
@@ -416,17 +426,16 @@ export async function recordToolApprovalAllows({
     buildEffectiveToolApprovalPolicy(policy, aliases),
     aliases,
   );
-  const toolNames = eligible.filter(
-    (name) =>
-      !toolApprovalHookCanApply(
-        getEquivalentToolNames(name, aliases),
-        hookContext,
-        pluginHookSource,
-      ),
-  );
+  const toolNames = eligible.filter((name) => {
+    const spellings = getEquivalentToolNames(name, aliases);
+    return (
+      !toolApprovalHookCanApply(spellings, hookContext, pluginHookSource) &&
+      asksEveryUse?.(spellings) !== true
+    );
+  });
   if (toolNames.length < eligible.length) {
     logger.info(
-      '[recordToolApprovalAllows] An approval hook now applies to a remembered tool; approved once',
+      '[recordToolApprovalAllows] A remembered tool is still asked about on each use; approved once',
     );
   }
   if (toolNames.length === 0) {

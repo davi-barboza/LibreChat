@@ -2,6 +2,7 @@ import React from 'react';
 import { getDefaultStore } from 'jotai';
 import { Constants, ContentTypes } from 'librechat-data-provider';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { getReasoningStateKey, heldSendFamily } from '@librechat/chat/react';
 import type { FileCitation, TMessage, TMessageContentParts } from 'librechat-data-provider';
 import { chatDirectionAtom } from '~/store/chatDirection';
 import EditContentParts from '../EditContentParts';
@@ -105,7 +106,7 @@ describe('EditContentParts', () => {
   /** A rerun replays the parent as the turn's user message. A model turn chained
    *  onto another model turn has none, so the action is withheld instead of offered
    *  and silently refused; Save still applies. */
-  it('offers no rerun when the parent to replay is not a user turn', () => {
+  it('offers no rerun when the parent to replay is not a user turn', async () => {
     const chainedAnswer = {
       messageId: 'assistant-2',
       parentMessageId: message.messageId,
@@ -128,18 +129,31 @@ describe('EditContentParts', () => {
 
     expect(screen.queryByRole('button', { name: 'com_ui_rerun' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'com_ui_update_rerun' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'com_ui_save' })).toBeInTheDocument();
-    /** The footer's status slot answers why the action it usually carries is gone. */
-    expect(screen.getByText('com_ui_rerun_needs_user_turn')).toBeInTheDocument();
+    const saveButton = screen.getByRole('button', { name: 'com_ui_save' });
+    expect(saveButton).toBeInTheDocument();
+    expect(screen.queryByText('com_ui_rerun_needs_user_turn')).toBeNull();
+    expect(saveButton.closest('footer')?.querySelector('span')?.textContent).toBe('');
 
-    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', ctrlKey: true });
+    const editor = screen.getByRole('textbox');
+    fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true });
     expect(mockAsk).not.toHaveBeenCalled();
+
+    fireEvent.change(editor, { target: { value: 'Updated chained response' } });
+    fireEvent.click(saveButton);
+    await waitFor(() =>
+      expect(mockMutateAsync).toHaveBeenCalledWith({
+        index: 0,
+        conversationId: 'conversation-1',
+        text: 'Updated chained response',
+        messageId: chainedAnswer.messageId,
+      }),
+    );
   });
 
   /** The importer chains each saved message onto the previous one, so a thread whose
    *  first human message was empty leaves its reply at the root: the rerun has no
    *  parent in the thread at all, not merely a model one. */
-  it('offers no rerun when the response has no parent turn in the thread', () => {
+  it('offers no rerun when the response has no parent turn in the thread', async () => {
     const rootAnswer = {
       messageId: 'assistant-root',
       parentMessageId: Constants.NO_PARENT,
@@ -162,11 +176,25 @@ describe('EditContentParts', () => {
 
     expect(screen.queryByRole('button', { name: 'com_ui_rerun' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'com_ui_update_rerun' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'com_ui_save' })).toBeInTheDocument();
-    expect(screen.getByText('com_ui_rerun_needs_user_turn')).toBeInTheDocument();
+    const saveButton = screen.getByRole('button', { name: 'com_ui_save' });
+    expect(saveButton).toBeInTheDocument();
+    expect(screen.queryByText('com_ui_rerun_needs_user_turn')).toBeNull();
+    expect(saveButton.closest('footer')?.querySelector('span')?.textContent).toBe('');
 
-    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', ctrlKey: true });
+    const editor = screen.getByRole('textbox');
+    fireEvent.keyDown(editor, { key: 'Enter', ctrlKey: true });
     expect(mockAsk).not.toHaveBeenCalled();
+
+    fireEvent.change(editor, { target: { value: 'Updated root response' } });
+    fireEvent.click(saveButton);
+    await waitFor(() =>
+      expect(mockMutateAsync).toHaveBeenCalledWith({
+        index: 0,
+        conversationId: 'conversation-1',
+        text: 'Updated root response',
+        messageId: rootAnswer.messageId,
+      }),
+    );
   });
 
   it('saves changed text parts before closing the editor', async () => {
@@ -484,7 +512,7 @@ describe('EditContentParts', () => {
     ] as TMessageContentParts[];
     message.content = multiPartContent;
     mockMutateAsync
-      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ pluginContext: [{ plugin: 'Guard', text: 'New' }] })
       .mockRejectedValueOnce(new Error('the second write was refused'));
 
     render(
@@ -516,6 +544,7 @@ describe('EditContentParts', () => {
       { type: ContentTypes.TEXT, text: 'Updated first response' },
       { type: ContentTypes.TEXT, text: 'Second response' },
     ]);
+    expect(edited?.pluginContext).toEqual([{ plugin: 'Guard', text: 'New' }]);
 
     /** The refused part is the only one still holding an unsaved draft, so the editor
      *  stays open on it and a retry does not rewrite what already landed. */
@@ -524,7 +553,7 @@ describe('EditContentParts', () => {
   });
 
   /**
-   * The Assistants thread sync stores a response carrying file citations as
+   * A saved response can carry file citations as
    * `{ value, annotations }`, and the editor reads that through the same union it
    * reads a bare string with. Writing the draft over the whole value dropped the
    * citations from the transcript, and they stayed dropped until a refetch.
@@ -706,5 +735,68 @@ describe('EditContentParts', () => {
     const editor = screen.getByRole('textbox');
     expect(editor).toHaveClass('message-editor-text');
     expect(editor).not.toHaveClass('text-sm');
+  });
+
+  describe('a text that a plugin kept back', () => {
+    const mine = {
+      ...parentMessage,
+      parentMessageId: null,
+      content: [
+        { type: ContentTypes.TEXT, text: 'First' },
+        { type: ContentTypes.TEXT, text: 'Second' },
+      ],
+    } as TMessage;
+    const held = heldSendFamily(getReasoningStateKey('conversation-1', 0));
+    const failed = { plugin: 'Release guard', failed: true, canSend: true };
+    const enterEdit = jest.fn();
+    const show = () =>
+      render(
+        <EditContentParts
+          content={mine.content ?? []}
+          messageId={mine.messageId}
+          isSubmitting={false}
+          enterEdit={enterEdit}
+          siblingIdx={0}
+          setSiblingIdx={jest.fn()}
+          renderReadOnlyPart={() => null}
+        />,
+      );
+
+    beforeEach(() => {
+      mockThread = [mine];
+    });
+    afterEach(() => getDefaultStore().set(held, null));
+
+    it('says why it was not saved, and saves it without the failed check', async () => {
+      mockMutateAsync.mockRejectedValueOnce({
+        response: { data: { code: 'plugin_check_failed', plugin: 'Release guard', canSend: true } },
+      });
+      show();
+      fireEvent.change(screen.getAllByRole('textbox')[0], { target: { value: 'Changed' } });
+      fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
+      const again = await screen.findByRole('button', { name: 'Save anyway' });
+      expect(screen.queryByText('com_ui_save_message_error')).not.toBeInTheDocument();
+      expect(enterEdit).not.toHaveBeenCalled();
+      fireEvent.click(again);
+      await waitFor(() => expect(enterEdit).toHaveBeenCalledWith(true));
+      expect(mockMutateAsync).toHaveBeenLastCalledWith(
+        expect.objectContaining({ index: 0, text: 'Changed', sendUnchecked: true }),
+      );
+    });
+
+    it('comes back into the editor whole, and goes out without the failed check', () => {
+      const draft = { text: 'Changed\nSecond' };
+      getDefaultStore().set(held, {
+        refusal: failed,
+        retry: { kind: 'edit', messageId: mine.messageId, draft },
+      });
+      show();
+      expect(screen.getAllByRole('textbox')[0]).toHaveValue(draft.text);
+      fireEvent.click(screen.getByRole('button', { name: 'Send anyway' }));
+      expect(mockAsk).toHaveBeenCalledWith(
+        expect.objectContaining({ text: draft.text }),
+        expect.objectContaining({ editOf: mine.messageId, sendUnchecked: true }),
+      );
+    });
   });
 });

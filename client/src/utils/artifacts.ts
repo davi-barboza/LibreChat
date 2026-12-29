@@ -158,7 +158,7 @@ export function getArtifactDownloadFilename(
       '',
     );
     const heading = fromMarkdown(markdown, {
-      extensions: [gfm()],
+      extensions: [gfm({ singleTilde: false })],
       mdastExtensions: [gfmFromMarkdown()],
     }).children.find((node) => node.type === 'heading');
     if (heading?.type === 'heading') {
@@ -230,54 +230,72 @@ ${svg}
   };
 }
 
+/** The `react-ts` bundler adds Babel itself and resolves a floating range to the newest
+ * release, but the hosted packager serves only versions it has already built, and its
+ * on-demand fallback fails, so a fresh Babel release times out every preview until
+ * CodeSandbox builds it. Exact versions skip that resolution; bump them only to a version
+ * whose `prod-packager-packages.codesandbox.io/v2/packages/<name>/<version>.json` exists. */
+const babelDependencies = {
+  '@babel/core': '7.29.17',
+  '@babel/runtime': '7.29.17',
+};
+
+/** Every preview dependency is pinned to an exact version so an upstream npm release cannot
+ * introduce syntax unsupported by Sandpack's bundler (e.g. `@radix-ui/react-collection@1.2.5`)
+ * or a version not yet built on `prod-packager-packages.codesandbox.io`. Bump only to a version
+ * verified on the hosted packager and in the live preview. */
 const standardDependencies = {
-  three: '^0.167.1',
-  'lucide-react': '^0.394.0',
-  'react-router-dom': '^7.18.5',
-  'class-variance-authority': '^0.6.0',
-  clsx: '^1.2.1',
-  'date-fns': '^3.3.1',
-  'tailwind-merge': '^2.6.1',
-  'tailwindcss-animate': '^1.0.5',
+  ...babelDependencies,
+  three: '0.167.1',
+  'lucide-react': '0.394.0',
+  'react-router-dom': '7.18.8',
+  'class-variance-authority': '0.6.1',
+  clsx: '1.2.1',
+  'date-fns': '3.6.0',
+  'tailwind-merge': '2.6.2',
+  'tailwindcss-animate': '1.0.7',
   recharts: '2.12.7',
-  '@radix-ui/react-accordion': '^1.1.2',
-  '@radix-ui/react-alert-dialog': '^1.0.2',
-  '@radix-ui/react-aspect-ratio': '^1.1.0',
-  '@radix-ui/react-avatar': '^1.1.0',
-  '@radix-ui/react-checkbox': '^1.0.3',
-  '@radix-ui/react-collapsible': '^1.0.3',
-  '@radix-ui/react-dialog': '^1.0.2',
-  '@radix-ui/react-dropdown-menu': '^2.1.1',
-  '@radix-ui/react-hover-card': '^1.0.5',
-  '@radix-ui/react-label': '^2.0.0',
-  '@radix-ui/react-menubar': '^1.1.1',
-  '@radix-ui/react-navigation-menu': '^1.2.0',
-  '@radix-ui/react-popover': '^1.0.7',
-  '@radix-ui/react-progress': '^1.1.0',
-  '@radix-ui/react-radio-group': '^1.1.3',
-  '@radix-ui/react-select': '^2.0.0',
-  '@radix-ui/react-separator': '^1.0.3',
-  '@radix-ui/react-slider': '^1.1.1',
-  '@radix-ui/react-switch': '^1.0.3',
-  '@radix-ui/react-tabs': '^1.0.3',
-  '@radix-ui/react-toast': '^1.1.5',
-  '@radix-ui/react-slot': '^1.1.0',
-  '@radix-ui/react-toggle': '^1.1.0',
-  '@radix-ui/react-toggle-group': '^1.1.0',
-  '@radix-ui/react-tooltip': '^1.2.8',
-  'embla-carousel-react': '^8.2.0',
-  'react-day-picker': '^9.0.8',
-  'dat.gui': '^0.7.9',
-  vaul: '^0.9.1',
+  '@radix-ui/react-accordion': '1.3.6',
+  /* Pinned to 1.1.6 because `vaul@0.9.9` bundles `@radix-ui/react-slot@1.1.0` (no `createSlot`)
+   * and Sandpack aliases `@radix-ui/react-dialog` to it; `react-dialog >= 1.1.7` calls `createSlot`. */
+  '@radix-ui/react-alert-dialog': '1.1.6',
+  '@radix-ui/react-aspect-ratio': '1.2.4',
+  '@radix-ui/react-avatar': '1.3.5',
+  '@radix-ui/react-checkbox': '1.4.6',
+  '@radix-ui/react-collapsible': '1.2.6',
+  '@radix-ui/react-dialog': '1.1.6',
+  '@radix-ui/react-dropdown-menu': '2.3.1',
+  '@radix-ui/react-hover-card': '1.3.1',
+  '@radix-ui/react-label': '2.1.21',
+  '@radix-ui/react-menubar': '1.3.1',
+  '@radix-ui/react-navigation-menu': '1.4.6',
+  '@radix-ui/react-popover': '1.4.1',
+  '@radix-ui/react-progress': '1.2.5',
+  '@radix-ui/react-radio-group': '1.5.6',
+  '@radix-ui/react-select': '2.5.1',
+  '@radix-ui/react-separator': '1.2.4',
+  '@radix-ui/react-slider': '1.7.1',
+  '@radix-ui/react-switch': '1.4.6',
+  '@radix-ui/react-tabs': '1.2.6',
+  '@radix-ui/react-toast': '1.3.6',
+  '@radix-ui/react-slot': '1.5.4',
+  '@radix-ui/react-toggle': '1.2.5',
+  '@radix-ui/react-toggle-group': '1.2.6',
+  '@radix-ui/react-tooltip': '1.5.1',
+  'embla-carousel-react': '8.6.0',
+  'react-day-picker': '9.14.0',
+  'dat.gui': '0.7.9',
+  vaul: '0.9.9',
 };
 
 const mermaidDependencies = {
-  mermaid: '^11.4.1',
-  'react-zoom-pan-pinch': '^3.6.1',
-  'class-variance-authority': '^0.6.0',
-  clsx: '^1.2.1',
-  'tailwind-merge': '^2.6.1',
-  '@radix-ui/react-slot': '^1.1.0',
+  ...babelDependencies,
+  mermaid: '11.17.2',
+  'react-zoom-pan-pinch': '3.7.0',
+  'class-variance-authority': '0.6.1',
+  clsx: '1.2.1',
+  'tailwind-merge': '2.6.2',
+  '@radix-ui/react-slot': '1.5.4',
 };
 
 const dependenciesMap: Record<
@@ -324,8 +342,45 @@ export function getProps(type: string): Partial<SandpackProviderProps> {
  * `injectExternalResources` throws "Unable to determine file type". */
 const TAILWIND_CDN = 'https://cdn.tailwindcss.com/3.4.17#tailwind.js';
 
+/** The Play CDN appends its generated `<style>` (preflight included) to the end of
+ * `<head>`, so its element resets beat the page's own element rules on source order.
+ * Injected after the CDN in static previews, this moves that style in front of the
+ * first page stylesheet in `<head>`: utilities still win by specificity, while plain
+ * CSS renders as it does standalone. Pages that load the CDN themselves are left alone. */
+const TAILWIND_ORDER_SCRIPT = `(() => {
+  const head = document.head;
+  if (!head || typeof MutationObserver === 'undefined') return;
+  const isSheet = (node) =>
+    (node.tagName === 'STYLE' && node.type !== 'text/tailwindcss') ||
+    (node.tagName === 'LINK' && node.relList.contains('stylesheet'));
+  const isTailwind = (node) =>
+    node.tagName === 'STYLE' &&
+    node.attributes.length === 0 &&
+    node.textContent.includes('! tailwindcss v');
+  const isCdn = (script) => script.src.split('/')[2] === 'cdn.tailwindcss.com';
+  const order = () => {
+    if ([...document.scripts].filter(isCdn).length > 1) return;
+    let first = null;
+    for (const node of head.children) {
+      if (isTailwind(node)) {
+        if (first) head.insertBefore(node, first);
+        return;
+      }
+      if (!first && isSheet(node)) first = node;
+    }
+  };
+  new MutationObserver(order).observe(head, { childList: true });
+})();`;
+
+/** Same `.js` fragment hint as the CDN URL, so the static template injects a `<script>`. */
+export const TAILWIND_ORDER = `data:text/javascript,${encodeURIComponent(TAILWIND_ORDER_SCRIPT)}#tailwind-order.js`;
+
 export const sharedOptions: SandpackProviderProps['options'] = {
   externalResources: [TAILWIND_CDN],
+};
+
+const staticOptions: SandpackProviderProps['options'] = {
+  externalResources: [TAILWIND_CDN, TAILWIND_ORDER],
 };
 
 export type SandpackStartupConfig = Pick<
@@ -337,15 +392,16 @@ export function buildSandpackOptions(
   template: SandpackProviderProps['template'],
   startupConfig?: SandpackStartupConfig,
 ): SandpackProviderProps['options'] {
+  const options = template === 'static' ? staticOptions : sharedOptions;
   if (!startupConfig) {
-    return sharedOptions;
+    return options;
   }
 
   const bundlerURL =
     template === 'static' ? startupConfig.staticBundlerURL : startupConfig.bundlerURL;
   /** An empty env value (e.g. `${SANDPACK_BUNDLER_URL:-}` in Compose) means unset. */
   return {
-    ...sharedOptions,
+    ...options,
     bundlerURL: bundlerURL || undefined,
   };
 }
@@ -920,7 +976,9 @@ const EXTENSION_TO_TOOL_ARTIFACT_TYPE: Record<string, ToolArtifactType> = {
   docx: TOOL_ARTIFACT_TYPES.DOCX,
   csv: TOOL_ARTIFACT_TYPES.SPREADSHEET,
   xlsx: TOOL_ARTIFACT_TYPES.SPREADSHEET,
+  xlsm: TOOL_ARTIFACT_TYPES.SPREADSHEET,
   xls: TOOL_ARTIFACT_TYPES.SPREADSHEET,
+  xlsb: TOOL_ARTIFACT_TYPES.SPREADSHEET,
   ods: TOOL_ARTIFACT_TYPES.SPREADSHEET,
   pptx: TOOL_ARTIFACT_TYPES.PRESENTATION,
   potx: TOOL_ARTIFACT_TYPES.PRESENTATION,
@@ -1116,12 +1174,14 @@ export function detectArtifactTypeFromFile(
  * Stable per-file key used for both the artifactsState entry and the
  * `toolArtifactClaim` atom that dedups duplicate cards. Same call shape
  * everywhere so a panel card and a mermaid card for the same file share
- * the same claim. Falls through `file_id` → `filename` → `filepath` to
- * minimise collision risk for any caller that (rarely) lacks `file_id`.
+ * the same claim. Falls through `file_id` → `filepath` → `filename`:
+ * id-less attachments are download fallbacks with a unique per-session
+ * filepath, so keying them by display name would merge genuinely
+ * different files that happen to share a filename.
  */
 export const toolArtifactKey = (
   file: Partial<Pick<TFile, 'file_id' | 'filename' | 'filepath'>>,
-): string => `tool-artifact-${file.file_id ?? file.filename ?? file.filepath ?? 'unknown'}`;
+): string => `tool-artifact-${file.file_id ?? file.filepath ?? file.filename ?? 'unknown'}`;
 
 /**
  * Stable epoch fallback (instead of `Date.now()`) when neither timestamp

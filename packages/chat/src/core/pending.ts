@@ -1,9 +1,10 @@
-import { ContentTypes } from 'librechat-data-provider';
-import type { Agents, TMessage, TMessageContentParts } from 'librechat-data-provider';
+import { ContentTypes, getPendingToolInput, getPendingToolApproval } from 'librechat-data-provider';
+import type { Agents, TMessage, ToolInputAnswer, StoredContentPart } from 'librechat-data-provider';
 import type { AskUserQuestionPart } from './ask';
 import { ASK_USER_QUESTION, isAskUserQuestionPart } from './ask';
+import { isOAuthToolCallContent } from './steps/content';
 
-const getToolCallId = (part: TMessageContentParts | undefined): string =>
+const getToolCallId = (part: StoredContentPart | undefined): string =>
   part?.type === ContentTypes.TOOL_CALL
     ? ((part[ContentTypes.TOOL_CALL] as Agents.ToolCall | undefined)?.id ?? '')
     : '';
@@ -11,8 +12,71 @@ const getToolCallId = (part: TMessageContentParts | undefined): string =>
 /** A tool-call value that may carry approval state and/or nested subagent content. */
 type ToolCallWithApproval = Agents.ToolCall & {
   approval?: unknown;
-  subagent_content?: TMessageContentParts[];
+  subagent_content?: StoredContentPart[];
 };
+
+/** What a call waits on: the reader's decision about it, or their answer to its tool. */
+export const getCallPause = (
+  toolCall: Pick<Agents.ToolCall, 'approval' | 'inputs' | 'output'> | undefined,
+): { actionId: string } | undefined =>
+  getPendingToolApproval(toolCall) ?? getPendingToolInput(toolCall);
+
+/** Changes tool calls of a message. Returns the input when `change` left every call as it was. */
+function mapToolCalls(
+  message: TMessage,
+  change: (toolCall: Agents.ToolCall) => Agents.ToolCall,
+): TMessage {
+  let changed = false;
+  const content = message.content?.map((part) => {
+    const toolCall =
+      part?.type === ContentTypes.TOOL_CALL
+        ? (part[ContentTypes.TOOL_CALL] as Agents.ToolCall | undefined)
+        : undefined;
+    const next = toolCall && change(toolCall);
+    if (next === toolCall) return part;
+    changed = true;
+    return { ...part, [ContentTypes.TOOL_CALL]: next } as StoredContentPart;
+  });
+  return changed ? { ...message, content } : message;
+}
+
+/** Puts the open question of each waiting call on it, after the ones it had answered before. */
+function applyToolInput(
+  message: TMessage,
+  actionId: string,
+  { requests }: Agents.ToolInputInterruptPayload,
+): TMessage {
+  const forms = new Map(requests.map((item) => [item.tool_call_id, item.request]));
+  return mapToolCalls(message, (toolCall) => {
+    const form = forms.get(toolCall.id ?? '');
+    const inputs = toolCall.inputs ?? [];
+    if (!form || toolCall.output || inputs.some((input) => input.actionId === actionId)) {
+      return toolCall;
+    }
+    return { ...toolCall, inputs: [...inputs, { actionId, form }] };
+  });
+}
+
+/** Writes the accepted answers onto the calls that asked. */
+export const markToolInputs = (
+  messages: TMessage[],
+  actionId: string,
+  answers: Readonly<Record<string, ToolInputAnswer>>,
+): TMessage[] =>
+  messages.map((message) =>
+    mapToolCalls(message, (toolCall) => {
+      const answer = answers[toolCall.id ?? ''];
+      if (!answer || !toolCall.inputs?.some((input) => input.actionId === actionId)) {
+        return toolCall;
+      }
+      return {
+        ...toolCall,
+        inputs: toolCall.inputs.map((input) =>
+          input.actionId === actionId ? { ...input, answer } : input,
+        ),
+      };
+    }),
+  );
 
 /**
  * Tags one tool-call part with the pending action's approval when it matches an
@@ -23,11 +87,11 @@ type ToolCallWithApproval = Agents.ToolCall & {
  * and the user gets no controls. Returns a NEW part only when something changed.
  */
 function tagApprovalOnPart(
-  part: TMessageContentParts,
+  part: StoredContentPart,
   actionId: string,
   requestByToolCallId: Map<string, Agents.ToolApprovalRequest>,
   reviewByToolCallId: Map<string, Agents.ToolReviewConfig>,
-): { part: TMessageContentParts; changed: boolean } {
+): { part: StoredContentPart; changed: boolean } {
   if (part?.type !== ContentTypes.TOOL_CALL) {
     return { part, changed: false };
   }
@@ -83,7 +147,7 @@ function tagApprovalOnPart(
     return { part, changed: false };
   }
   return {
-    part: { ...part, [ContentTypes.TOOL_CALL]: nextToolCall } as TMessageContentParts,
+    part: { ...part, [ContentTypes.TOOL_CALL]: nextToolCall } as StoredContentPart,
     changed: true,
   };
 }
@@ -140,7 +204,7 @@ function applyAskUserQuestion(
   payload: Agents.AskUserQuestionInterruptPayload,
 ): TMessage {
   const content = Array.isArray(message.content) ? message.content : [];
-  const askPart = {
+  const askPart: AskUserQuestionPart = {
     type: ASK_USER_QUESTION,
     [ASK_USER_QUESTION]: {
       actionId,
@@ -148,19 +212,21 @@ function applyAskUserQuestion(
       ...(payload.questions != null && { questions: payload.questions }),
       ...(payload.tool_call_id != null && { tool_call_id: payload.tool_call_id }),
     },
-  } as unknown as TMessageContentParts;
+  };
 
   const existingIdx = content.findIndex(
-    (part) =>
-      isAskUserQuestionPart(part) &&
-      (part as unknown as AskUserQuestionPart)[ASK_USER_QUESTION].actionId === actionId,
+    (part) => isAskUserQuestionPart(part) && part[ASK_USER_QUESTION].actionId === actionId,
   );
   if (existingIdx >= 0) {
     const nextContent = [...content];
     nextContent[existingIdx] = askPart;
     return { ...message, content: nextContent };
   }
-  return { ...message, content: [...content, askPart] };
+  // The pause occupies the next model slot; OAuth prompts stay outside that index space.
+  const oauthIndex = content.findIndex(isOAuthToolCallContent);
+  const nextContent = [...content];
+  nextContent.splice(oauthIndex < 0 ? nextContent.length : oauthIndex, 0, askPart);
+  return { ...message, content: nextContent };
 }
 
 /**
@@ -179,14 +245,16 @@ export function applyPendingAction(
   if (payload.type === 'ask_user_question') {
     return applyAskUserQuestion(message, actionId, payload);
   }
+  if (payload.type === 'tool_input') {
+    return applyToolInput(message, actionId, payload);
+  }
   return message;
 }
 
 /**
- * Counts the tool-call content parts already tagged with this action's approval,
- * i.e. how many of a tool-approval pending action's `action_requests` have rendered
- * and been mapped. A multi-tool pause can render its sibling cards across several
- * frames, so the SSE retry compares this against `action_requests.length` to know
+ * Counts the tool-call content parts already tagged with this action's approval or
+ * question, i.e. how many of the calls it names have rendered and been mapped. A multi-tool pause can render its sibling cards across several
+ * frames, so the SSE retry compares this against the number of calls to know
  * whether EVERY paused call is tagged yet.
  */
 export function countTaggedApprovalParts(message: TMessage, actionId: string): number {
@@ -194,14 +262,17 @@ export function countTaggedApprovalParts(message: TMessage, actionId: string): n
   if (!Array.isArray(content)) {
     return 0;
   }
-  const countIn = (parts: TMessageContentParts[]): number => {
+  const countIn = (parts: StoredContentPart[]): number => {
     let count = 0;
     for (const part of parts) {
       if (part?.type !== ContentTypes.TOOL_CALL) {
         continue;
       }
       const toolCall = part[ContentTypes.TOOL_CALL] as ToolCallWithApproval | undefined;
-      if ((toolCall?.approval as { actionId?: string } | undefined)?.actionId === actionId) {
+      if (
+        (toolCall?.approval as { actionId?: string } | undefined)?.actionId === actionId ||
+        toolCall?.inputs?.some((input) => input.actionId === actionId)
+      ) {
         count += 1;
       }
       // Nested subagent tool calls count too, so the retry loop's "all tagged" check
@@ -253,12 +324,12 @@ export function findPendingActionMessageIndex(
 }
 
 /**
- * True when the part carries an unresolved tool approval, directly or nested
- * in subagent content. Collapsed disclosure bodies retain instead of
+ * True when the part carries an unresolved tool approval or an open question of its
+ * tool, directly or nested in subagent content. Collapsed disclosure bodies retain instead of
  * unmounting while this holds, because `ToolApproval` owns unsent local
  * edit/respond/reason state that an unmount would discard.
  */
-export function hasPendingApprovalInPart(part: TMessageContentParts): boolean {
+export function hasPendingApprovalInPart(part: StoredContentPart): boolean {
   if (part.type !== ContentTypes.TOOL_CALL) {
     return false;
   }
@@ -266,7 +337,7 @@ export function hasPendingApprovalInPart(part: TMessageContentParts): boolean {
   if (!toolCall) {
     return false;
   }
-  if (toolCall.approval != null && (toolCall.output?.length ?? 0) === 0) {
+  if (getCallPause(toolCall) != null) {
     return true;
   }
   return (
@@ -274,3 +345,206 @@ export function hasPendingApprovalInPart(part: TMessageContentParts): boolean {
     toolCall.subagent_content.some(hasPendingApprovalInPart)
   );
 }
+
+/** The request a reply is drawn waiting on: its question, or a tool call's approval at any depth. */
+export function findPauseActionId(content: StoredContentPart[] | undefined): string | null {
+  for (let i = (content?.length ?? 0) - 1; i >= 0; i--) {
+    const part = content?.[i];
+    if (isAskUserQuestionPart(part)) {
+      return part[ASK_USER_QUESTION].actionId;
+    }
+    if (part?.type !== ContentTypes.TOOL_CALL) {
+      continue;
+    }
+    const toolCall = part[ContentTypes.TOOL_CALL] as ToolCallWithApproval | undefined;
+    const actionId =
+      getCallPause(toolCall)?.actionId ?? findPauseActionId(toolCall?.subagent_content);
+    if (actionId) {
+      return actionId;
+    }
+  }
+  return null;
+}
+
+/** A tool call without the approval or question still waiting on it, at any subagent depth. */
+function closeApprovalOnPart(part: StoredContentPart): StoredContentPart {
+  if (part?.type !== ContentTypes.TOOL_CALL) {
+    return part;
+  }
+  const toolCall = part[ContentTypes.TOOL_CALL] as ToolCallWithApproval | undefined;
+  if (!toolCall) {
+    return part;
+  }
+
+  let next = toolCall;
+  const nested = toolCall.subagent_content;
+  if (Array.isArray(nested)) {
+    const closed = nested.map(closeApprovalOnPart);
+    if (closed.some((item, index) => item !== nested[index])) {
+      next = { ...next, subagent_content: closed };
+    }
+  }
+  if (getPendingToolApproval(toolCall) != null) {
+    const { approval: _approval, ...call } = next;
+    next = call;
+  }
+  if (getPendingToolInput(toolCall) != null) {
+    next = { ...next, inputs: next.inputs?.slice(0, -1) };
+  }
+  return next === toolCall
+    ? part
+    : ({ ...part, [ContentTypes.TOOL_CALL]: next } as StoredContentPart);
+}
+
+/**
+ * Takes back what {@link applyPendingAction} added, for a run that ended before the pause was
+ * answered: the question cards and the approval controls, which could only be refused from then
+ * on. What is left is the record a reload shows. Returns the input when nothing was waiting.
+ */
+export function closePendingPause(messages: TMessage[]): TMessage[] {
+  let changed = false;
+  const next = messages.map((message) => {
+    const content = message.content;
+    if (!Array.isArray(content)) {
+      return message;
+    }
+    const closed = content.filter((part) => !isAskUserQuestionPart(part)).map(closeApprovalOnPart);
+    const same =
+      closed.length === content.length && closed.every((part, index) => part === content[index]);
+    if (same) {
+      return message;
+    }
+    changed = true;
+    return { ...message, content: closed };
+  });
+  return changed ? next : messages;
+}
+
+/**
+ * True while a standard tool call waits on a sign-in. A step the run already
+ * closed can never be waiting, whatever its progress says: `ToolCall` hides
+ * the sign-in button on a terminal status, so counting it as pending would
+ * show a trust warning with no authentication action behind it.
+ */
+export function hasPendingAuthInPart(part: StoredContentPart): boolean {
+  if (part.type !== ContentTypes.TOOL_CALL) {
+    return false;
+  }
+  const toolCall = part[ContentTypes.TOOL_CALL];
+  if (!toolCall || !('args' in toolCall) || toolCall.runStepStatus != null) {
+    return false;
+  }
+  const standardToolCall = toolCall as Agents.ToolCall & { progress?: number };
+  return (
+    typeof standardToolCall.auth === 'string' &&
+    standardToolCall.auth.length > 0 &&
+    (standardToolCall.progress ?? 0.1) < 1
+  );
+}
+
+/** A tool call that may hold a subagent's own tool calls, where a paused tool can live. */
+type NestedToolCall = Agents.ToolCall & { subagent_content?: StoredContentPart[] };
+
+/**
+ * Writes the submitted decisions onto matching calls of `actionId`, descending into
+ * subagent calls the way the pause was tagged. Returns the new parts, or nothing when none matched.
+ */
+const markApprovalIn = (
+  parts: StoredContentPart[],
+  actionId: string,
+  decisions: ReadonlyMap<string, Agents.ToolApprovalResolution>,
+): StoredContentPart[] | undefined => {
+  let next: StoredContentPart[] | undefined;
+  parts.forEach((part, index) => {
+    if (part?.type !== ContentTypes.TOOL_CALL) {
+      return;
+    }
+    const toolCall = part.tool_call as NestedToolCall | undefined;
+    if (!toolCall) {
+      return;
+    }
+    let marked = toolCall;
+    const nested = Array.isArray(toolCall.subagent_content)
+      ? markApprovalIn(toolCall.subagent_content, actionId, decisions)
+      : undefined;
+    if (nested) {
+      marked = { ...marked, subagent_content: nested };
+    }
+    const decision = decisions.get(toolCall.id ?? '');
+    if (decision && 'approval' in toolCall && toolCall.approval?.actionId === actionId) {
+      const approval = {
+        ...toolCall.approval,
+        decision: decision.decision,
+        reason: decision.decision === 'reject' ? decision.reason : undefined,
+      };
+      if (approval.reason === undefined) {
+        /** A changed decision shows only its own reason. */
+        delete approval.reason;
+      }
+      marked = { ...marked, approval };
+    }
+    if (marked === toolCall) {
+      return;
+    }
+    next ??= [...parts];
+    next[index] = { ...part, tool_call: marked } as StoredContentPart;
+  });
+  return next;
+};
+
+const collectApprovals = (
+  parts: StoredContentPart[],
+  found: Map<string, Map<string, Agents.ToolApprovalResolution>>,
+): void => {
+  for (const part of parts) {
+    if (part?.type !== ContentTypes.TOOL_CALL) {
+      continue;
+    }
+    const call = part.tool_call as NestedToolCall | undefined;
+    if (Array.isArray(call?.subagent_content)) {
+      collectApprovals(call.subagent_content, found);
+    }
+    if (!call?.id || !call.approval?.decision) {
+      continue;
+    }
+    const { actionId, decision, reason } = call.approval;
+    const decisions = found.get(actionId) ?? new Map<string, Agents.ToolApprovalResolution>();
+    decisions.set(call.id, { tool_call_id: call.id, decision, reason });
+    found.set(actionId, decisions);
+  }
+};
+
+/** Copies the decisions in `decided` onto the same calls of `parts`, or nothing without any. */
+export const takeApprovals = (
+  parts: StoredContentPart[],
+  decided: StoredContentPart[],
+): StoredContentPart[] | undefined => {
+  const found = new Map<string, Map<string, Agents.ToolApprovalResolution>>();
+  collectApprovals(decided, found);
+  let next: StoredContentPart[] | undefined;
+  for (const [actionId, decisions] of found) {
+    next = markApprovalIn(next ?? parts, actionId, decisions) ?? next;
+  }
+  return next;
+};
+
+/** Writes the batch onto calls tagged for this action. */
+export const markApproval = (
+  messages: TMessage[],
+  actionId: string,
+  resolutions: readonly Agents.ToolApprovalResolution[],
+): TMessage[] | undefined => {
+  const decisions = new Map(resolutions.map((item) => [item.tool_call_id, item]));
+  let changed = false;
+  const next = messages.map((message) => {
+    const content = message.content
+      ? markApprovalIn(message.content, actionId, decisions)
+      : undefined;
+    if (!content) {
+      return message;
+    }
+    changed = true;
+    return { ...message, content };
+  });
+  return changed ? next : undefined;
+};

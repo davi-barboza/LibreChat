@@ -4,8 +4,10 @@ import type {
   TPendingSteer,
   TSteerAppliedEvent,
   TMessageContentParts,
+  StoredContentPart,
 } from 'librechat-data-provider';
 import type { PendingSteer, QueuedMessage, QueuedMessageOrigin } from './types';
+import type { PluginRefusal } from '../errors/plugin';
 
 type SteerPart = Extract<TMessageContentParts, { type: ContentTypes.STEER }>;
 
@@ -18,7 +20,7 @@ export function isLegacyDeliveryUncertain(
 }
 
 /** Returns the steer content part when `part` is one, else undefined. */
-export function getSteerPart(part: TMessageContentParts | undefined): SteerPart | undefined {
+export function getSteerPart(part: StoredContentPart | undefined): SteerPart | undefined {
   return part?.type === ContentTypes.STEER ? (part as SteerPart) : undefined;
 }
 
@@ -411,4 +413,21 @@ export function findSteerMessageIndex(
   fallbackMessageIds: readonly (string | null | undefined)[] = [],
 ): number {
   return findResponseMessageIndex(messages, event.responseMessageId, fallbackMessageIds);
+}
+
+/** A queued message a plugin did not let in: local again, and waiting for its writer. */
+export function refuseQueued(item: QueuedMessage, refusal: PluginRefusal): QueuedMessage {
+  const {
+    server: _server,
+    parentMessageId: _parentMessageId,
+    sendUnchecked: _sendUnchecked,
+    ...local
+  } = item;
+  return { ...local, refusal, needsExplicitSend: true };
+}
+
+/** The same message on its way again, without what held it. */
+export function releaseRefused(item: QueuedMessage, sendUnchecked = false): QueuedMessage {
+  const { refusal: _refusal, needsExplicitSend: _needsExplicitSend, ...rest } = item;
+  return { ...rest, ...(sendUnchecked && { sendUnchecked }) };
 }

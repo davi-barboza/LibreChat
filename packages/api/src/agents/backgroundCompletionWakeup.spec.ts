@@ -116,6 +116,56 @@ describe('background tool completion wakeups', () => {
     jest.useRealTimers();
   });
 
+  it('leaves the result unclaimed when the target would create a persisted fork', async () => {
+    const { methods } = resolverMethods();
+    const branch = await methods.getMessages();
+    methods.getMessages.mockResolvedValueOnce([
+      ...branch,
+      {
+        messageId: 'user-only',
+        parentMessageId: 'response-1',
+        isCreatedByUser: true,
+        createdAt: new Date(NOW),
+      },
+    ]);
+    const resolve = createBackgroundToolCompletionWakeupResolver({
+      methods: methods as never,
+      getGenerationJob: async () => null,
+      getGenerationEpoch: async () => 123,
+    });
+    await expect(resolve(await envelope(), { idempotencyKey: 'delivery-1' })).resolves.toEqual({
+      status: 'settled',
+    });
+    expect(methods.claimBackgroundToolResults).not.toHaveBeenCalled();
+  });
+
+  it('waits for a turn that began after the parent was read as idle', async () => {
+    const { methods } = resolverMethods();
+    const branch = await methods.getMessages();
+    let epoch = 123;
+    methods.getMessages.mockImplementationOnce(async () => {
+      epoch = 124;
+      return [
+        ...branch,
+        {
+          messageId: 'user-only',
+          parentMessageId: 'response-2',
+          isCreatedByUser: true,
+          createdAt: new Date(NOW),
+        },
+      ];
+    });
+    const resolve = createBackgroundToolCompletionWakeupResolver({
+      methods: methods as never,
+      getGenerationJob: async () => null,
+      getGenerationEpoch: async () => epoch,
+    });
+    await expect(resolve(await envelope(), { idempotencyKey: 'delivery-1' })).rejects.toMatchObject(
+      { code: 'PARENT_NOT_READY', deferWithoutAttempt: true },
+    );
+    expect(methods.claimBackgroundToolResults).not.toHaveBeenCalled();
+  });
+
   it('admits v3 receipts only when the deployment rollout gate is enabled', async () => {
     const enqueue = jest.fn<
       ReturnType<EnqueueBackgroundToolCompletion>,
@@ -558,8 +608,11 @@ describe('background tool completion wakeups', () => {
       getGenerationJob: async () => null,
     });
     const delivery = await envelope();
+    const before = Date.now();
     const first = await resolve(delivery, { idempotencyKey: 'delivery-1' });
     expect(first?.status === 'ready' && first.codeApprovalMode).toBe('fullAccess');
+    const readAt = first?.status === 'ready' ? first.codeApprovalModeSentAt : undefined;
+    expect(readAt).toBeGreaterThanOrEqual(before);
 
     methods.getConvo.mockResolvedValue({ tenantId: 'tenant-1', codeApprovalMode: 'ask' });
     const retry = await resolve(delivery, { idempotencyKey: 'delivery-1' });
@@ -801,6 +854,7 @@ describe('background tool completion wakeups', () => {
     const resolve = createBackgroundToolCompletionWakeupResolver({
       methods: methods as never,
       getGenerationJob: async () => ({ status: 'running' }),
+      getSettleMs: () => 10_000,
     });
 
     await expect(resolve(await envelope(), { idempotencyKey: 'delivery-1' })).rejects.toMatchObject(
@@ -1071,29 +1125,28 @@ describe('pending background completions', () => {
   });
 });
 
-it('fences an ordinary background wakeup queued before schedule enrollment', async () => {
+it('refuses a background wakeup once its schedule is gone, before claiming its results', async () => {
   const { methods } = resolverMethods();
-  const lookup = jest.fn(async () => ({
-    identity: {
-      scheduleId: 'schedule',
-      ownerId: 'user-1',
-      tenantId: 'tenant-1',
-      agentId: 'agent_parent_1',
-      invocationMode: 'delegated' as const,
-    },
-    enrolled: true,
-  }));
+  const identity = {
+    scheduleId: 'schedule',
+    ownerId: 'user-1',
+    tenantId: 'tenant-1',
+    agentId: 'agent_parent_1',
+    invocationMode: 'delegated' as const,
+  };
+  // Deleted, erased, or moved to another agent: there is nothing left for the turn to act for.
+  const lookup = jest.fn(async () => null);
   const prepare = createBackgroundToolCompletionWakeupResolver({
     methods: methods as never,
     getGenerationJob: async () => null,
     getScheduleMCPCompletionState: lookup,
   });
   await expect(
-    prepare(await envelope({ scheduleMCPIdentity: (await lookup()).identity }), {
+    prepare(await envelope({ scheduleMCPIdentity: identity }), {
       idempotencyKey: 'wakeup',
     } as never),
   ).rejects.toMatchObject({ failure: { reason: 'binding_mismatch' } });
-  expect(lookup).toHaveBeenCalledWith((await lookup()).identity);
+  expect(lookup).toHaveBeenCalledWith(identity);
   expect(methods.claimBackgroundToolResults).not.toHaveBeenCalled();
 });
 
@@ -1143,20 +1196,43 @@ describe('capability-gated receipt batch resolution', () => {
         getGenerationJob: async () => null,
         getScheduleMCPCompletionState: async () => ({ identity, enrolled }),
       });
-      const pending = prepare(await envelope({ scheduleMCPIdentity: identity }), {
-        idempotencyKey: 'batch',
-        requiredWorkerCapability: AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_BATCH_V3,
-      });
-      if (enrolled) {
-        await expect(pending).rejects.toMatchObject({ failure: { reason: 'binding_mismatch' } });
-        expect(methods.claimAgentBackgroundToolResultBatch).not.toHaveBeenCalled();
-      } else
-        await expect(pending).resolves.toMatchObject({
-          status: 'ready',
-          scheduleMCPIdentity: identity,
-        });
+      // With a grant or without one, the batch is delivered to a turn that acts for the
+      // schedule, under whatever its owner allows when that turn starts.
+      await expect(
+        prepare(await envelope({ scheduleMCPIdentity: identity }), {
+          idempotencyKey: 'batch',
+          requiredWorkerCapability: AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_BATCH_V3,
+        }),
+      ).resolves.toMatchObject({ status: 'ready', scheduleMCPIdentity: identity });
     },
   );
+
+  it('refuses a batch whose schedule is gone, before claiming it', async () => {
+    const methods = batchMethods();
+    const prepare = createBackgroundToolCompletionWakeupResolver({
+      methods: methods as never,
+      getGenerationJob: async () => null,
+      getScheduleMCPCompletionState: async () => null,
+    });
+    await expect(
+      prepare(
+        await envelope({
+          scheduleMCPIdentity: {
+            scheduleId: 'schedule',
+            ownerId: 'user-1',
+            tenantId: 'tenant-1',
+            agentId: 'agent_parent_1',
+            invocationMode: 'delegated' as const,
+          },
+        }),
+        {
+          idempotencyKey: 'batch',
+          requiredWorkerCapability: AGENT_TRIGGER_WORKER_CAPABILITY_BACKGROUND_COMPLETION_BATCH_V3,
+        },
+      ),
+    ).rejects.toMatchObject({ failure: { reason: 'binding_mismatch' } });
+    expect(methods.claimAgentBackgroundToolResultBatch).not.toHaveBeenCalled();
+  });
 
   it('does not probe batch storage for rollout-default v2 deliveries', async () => {
     const methods = batchMethods();
@@ -1353,3 +1429,31 @@ it.each([
     expect(lookup).not.toHaveBeenCalled();
   },
 );
+
+describe('the trigger a background task kept of the run that started it', () => {
+  const trigger = {
+    subject: { kind: 'key' as const, id: 'key-1' },
+    origin: {
+      agentId: 'agent_root',
+      delivery: {
+        key: 'trigger_abc',
+        event: { id: 'event-1', type: 'review.submitted', occurredAt: 1_000 },
+      },
+    },
+  };
+  it('is stored in the wake-up the task registers, and left out where the task kept none', async () => {
+    expect((await envelope({ trigger })).event.payload).toEqual({
+      scheduleMCPIdentity: null,
+      trigger,
+      taskId: 'task-1',
+      toolCallId: 'call-1',
+      toolName: 'slow_tool',
+    });
+    expect((await envelope()).event.payload).toEqual({
+      scheduleMCPIdentity: null,
+      taskId: 'task-1',
+      toolCallId: 'call-1',
+      toolName: 'slow_tool',
+    });
+  });
+});

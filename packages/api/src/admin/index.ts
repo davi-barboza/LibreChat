@@ -4,11 +4,17 @@ export { createAdminConfigCatalogHandlers, BUILT_IN_ENDPOINT_ENV } from './catal
 export { createAdminLangfuseHandlers } from './langfuse';
 export { createAdminGrantsHandlers } from './grants';
 export { createAdminGroupsHandlers } from './groups';
-export { createAdminRolesHandlers, createRolePermissionsUpdateHandler } from './roles';
+export {
+  createAdminRolesHandlers,
+  createRolePermissionsUpdateHandler,
+  toRoleResponse,
+} from './roles';
 export { createAdminSkillsSyncAccess, createAdminSkillsSyncHandlers } from './skills';
 export { createAdminUsersHandlers } from './users';
 export { createAdminAuditLogHandlers } from './auditLog';
 export { createAdminCodeEnvironmentHandlers } from './code';
+export { createAdminDeadLetterHandlers } from './dead';
+export { createAdminConnectionHandlers } from './connections';
 export { buildAuditContext } from './context';
 export { cascadeStep, runCascade } from './cascade';
 export {
@@ -34,4 +40,6 @@ export type { AdminUsersDeps } from './users';
 export type { AdminAuditLogDeps } from './auditLog';
 export type { CascadeStep, CascadeOutcome } from './cascade';
 export type { AdminCodeEnvironmentDeps } from './code';
+export type { AdminDeadLetterDeps } from './dead';
+export type { AdminConnectionDeps } from './connections';
 export type { AdminAuditEmitter, AdminAuditEvent, RecordAuditEntry } from './audit';

@@ -1,15 +1,18 @@
 import { useCallback, useMemo, memo } from 'react';
-import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
 import type { NamedExoticComponent } from 'react';
 import type { TMessageProps, TMessageChatContext } from '../../react/messages/types';
 import type { MessageIconData } from '../../react/messages/host';
+import PromptCacheResetNotice, { hasPromptCacheReset } from '../parts/PromptCacheResetNotice';
+import ContentFilterNotice, { isContentFilteredMessage } from '../parts/ContentFilterNotice';
+import RefusedServersNotice, { getRefusedServers } from '../parts/RefusedServersNotice';
 import { areMessageFieldsEqual, isSameTailRelation } from '../../react/messages/equal';
+import { shouldShowUnfinishedNotice } from '../../core/parts/unfinished';
 import useContentMetadata from '../../react/messages/useContentMetadata';
-import ToolCallLimitNotice from '../parts/ToolCallLimitNotice';
 import ResumeAuthorHeader from '../parts/ResumeAuthorHeader';
 import { useMessagesHost } from '../../react/messages/host';
 import useMessageActions from './useMessageActions';
+import { UnfinishedMessage } from './MessageBody';
 import useAttachments from './useAttachments';
 import HoverButtons from './HoverButtons';
 import ContentRow from './ContentRow';
@@ -28,6 +31,8 @@ type ContentRenderProps = {
    * when the value actually matters.
    */
   isSubmitting?: boolean;
+  /** Effective isResuming: true for the tail while reload/navigation resume check is pending. */
+  isResuming?: boolean;
   /** Stable context object from wrapper, avoids ChatContext subscription inside memo */
   chatContext: TMessageChatContext;
   /** The thread's tail; the comparator re-renders only when this row's relation to it changes */
@@ -44,6 +49,9 @@ type ContentRenderProps = {
  */
 function areContentRenderPropsEqual(prev: ContentRenderProps, next: ContentRenderProps): boolean {
   if (prev.isSubmitting !== next.isSubmitting) {
+    return false;
+  }
+  if (prev.isResuming !== next.isResuming) {
     return false;
   }
   if (prev.chatContext !== next.chatContext) {
@@ -76,6 +84,7 @@ const ContentRender: NamedExoticComponent<ContentRenderProps> = memo(function Co
   currentEditId,
   setCurrentEditId,
   isSubmitting = false,
+  isResuming = false,
   chatContext,
   latestMessageId,
   latestMessageDepth,
@@ -88,7 +97,6 @@ const ContentRender: NamedExoticComponent<ContentRenderProps> = memo(function Co
     edit,
     index,
     agent,
-    assistant,
     enterEdit,
     conversation,
     messageLabel,
@@ -108,6 +116,7 @@ const ContentRender: NamedExoticComponent<ContentRenderProps> = memo(function Co
   const host = useMessagesHost();
   const maximizeChatSpace = host.useMaximizeChatSpace();
   const hideSelectedAuthor = host.useHideSelectedAuthor();
+  const selectedSender = host.useSelectedSender(conversation ?? null);
 
   const handleRegenerateMessage = useCallback(() => regenerateMessage(), [regenerateMessage]);
   const getLatestMessageId = useCallback(() => chatContext.latestMessageId, [chatContext]);
@@ -150,9 +159,9 @@ const ContentRender: NamedExoticComponent<ContentRenderProps> = memo(function Co
       label={messageLabel ?? ''}
       iconData={iconData}
       agent={agent}
-      assistant={assistant}
       hasConfiguredSender={hasConfiguredSender}
       hideSelectedAuthor={hideSelectedAuthor}
+      selectedSender={selectedSender}
       isLast={isLast}
       isLatestMessage={isLatestMessage}
       isSubmitting={isSubmitting}
@@ -189,17 +198,28 @@ const ContentRender: NamedExoticComponent<ContentRenderProps> = memo(function Co
           ? host.renderPrivateText({ message: msg })
           : undefined
       }
-      notice={
-        /** A turn that ran out of agent steps is incomplete, not broken. Rendered
-         *  here rather than inside `ContentParts` because it is a message-level
-         *  outcome, and `ContentParts` also serves surfaces (subagent panels,
-         *  search) that have no message row behind them. */
-        msg.unfinished === true &&
-        !isSubmitting &&
-        msg.finish_reason === Constants.TOOL_CALL_LIMIT_FINISH_REASON ? (
-          <ToolCallLimitNotice message={msg} />
-        ) : undefined
-      }
+      notice={(() => {
+        const showReset = !msg.isCreatedByUser && hasPromptCacheReset(msg);
+        const showRefused = !msg.isCreatedByUser && getRefusedServers(msg).length > 0;
+        const pending = isSubmitting || isResuming;
+        /** Message-level outcomes render here rather than inside `ContentParts`, which
+         *  also serves surfaces (subagent panels, search) that have no message row behind them. */
+        const showUnfinished =
+          msg.content != null && !edit && !pending && shouldShowUnfinishedNotice(msg);
+        const showFiltered =
+          msg.content != null && !pending && !showUnfinished && isContentFilteredMessage(msg);
+        if (!showReset && !showRefused && !showUnfinished && !showFiltered) {
+          return undefined;
+        }
+        return (
+          <>
+            {showReset && <PromptCacheResetNotice message={msg} />}
+            {showRefused && <RefusedServersNotice message={msg} />}
+            {showUnfinished && <UnfinishedMessage message={msg} />}
+            {showFiltered && <ContentFilterNotice message={msg} />}
+          </>
+        );
+      })()}
     />
   );
 }, areContentRenderPropsEqual);

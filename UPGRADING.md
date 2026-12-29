@@ -1,5 +1,125 @@
 # Upgrading LibreChat
 
+## Upgrading from v0.8.9
+
+Back up the database and stop every v0.8.9 server and worker before starting
+the new version. Running both versions side by side is not supported.
+
+MongoDB 4.4 or newer is required.
+
+`useNewUrlParser` and `useUnifiedTopology` no longer have any effect. LibreChat
+ignores them with a warning. Remove them from `MONGO_URI`.
+
+Optional, for the Popular sort in the agent marketplace: if the start log
+mentions `AgentFavoriteCountMigration`, run
+`npm run migrate:agent-favorite-counts:dry-run`, then
+`npm run migrate:agent-favorite-counts`. Until then LibreChat counts favorites
+on each page. The warning does not stop the start.
+
+Before going back to v0.8.9, turn off or delete unfinished one-time schedules
+and repeating schedules with an end date. When calculating the next run,
+v0.8.9 treats a one-time schedule as a yearly one and ignores end dates.
+
+If you go back to v0.8.9 and later upgrade again, check the permissions of
+the built-in `USER` and `ADMIN` roles. Permissions that are new in v0.9.0,
+such as Projects, return to their defaults.
+
+## Deleting files from File Search and the Code Interpreter
+
+A file in File Search or the Code Interpreter has a second copy in the vector
+store or the code service. LibreChat deletes such a file only after an
+administrator has said that it is safe to. Until then, deleting the file or
+removing it from an agent fails, it stays in Trash, and the account that owns it
+cannot be deleted. Other files are not affected.
+
+```yaml
+fileConfig:
+  retainedFileCleanup: true
+  vectorOwnershipTrackingStart: '2026-12-01T00:00:00Z' # example: use your own time, never one in the future
+```
+
+- `retainedFileCleanup` covers both kinds of file. Set it once every running
+  server, and every version you might roll back to, is v0.8.9 or newer. Older
+  versions do not understand the records that a partly finished deletion leaves.
+- `vectorOwnershipTrackingStart` is also needed for File Search files. It is the
+  UTC time from which only v0.8.9 or newer servers have written files, so that
+  each upload since then recorded who owns the file in the vector store. Use the
+  time the last older server stopped, once you no longer plan to roll back below
+  v0.8.9. If you do roll back further, move the date to when the last older
+  server stopped again. A time that is too early can leave a file's vectors
+  behind; a time in the future is refused.
+
+Set both in `librechat.yaml`, not in per-role or per-tenant overrides: they
+describe the whole deployment, and scheduled clean-up does not read overrides.
+File Search files also need `RAG_API_URL` to be set. The server log says what a
+refused deletion needs.
+
+Files in File Search whose owners were recorded before that time, or not at all,
+stay refused. The server log names the File `_id` of each. For each one:
+
+1. Stop all LibreChat and RAG API processes.
+2. In the vector store, delete the vectors of that file record, in every
+   namespace, and verify that none remain. Do not delete the vectors of other
+   files that share its `file_id`.
+3. Run `npm run recover-file-embeddings -- <File _id> <user id> <tenant id or
+   --no-tenant> --confirm-offline-vectors-absent`.
+4. To delete the account, keep LibreChat stopped, start the RAG API, and run
+   `npm run delete-user <email>`. To delete only the file, start LibreChat and
+   delete it before it is used in a chat again, because a new search would index
+   it again.
+
+## Agent API calls whose model gives no answer
+
+After v0.9.0-rc1, a Chat Completions or Responses call ends with an error when
+the model stopped without writing anything. It used to return status 200 with an
+empty answer. A plain request now gets status 502, a stream ends with an error,
+and a background response ends as `failed`. The code is `model_no_answer`, or
+`model_tool_call_failed` if the model could not write a valid tool call.
+
+A program that treats an empty answer as success needs to handle these codes.
+The agent may already have used its tools, so sending the request again can
+repeat what they did. The plain error carries `x-should-retry: false`, which
+stops the automatic retries of the official OpenAI clients. If your client
+retries on status 502 and ignores that header, turn its retries off.
+
+## Slack channels and the `users:read` scope
+
+After v0.9.0-rc1, a Slack channel with its own bot token answers only once Slack
+has confirmed which app the token belongs to, which needs the bot scope
+`users:read`. Apps set up without it are affected, such as those from a manifest
+that LibreChat generated before v0.9.0-rc1. Shared workspace apps are not.
+
+An affected channel stops answering and shows **Needs attention** in the agent's
+channel list. Add the scope in Slack, before or after the upgrade, and install
+the app again: Slack grants a new scope only then. See
+[Manage a manual connection](https://www.librechat.ai/docs/features/agent_channels/slack/manual_setup#manage-a-manual-connection).
+LibreChat keeps asking Slack, so the channel does not have to be activated again.
+
+## Optional verified email matching for Slack links
+
+To require the Slack and LibreChat accounts to have the same verified email
+before they are linked, set `endpoints.agents.channels.requireSlackLinkEmailMatch`
+to `true`. Shared workspace apps request `users:read.email` when an administrator
+reconnects the workspace. For a dedicated app, update the manifest and reinstall
+the app. The setting defaults to `false`, which preserves the current scope
+requirements.
+
+## Amazon DocumentDB and secondary reads
+
+As of v0.8.9, conversation saves can use transactions on DocumentDB. A missing
+collection can abort the entire save with error 303, even for an update that
+matches no documents. With `readPreference=secondaryPreferred`, Mongoose skips
+automatic collection and index creation. LibreChat now creates registered
+collections before startup completes unless you set `MONGO_AUTO_CREATE=false`.
+
+Before upgrading, verify the schema indexes on the primary, especially unique
+indexes. If you manage collections yourself, create missing collections before
+starting the API. To use Mongoose's automatic setup, remove the secondary read
+preference and leave `MONGO_AUTO_CREATE` and `MONGO_AUTO_INDEX` unset. Check
+the startup logs for failed index builds and resolve duplicate data before
+retrying unique indexes. Setting either option to `true` with
+`secondaryPreferred` prevents Mongoose from connecting.
+
 ## Native-only web search after v0.8.8-rc2
 
 Since v0.8.8-rc3 (#15875), `WEB_SEARCH.USE` authorizes both LibreChat's
@@ -65,6 +185,68 @@ promise compatibility across unrelated generation-protocol changes. If an
 existing producer already emits `chunk_batch` frames through explicit opt-in,
 keep those producers away from subscribers that predate batch-frame support,
 or disable coalescing on those producers before introducing older subscribers.
+
+## Several Slack workspaces on one Slack app (databases from v0.8.9)
+
+Skip this unless Slack was used on v0.8.9 **and** you want to connect a second
+workspace to the same Slack app. Everything else, including the workspace you
+already have, works without it.
+
+v0.8.9 allowed one active workspace per Slack app and enforced it with a unique
+index, `slack_active_app`. Newer versions allow several within one tenant, but an
+upgraded database keeps the index. Until it is removed, connecting a second
+workspace is refused as already in use.
+
+Upgrade every server first and make sure none still runs v0.8.9 or older: those
+rely on the index. The upgraded servers can keep running. Back up the database,
+then run from the project root (`/app` in the Docker image), with the deployment's
+`MONGO_URI`:
+
+```sh
+npm run migrate:slack-workspaces:dry-run
+npm run migrate:slack-workspaces -- --writers-upgraded
+```
+
+The dry run changes nothing and shows `legacyIndex: true` if the index is still
+there. The second command refuses to run without `--writers-upgraded`, which
+confirms that no older server is left; it cannot check that itself. It records
+which tenant owns each Slack app, then removes only `slack_active_app`. Running it
+again is harmless. Do not start an older server on this database afterwards.
+
+## Shared agents with MCP servers created in the UI (agents from v0.8.9 and earlier)
+
+You need this if a shared agent uses an MCP server created in the UI. Servers from
+`librechat.yaml` keep working without it. The server logs a warning at startup
+until the migration has run, also when agents only use servers from that file.
+
+An agent now passes a server on only while its owner can use that server. To check
+this, the agent has to record exactly which server it means and not only its name.
+Agents saved by earlier versions hold only the name. The migration looks up the
+server, checks the owner's access and adds the record, called a grant.
+
+Without a grant, LibreChat cannot tell that the owner may share the server, so it
+does not pass it on. People who reach such a server only through a shared agent,
+admins included, cannot use it until you run this migration. An agent with no
+other MCP tools stops with "configured to use MCP tools, but none are available".
+Saving the agent again does not fix it.
+
+Upgrade every server first, then back up the database. The servers can keep
+running. From the project root (`/app` in the Docker image), with the
+deployment's `MONGO_URI`:
+
+```sh
+npm run migrate:agent-mcp-grants:dry-run
+npm run migrate:agent-mcp-grants
+```
+
+The dry run changes nothing. It shows how many agents get a grant and how many
+are left with a server their owner cannot use, with up to 20 agent ids for each
+(add `-- --max-ids=200` for more). For the agents that are left, give the owner
+access to the server and run the migration again. Running it again is harmless.
+
+The script does not read `librechat.yaml`. It lists agents that name a server it
+cannot find separately: a server defined in that file needs nothing, and a deleted
+one stays unavailable.
 
 ## Tenant index migration (v0.8.7 and earlier databases)
 
@@ -180,3 +362,89 @@ possible latency spike. Do not use the broad migration on a live database.
 
 The original offline procedure remains available when all writers can be stopped:
 `npm run migrate:tenant-indexes`. It also covers collections beyond `mcpnames`.
+
+### Repairing duplicate roles, system grants, and agent categories
+
+A failed unique-index build can leave legacy duplicate authorization/configuration
+records. Updating the application does not remove those records or repair the
+missing constraint. The corrected grant revocation removes every matching grant
+in the exact requested tenant/platform scope, even before the index is repaired.
+It does not revoke grants for a different tenant or remove platform grants when
+revoking a tenant grant. Deploy the correction to every API replica first.
+
+Use the targeted repair below for `systemgrants`, `roles`, and `agentcategories`.
+It does **not** repair files, messages, MCP names, or all tenant indexes. It runs
+only when invoked explicitly, never at startup.
+
+1. Take a database snapshot and rehearse on a restored copy using the deployment's
+   actual DocumentDB engine/version. Local regression tests use real MongoDB;
+   they do not establish DocumentDB compatibility. Check archive, CRUD, aggregate,
+   and index-build privileges before the production window. Inspect which regional
+   deployments share a database; run once per independent writer database, not
+   once per API region connected to the same database.
+2. From one maintenance container with the corrected image, the writer `MONGO_URI`
+   and the deployment's TLS settings, run from `/app`:
+
+   ```sh
+   node config/repair-authorization-duplicates.js --dry-run
+   ```
+
+   Preview is also the default for `node config/repair-authorization-duplicates.js`. Output contains
+   aggregate counts and index status only. Conflicting settings produce exit code
+   2 in preview; operational failures produce exit code 1. A live preview is not
+   a consistent snapshot and is not permission or index-build validation.
+
+3. Gate and drain **all writes to these three collections**, including admin grant
+   changes, role creation/edit/rename/deletion and their grant cascades, category
+   changes, tenant onboarding/seeding, account/group erasure and maintenance
+   scripts. Audit fork-specific writers. Freeze rollouts, restarts and automatic
+   scale-up that could run `initializeRoles`, `seedSystemGrants` or
+   `ensureDefaultCategories`. Role reads can create a missing built-in role:
+   existing chat can continue only when its role records already exist. Gate new
+   tenant provisioning and requests that would create missing roles as well.
+   This is a deployment-controlled gate; there is no built-in maintenance toggle.
+   Blocking only `/api/admin/grants` is insufficient. If the deployment cannot
+   isolate these writers, stop writers for the repair instead of assuming a safe
+   online migration. Reads and unrelated message/chat writes need not be stopped.
+4. Run one migrator, keeping the gate closed until every index is verified:
+
+   ```sh
+   node config/repair-authorization-duplicates.js --apply --writers-paused
+   ```
+
+   `--writers-paused` acknowledges the operational gate; it does not enforce it.
+   The command inspects all three collections before cleanup and refuses conflicting
+   records. It retains the lowest `_id` in each equivalent group without modifying
+   it, archives every complete removed record in `authorization_duplicate_archive`,
+   then deletes the duplicate. Role/category settings and unknown fields must agree;
+   only `_id`, `__v`, `createdAt`, and `updatedAt` are ignored for comparison. Grants
+   also ignore `grantedAt` and `grantedBy` provenance, which the archive preserves;
+   different `expiresAt` values or tenant-field representations are conflicts.
+   No permissions are unioned and no tenant is reassigned. Conflict resolution
+   requires a separate reviewed decision; do not simply keep the most permissive
+   role or restore every archived grant.
+
+5. Require exit zero and all three `uniqueIndex` values to be true. Verify full,
+   non-sparse, non-partial unique indexes on `(principalType, principalId,
+capability, tenantId)`, `(name, tenantId)`, and `(value, tenantId)` respectively.
+   The repair requests background index builds serially and drops no existing/custom
+   indexes. Amazon DocumentDB defaults to foreground builds; background builds
+   allow reads to continue ([AWS index creation guidance](https://docs.aws.amazon.com/documentdb/latest/devguide/index-creation.html)).
+   Rehearse and watch database load/latency; background does not mean zero impact.
+   Re-run preview, verify zero duplicate groups, smoke-test grant/revoke plus role
+   and category operations in staging, then reopen the affected writes.
+
+Every removal is archived with majority acknowledgement and read back before
+source deletion. Keep that collection access-restricted with the source data;
+there is no TTL or automatic restore. A database snapshot is still required.
+A failed/interrupted run may have archived/deleted some records or built some
+indexes. Keep the gate closed and rerun preview before resuming apply. The archive
+is idempotent; an existing archive that differs from its source blocks deletion.
+
+Apply takes a single-migrator lock in `authorization_repair_locks`. A hard-killed
+process leaves the `authorization` lock in place intentionally. Before removing
+that lock manually, verify the previous process and its database operations have
+finished; do not expire or steal it while an index build may still be running.
+Duplicate scans use no disk spill, a 60-second server timeout, and a 1,000-record
+per-group bound. Oversized/slow scans fail rather than performing an unbounded
+repair. These bounds are maintenance-library options, not request-path settings.

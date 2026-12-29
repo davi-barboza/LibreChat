@@ -4,7 +4,7 @@
 import { render, screen } from '@testing-library/react';
 import { ContentTypes, ToolCallTypes } from 'librechat-data-provider';
 import type { TMessageContentParts } from 'librechat-data-provider';
-import type { PartRenderers, ToolRenderer } from '../Part';
+import type { PartRenderers, ToolRenderer } from '../partTypes';
 import { MessageContext } from '../../react/message';
 import { Part } from '../Part';
 
@@ -31,7 +31,7 @@ function createRenderers(overrides: Partial<PartRenderers> = {}): PartRenderers 
           {String(isLast)}
         </p>
       ),
-      [ContentTypes.TOOL_CALL]: ({ part }) => <p>assistants:{part.tool_call.type}</p>,
+      [ContentTypes.TOOL_CALL]: ({ part }) => <p>history:{part.tool_call.type}</p>,
     },
     tools: { web_search: named('search') },
     defaultTool: named('generic'),
@@ -42,6 +42,18 @@ function createRenderers(overrides: Partial<PartRenderers> = {}): PartRenderers 
 const baseProps = { isSubmitting: false, showCursor: false, isCreatedByUser: false };
 
 describe('Part', () => {
+  it('renders caller-owned tools generically even when their names match native tools', () => {
+    const matcher = jest.fn(() => named('matched'));
+    render(
+      <Part
+        {...baseProps}
+        part={toolPart({ name: 'web_search', clientToolCall: true })}
+        renderers={createRenderers({ matchTool: matcher })}
+      />,
+    );
+    expect(screen.getByText('generic:web_search:none')).toBeTruthy();
+    expect(matcher).not.toHaveBeenCalled();
+  });
   it('routes a part to the renderer for its type, with its index from the message', () => {
     render(
       <MessageContext.Provider value={{ messageId: 'm1', isExpanded: false, partIndex: 3 }}>
@@ -90,6 +102,27 @@ describe('Part', () => {
     expect(screen.getByText('generic:unknown_tool:none')).toBeTruthy();
   });
 
+  it.each([
+    ['reject', 'generic'],
+    ['respond', 'generic'],
+    ['approve', 'search'],
+    ['edit', 'search'],
+  ])('after %s draws the call with the %s card', (decision, card) => {
+    render(
+      <Part
+        {...baseProps}
+        part={toolPart({
+          name: 'web_search',
+          output: 'text',
+          runStepStatus: 'completed',
+          approval: { decision },
+        })}
+        renderers={createRenderers()}
+      />,
+    );
+    expect(screen.getByText(`${card}:web_search:none`)).toBeTruthy();
+  });
+
   it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])(
     'treats the inherited member %s as unknown in both registries',
     (name) => {
@@ -119,7 +152,7 @@ describe('Part', () => {
     expect(wrapper.textContent).toBe('matched:lc_transfer:none');
   });
 
-  it('sends the Assistants tool call shapes to the tool call part renderer, unwrapped', () => {
+  it('sends the historical tool call shapes to the tool call part renderer, unwrapped', () => {
     const wrapTool = jest.fn((card: React.ReactNode) => card);
     render(
       <Part
@@ -136,7 +169,7 @@ describe('Part', () => {
         renderers={createRenderers({ wrapTool })}
       />,
     );
-    expect(screen.getByText(`assistants:${ToolCallTypes.CODE_INTERPRETER}`)).toBeTruthy();
+    expect(screen.getByText(`history:${ToolCallTypes.CODE_INTERPRETER}`)).toBeTruthy();
     expect(wrapTool).not.toHaveBeenCalled();
   });
 

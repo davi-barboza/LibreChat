@@ -11,11 +11,17 @@ const {
   marketplacePermissionsSchema,
   peoplePickerPermissionsSchema,
   remoteAgentsPermissionsSchema,
+  agentEventsPermissionsSchema,
   skillPermissionsSchema,
+  artifactPermissionsSchema,
 } = require('librechat-data-provider');
-const { createRolePermissionsUpdateHandler } = require('@librechat/api');
+const {
+  toRoleResponse,
+  isAuditFailClosed,
+  createRolePermissionsUpdateHandler,
+} = require('@librechat/api');
 const { hasCapability, requireCapability } = require('~/server/middleware/roles/capabilities');
-const { updateRoleByName, getRoleByName, recordAuditEntry } = require('~/models');
+const { setRolePermissions, getRoleByName, recordAuditEntry } = require('~/models');
 const { requireJwtAuth } = require('~/server/middleware');
 
 const router = express.Router();
@@ -67,6 +73,16 @@ const permissionConfigs = {
     permissionType: PermissionTypes.SKILLS,
     errorMessage: 'Invalid skill permissions.',
   },
+  artifacts: {
+    schema: artifactPermissionsSchema,
+    permissionType: PermissionTypes.ARTIFACTS,
+    errorMessage: 'Invalid artifact permissions.',
+  },
+  'agent-events': {
+    schema: agentEventsPermissionsSchema,
+    permissionType: PermissionTypes.AGENT_EVENTS,
+    errorMessage: 'Invalid agent event permissions.',
+  },
 };
 
 /**
@@ -78,9 +94,9 @@ const createPermissionUpdateHandler = (permissionKey) =>
   createRolePermissionsUpdateHandler(
     {
       getRoleByName,
-      updateRoleByName,
+      setRolePermissions,
       recordAuditEntry,
-      auditFailClosed: process.env.AUDIT_LOG_FAIL_CLOSED === 'true',
+      auditFailClosed: isAuditFailClosed(process.env, false),
     },
     permissionConfigs[permissionKey],
   );
@@ -117,12 +133,12 @@ router.get('/:roleName', async (req, res) => {
       }
     }
 
-    const role = await getRoleByName(roleName, '-_id -__v');
+    const role = await getRoleByName(roleName);
     if (!role) {
       return res.status(404).send({ message: 'Role not found' });
     }
 
-    res.status(200).send(role);
+    res.status(200).send(toRoleResponse(role));
   } catch (error) {
     logger.error('[GET /roles/:roleName] Error:', error);
     return res.status(500).send({ message: 'Failed to retrieve role' });
@@ -176,5 +192,17 @@ router.put('/:roleName/remote-agents', manageRoles, createPermissionUpdateHandle
  * Update skill permissions for a specific role
  */
 router.put('/:roleName/skills', manageRoles, createPermissionUpdateHandler('skills'));
+
+/**
+ * PUT /api/roles/:roleName/artifacts
+ * Update artifact library permissions for a specific role
+ */
+router.put('/:roleName/artifacts', manageRoles, createPermissionUpdateHandler('artifacts'));
+
+/**
+ * PUT /api/roles/:roleName/agent-events
+ * Update agent event subscription permissions for a specific role
+ */
+router.put('/:roleName/agent-events', manageRoles, createPermissionUpdateHandler('agent-events'));
 
 module.exports = router;

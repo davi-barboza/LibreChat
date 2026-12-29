@@ -9,6 +9,7 @@ import {
 import type { ResponseStorage, StoredResponseRecord } from '@librechat/data-schemas';
 import type { BackgroundResponseTransportDependencies } from './transport';
 import type { BoundAddress } from '~/app/origin';
+import { AgentTriggerDeliveryDeferredError } from '../triggers/engine';
 import { createBackgroundResponseTransport } from './transport';
 
 let mongo: MongoMemoryReplSet;
@@ -131,6 +132,24 @@ it('attaches duplicate admission to the same enrolled generation', async () => {
   });
 });
 
+it('knows that a request no run process took has not started, unless a generation is on record', async () => {
+  const refused = () => new Response('', { status: 503, headers: { 'x-lc-run-not-taken': '1' } });
+  await expect(scoped(() => transport(async () => refused())(record))).rejects.toMatchObject({
+    status: 503,
+    retryable: true,
+    notTaken: true,
+    certainty: 'definite',
+  });
+  const enrolled: Fetch = async () => {
+    await enroll();
+    return refused();
+  };
+  await expect(scoped(() => transport(enrolled)(record))).rejects.toMatchObject({
+    notTaken: false,
+    certainty: 'ambiguous',
+  });
+});
+
 it.each([401, 403, 429, 503])(
   'classifies admission HTTP %s without exposing its body',
   async (status) => {
@@ -143,6 +162,19 @@ it.each([401, 403, 429, 503])(
     });
   },
 );
+
+it('waits without spending an attempt when the owner has no free run slot', async () => {
+  const fetch: Fetch = async () =>
+    new Response(JSON.stringify({ error: { code: 'concurrent_runs_exceeded' } }), {
+      status: 429,
+      headers: { 'Retry-After': '7' },
+    });
+
+  const failure = await scoped(() => transport(fetch)(record)).catch((error: unknown) => error);
+
+  expect(failure).toBeInstanceOf(AgentTriggerDeliveryDeferredError);
+  expect(failure).toMatchObject({ delayMs: 7000 });
+});
 
 it.each(['not JSON', JSON.stringify({ ...ack, id: 'other-response' }), JSON.stringify(ack)])(
   'does not accept an unproved or mismatched acknowledgement',

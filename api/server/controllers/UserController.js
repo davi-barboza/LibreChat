@@ -1,5 +1,10 @@
 const mongoose = require('mongoose');
-const { logger, runAsSystem, tenantStorage } = require('@librechat/data-schemas');
+const {
+  logger,
+  runAsSystem,
+  tenantStorage,
+  createSubscriptions,
+} = require('@librechat/data-schemas');
 const {
   getNewS3URL,
   needsRefresh,
@@ -16,13 +21,23 @@ const {
   openCheckpointDeletion,
   stopUserGenerations,
   deleteAllSharedLinksWithCleanup,
-  eraseUserData,
+  eraseAccountData,
+  deleteStoredAvatar,
+  getAvatarFileStrategy,
+  isRagEnabled,
   createUserDeletionAttempt,
+  purgeDeletedUserDeliveries,
+  sendAccountDeletionFailure,
   deleteUserMCPServers,
   revokeUserCodeEnvironmentWorkers,
   finalizeMCPAuthorizationMutation,
+  getMCPAuthEntries,
+  saveMCPAuthEntries,
   clearSessionHintCookie,
   compareSecret,
+  sanitizeUserForResponse,
+  sanitizeAzureAvatar,
+  getAzureResponseEndpoint,
 } = require('@librechat/api');
 const { Tools, Constants, FileSources } = require('librechat-data-provider');
 const { updateUserPluginAuth, deleteUserPluginAuth } = require('~/server/services/PluginService');
@@ -36,6 +51,7 @@ const {
   persistMCPAuthorizationFenceRetry,
 } = require('~/server/services/MCPAuthorizationFenceRetry');
 const { processDeleteRequest } = require('~/server/services/Files/process');
+const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 const subagentThreadTaskStore = require('~/server/services/Endpoints/agents/subagentThreadStore');
 const {
   drainAgentTriggerDeliveriesForUser,
@@ -73,37 +89,6 @@ const emailChangeService = createEmailChangeService(
   }),
 );
 
-const PUBLIC_USER_RESPONSE_FIELDS = [
-  '_id',
-  'id',
-  'name',
-  'username',
-  'email',
-  'emailVerified',
-  'avatar',
-  'provider',
-  'role',
-  'plugins',
-  'twoFactorEnabled',
-  'termsAccepted',
-  'personalization',
-  'favorites',
-  'skillStates',
-  'createdAt',
-  'updatedAt',
-  'tenantId',
-];
-
-const sanitizeUserForResponse = (user) => {
-  const source = user.toObject != null ? user.toObject() : user;
-  return PUBLIC_USER_RESPONSE_FIELDS.reduce((userData, field) => {
-    if (source[field] !== undefined) {
-      userData[field] = source[field];
-    }
-    return userData;
-  }, {});
-};
-
 const getUserController = async (req, res) => {
   const appConfig = req.config ?? (await getAppConfig(getAppConfigOptionsFromUser(req.user)));
   /** @type {IUser} */
@@ -122,7 +107,7 @@ const getUserController = async (req, res) => {
       logger.error('Error getting new S3 URL for avatar:', error);
     }
   }
-  res.status(200).send(userData);
+  res.status(200).send(sanitizeAzureAvatar(userData, getAzureResponseEndpoint(process.env)));
 };
 
 const getTermsStatusController = async (req, res) => {
@@ -200,9 +185,9 @@ const updateUserPluginsController = async (req, res) => {
       return res.status(200).send();
     }
 
-    let authEntries = Object.entries(auth);
-
     const isMCPTool = pluginKey.startsWith('mcp_') || pluginKey.includes(Constants.mcp_delimiter);
+    let authEntries =
+      isMCPTool && action === 'install' ? getMCPAuthEntries(auth) : Object.entries(auth);
 
     // Early exit condition:
     // If auth is empty (meaning auth: {} was likely sent for uninstall or install)
@@ -245,11 +230,28 @@ const updateUserPluginsController = async (req, res) => {
           : getWebSearchUninstallFields(webSearchConfig).map((field) => [field, '']);
     }
 
-    if (action === 'install') {
+    if (action === 'install' && isMCPTool) {
+      const saved = await saveMCPAuthEntries(authEntries, {
+        update: (field, value) =>
+          updateUserPluginAuth(
+            user.id,
+            field,
+            pluginKey,
+            value,
+            appConfig?.credentials?.writeFormat,
+          ),
+        remove: (field) => deleteUserPluginAuth(user.id, field, false, pluginKey),
+      });
+      mcpCredentialMutationResults.push(...saved.results);
+      if (saved.error) {
+        logger.error('[authService]', saved.error);
+        ({ status, message } = normalizeHttpError(saved.error));
+      }
+    } else if (action === 'install') {
       for (const [field, value] of authEntries) {
         authService =
           pluginKey === Tools.web_search && value === ''
-            ? await deleteUserPluginAuth(user.id, field)
+            ? await deleteUserPluginAuth(user.id, field, false, pluginKey)
             : await updateUserPluginAuth(
                 user.id,
                 field,
@@ -263,9 +265,6 @@ const updateUserPluginsController = async (req, res) => {
           if (pluginKey === Tools.web_search) {
             break;
           }
-        }
-        if (isMCPTool) {
-          mcpCredentialMutationResults.push(authService);
         }
       }
     } else if (action === 'uninstall') {
@@ -289,7 +288,7 @@ const updateUserPluginsController = async (req, res) => {
         // 2. Other tools uninstall (if auth fields were provided).
         // 3. MCP tool uninstall if specific fields were provided in `auth`.
         for (const [field] of authEntries) {
-          authService = await deleteUserPluginAuth(user.id, field); // Deletes by authField name
+          authService = await deleteUserPluginAuth(user.id, field, false, pluginKey);
           if (authService instanceof Error) {
             logger.error('[authService] Error deleting specific auth key:', authService);
             ({ status, message } = normalizeHttpError(authService));
@@ -428,21 +427,37 @@ const deleteUserController = async (req, res) => {
         userId: user.id,
         tenantId,
       }));
-    await eraseUserData(
+    await eraseAccountData(
       {
         userId: user.id,
         deletionAttemptId: deletionAttempt.id,
         tenantId,
         checkpointer: appConfig?.endpoints?.agents?.checkpointer,
+        fileConfig: appConfig?.fileConfig,
+        reportRecountAttempts: appConfig?.config?.marketplace?.moderation?.reportRecountAttempts,
+        ragEnabled: isRagEnabled(process.env.RAG_API_URL),
       },
       {
         ...db,
         openCheckpointDeletion,
         deleteSharedLinks: (id) => deleteAllSharedLinksWithCleanup(id, { awaitCleanup: true }),
-        /** The DELETE carries no body without 2FA, and account erasure targets no assistant. */
+        deleteSubscriptions: (id) => createSubscriptions(mongoose).purge(id),
+        withdrawTokenConnections: (id) =>
+          require('~/server/services/Events/tokens').removal.erase(id),
         deleteStoredFiles: (files) =>
-          processDeleteRequest({ req: Object.assign(Object.create(req), { body: {} }), files }),
+          processDeleteRequest({
+            req: Object.assign(Object.create(req), { body: {}, config: appConfig }),
+            files,
+          }),
         ...createMCPServerCleanup(user.id),
+        deleteAvatar: () =>
+          deleteStoredAvatar({
+            previous: user.avatar,
+            user: { id: user.id, tenantId },
+            config: appConfig,
+            strategy: getAvatarFileStrategy(appConfig, process.env.CDN_PROVIDER),
+            getDeleter: (source) => getStrategyFunctions(source).deleteFile,
+          }),
         onSessionsDeleted: () => clearSessionHintCookie(res),
       },
     );
@@ -477,7 +492,7 @@ const deleteUserController = async (req, res) => {
     await invalidateCodeEnvironmentConfigCache(tenantId).catch((error) => {
       logger.error('[deleteUserController] code environment cache invalidation failed:', error);
     });
-    await purgeAgentTriggerDeliveriesForUser(user.id);
+    await purgeDeletedUserDeliveries(user.id, purgeAgentTriggerDeliveriesForUser);
     logger.info(`User deleted account. ID: ${user.id} Tenant: ${tenantId ?? 'none'}`);
     res.status(200).send({ message: 'User deleted' });
   } catch (err) {
@@ -531,7 +546,7 @@ const deleteUserController = async (req, res) => {
       }
     }
     logger.error('[deleteUserController]', err);
-    return res.status(500).json({ message: 'Something went wrong.' });
+    return sendAccountDeletionFailure(res, err);
   }
 };
 

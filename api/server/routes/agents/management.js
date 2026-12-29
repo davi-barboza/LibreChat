@@ -19,11 +19,13 @@ const {
   ioredisClient,
   mapAgentManagementError,
   restoreTenantContextFromReq,
-  resolveToolRoleGrants,
+  checkToolResourceUploadPermission,
+  toUpdatableAgent,
 } = require('@librechat/api');
 const {
   checkBan,
   configMiddleware,
+  strictConfigMiddleware,
   createFileLimiters,
   requireTermsAcceptance,
 } = require('~/server/middleware');
@@ -31,6 +33,7 @@ const { hasCapability } = require('~/server/middleware/roles/capabilities');
 const { checkPermission, findAccessibleResources } = require('~/server/services/PermissionService');
 const { createMulterInstance } = require('~/server/routes/files/multer');
 const { handleFileUpload } = require('~/server/routes/files/files');
+const { deleteAgentWithFiles } = require('~/server/services/Files/process');
 const { checkCapability, getEndpointsConfig } = require('~/server/services/Config');
 const v1 = require('~/server/controllers/agents/v1');
 const db = require('~/models');
@@ -47,21 +50,21 @@ const readHandlers = createAgentManagementReadHandlers({
 });
 const createHandler = createAgentManagementCreateHandler({
   getRoleByName: db.getRoleByName,
-  createAgent: v1.createAgent,
+  createAgent: v1.createAgentForRequest,
 });
 const updateHandler = createAgentManagementUpdateHandler({
   getRoleByName: db.getRoleByName,
-  getAgentWithVersionCount: db.getAgentWithVersionCount,
+  getAgentWithVersionCount: (search) => db.getAgentWithVersionCount(search).then(toUpdatableAgent),
   checkPermission,
   hasCapability,
-  updateAgent: v1.updateAgent,
+  updateAgent: v1.updateAgentForRequest,
 });
 const deleteHandler = createAgentManagementDeleteHandler({
   getRoleByName: db.getRoleByName,
   getAgentWithVersionCount: db.getAgentWithVersionCount,
   checkPermission,
   hasCapability,
-  deleteAgent: db.deleteAgent,
+  deleteAgent: deleteAgentWithFiles,
 });
 const fileHandlers = createAgentManagementFileHandlers({
   getRoleByName: db.getRoleByName,
@@ -107,15 +110,17 @@ const fileHandlers = createAgentManagementFileHandlers({
       if (!(await checkCapability(req, AgentCapabilities.execute_code))) {
         return false;
       }
-      return (await resolveToolRoleGrants({ req, getRoleByName: db.getRoleByName })).runCode;
     }
     if (purpose === EToolResources.file_search) {
       if (!(await checkCapability(req, AgentCapabilities.file_search))) {
         return false;
       }
-      return (await resolveToolRoleGrants({ req, getRoleByName: db.getRoleByName })).fileSearch;
     }
-    return true;
+    return await checkToolResourceUploadPermission({
+      req,
+      toolResource: purpose,
+      getRoleByName: db.getRoleByName,
+    });
   },
   runUploadExclusive: createAgentUploadLock({ redisClient: ioredisClient }),
 });
@@ -156,7 +161,7 @@ router.use(requireAgentManagementAuth);
 router.use(requireTermsAcceptance);
 router.use(checkBan);
 
-router.post('/', configMiddleware, createHandler);
+router.post('/', strictConfigMiddleware, createHandler);
 router.get('/', readHandlers.list);
 router.post(
   '/:id/files',
@@ -172,8 +177,8 @@ router.post(
 router.get('/:id/files', fileHandlers.list);
 router.delete('/:id/files/:fileId', fileHandlers.remove);
 router.get('/:id', readHandlers.get);
-router.patch('/:id', configMiddleware, updateHandler);
-router.delete('/:id', deleteHandler);
+router.patch('/:id', strictConfigMiddleware, updateHandler);
+router.delete('/:id', configMiddleware, deleteHandler);
 
 router.use((_req, res) => {
   const { status, body } = mapAgentManagementError('not_found');

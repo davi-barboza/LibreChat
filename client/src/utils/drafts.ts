@@ -1,4 +1,12 @@
-import { Constants, LocalStorageKeys, MAX_FILE_TEXT_PREVIEW_LENGTH } from 'librechat-data-provider';
+import {
+  Constants,
+  LocalStorageKeys,
+  tQueryParamsSchema,
+  MAX_FILE_TEXT_PREVIEW_LENGTH,
+} from 'librechat-data-provider';
+import type { TMessage } from 'librechat-data-provider';
+import { STORAGE_OWNER_KEY, canWriteAccountStorage } from './storageOwner';
+import { COMPOSER_CONTEXT_PREFIX, unstoredDrafts } from './localStorage';
 import { isPasteSubmitted } from './files';
 
 export type PendingTextAttachmentDraft = {
@@ -301,10 +309,10 @@ export const applyPendingPastesToDraft = (
 
 const getLocalStorageItem = (key: string): string | null => {
   try {
-    return localStorage.getItem(key);
+    return unstoredDrafts.get(key) ?? localStorage.getItem(key);
   } catch {
     // Privacy-blocked storage must not abort paste/upload recovery.
-    return null;
+    return unstoredDrafts.get(key) ?? null;
   }
 };
 
@@ -363,14 +371,34 @@ type ComposerDraftScope = {
 const composerDraftMigrations = new Set<(fromId: string, toId: string) => void>();
 const composerDraftScopes = new Map<number, ComposerDraftScope>();
 const composerLaunches = new WeakMap<object, { index: number; scope: ComposerDraftScope }>();
-const composerRoute = () => window.location.pathname + window.location.search;
+/** A new chat mirrors its model selection into its address (`createChatSearchParams`) and its
+ * first run navigates without it, so those keys say what the chat is sent to, not which composer
+ * it is. Every other parameter (the project, a deep-link prompt) still identifies the composer. */
+const selectionKeys = new Set(Object.keys(tQueryParamsSchema.shape));
+const composerSearch = (search: string): URLSearchParams => {
+  const params = new URLSearchParams(search);
+  for (const key of Array.from(params.keys())) {
+    if (selectionKeys.has(key)) params.delete(key);
+  }
+  return params;
+};
+const composerRoute = () => {
+  const search = composerSearch(window.location.search).toString();
+  return window.location.pathname + (search ? `?${search}` : '');
+};
+
+/** A run ends by navigating to its saved chat's bare path, which shows the same conversation as
+ * the address it was assigned while a project still sat in the query. */
+const isAssignedRoute = (scope: ComposerDraftScope, route: string): boolean =>
+  scope.assignedRoute != null &&
+  (route === scope.assignedRoute || route === scope.assignedRoute.split('?')[0]);
 
 const matchesComposerRoute = (scope: ComposerDraftScope): boolean => {
   const route = composerRoute();
-  if (!scope.sourcePropPending && scope.assignedRoute === route) {
+  if (!scope.sourcePropPending && isAssignedRoute(scope, route)) {
     scope.route = route;
   }
-  return route === scope.route || route === scope.assignedRoute;
+  return route === scope.route || isAssignedRoute(scope, route);
 };
 
 export const registerComposerDraft = (
@@ -391,7 +419,7 @@ export const registerComposerDraft = (
     (previous.conversationId === conversationId ||
       (previous.sourcePropPending && previous.sourceId === conversationId)) &&
     previous.answerId === answerId &&
-    (previous.route === route || previous.assignedRoute === route)
+    (previous.route === route || isAssignedRoute(previous, route))
       ? previous
       : {
           conversationId,
@@ -415,7 +443,7 @@ export const registerComposerDraft = (
   scope.draftId = draftId;
   if (scope.conversationId === conversationId) {
     scope.sourcePropPending = false;
-    if (scope.assignedRoute === route) scope.route = route;
+    if (isAssignedRoute(scope, route)) scope.route = route;
   }
   composerDraftScopes.set(index, scope);
   return () => {
@@ -439,7 +467,7 @@ export const getActiveComposerDraftId = (index: number, conversationId: string):
 };
 
 const normalizedComposerSearch = (search: string): string => {
-  const params = new URLSearchParams(search);
+  const params = composerSearch(search);
   params.sort();
   return params.toString();
 };
@@ -612,17 +640,26 @@ export const captureComposerDraft = (
 };
 
 const setLocalStorageItem = (key: string, value: string): void => {
+  if (!canWriteAccountStorage()) {
+    return;
+  }
   try {
     const changed =
       key.startsWith(LocalStorageKeys.FILES_DRAFT) && localStorage.getItem(key) !== value;
     localStorage.setItem(key, value);
+    unstoredDrafts.delete(key);
     if (changed) notifyOwnershipChange(key);
   } catch {
     // Quota or disabled storage must not abort paste/upload recovery.
+    if (unstoredDrafts.has(key)) unstoredDrafts.set(key, value);
   }
 };
 
 const removeLocalStorageItem = (key: string): void => {
+  unstoredDrafts.delete(key);
+  if (!canWriteAccountStorage()) {
+    return;
+  }
   try {
     const changed =
       key.startsWith(LocalStorageKeys.FILES_DRAFT) && localStorage.getItem(key) != null;
@@ -633,11 +670,31 @@ const removeLocalStorageItem = (key: string): void => {
   }
 };
 
+/** A draft can be discarded and recreated under the same conversation ID. Undo
+ * observes explicit discards without treating normal autosave writes as a new draft. */
+const draftDiscardListeners = new Set<(id: string | number) => void>();
+
+/** An accepted ordinary send consumes this pane even when its storage key changes during ask. */
+export function notifyDraftSubmission(index: number): void {
+  draftDiscardListeners.forEach((listener) => listener(index));
+}
+
+export function watchDraftDiscard(listener: (id: string | number) => void): () => void {
+  draftDiscardListeners.add(listener);
+  return () => {
+    draftDiscardListeners.delete(listener);
+  };
+}
+
 /** Navigation must clear before another visit can save replacement text under the same key. */
 export const clearDraft = (id?: string | null) => {
   const key = id ?? '';
   if (!mayClearComposerDrafts(key)) {
+    dropHeldDraft(key);
     return;
+  }
+  if (getLocalStorageItem(`${LocalStorageKeys.TEXT_DRAFT}${key}`) != null) {
+    draftDiscardListeners.forEach((listener) => listener(key));
   }
   removeLocalStorageItem(`${LocalStorageKeys.TEXT_DRAFT}${key}`);
 };
@@ -646,14 +703,22 @@ export const clearDraft = (id?: string | null) => {
  * A record another live tab owns is left alone, attachment or not: every key here is reachable
  * from more than one tab, and clearing one would take that tab's unsent text and its attachment
  * recovery with it. */
-export const clearAllDrafts = (conversationId?: string | null) => {
+export const clearAllDrafts = (conversationId?: string | null) =>
+  clearDraftStorage(conversationId, true);
+
+function clearDraftStorage(conversationId: string | null | undefined, notify: boolean) {
   const key = conversationId || Constants.NEW_CONVO;
+  if (notify) {
+    setComposerContextDraft(key, {});
+  }
   if (!mayClearComposerDrafts(key)) {
+    dropHeldDraft(key);
     return;
   }
+  if (notify) draftDiscardListeners.forEach((listener) => listener(key));
   removeLocalStorageItem(`${LocalStorageKeys.TEXT_DRAFT}${key}`);
   removeLocalStorageItem(`${LocalStorageKeys.FILES_DRAFT}${key}`);
-};
+}
 
 /** Clears this pane's concrete conversation draft. The idle new-chat key is only removed when the finished run originated as an unsaved chat. Leaves PENDING so unsent during-run attachments can migrate. */
 export const clearComposerDrafts = (
@@ -678,7 +743,7 @@ export const clearComposerDrafts = (
     }
   }
   for (const key of keys) {
-    clearAllDrafts(key);
+    clearDraftStorage(key, false);
   }
 };
 
@@ -1469,16 +1534,51 @@ export const releaseComposerDraftTab = (id: string): void => {
   removeLocalStorageItem(`${LocalStorageKeys.FILES_DRAFT}${id}`);
 };
 
-/** Moves a text draft between keys, reporting whether there was one to move. */
-export const migrateTextDraft = (fromId: string, toId: string): boolean => {
+/** Writes a draft that has nowhere else to stay: storage with no room for it under its key holds
+ * it in memory there, ahead of any older record, which is left for a reload to bring back. */
+const placeDraft = (key: string, encoded: string): void => {
+  setLocalStorageItem(key, encoded);
+  if (getLocalStorageItem(key) !== encoded) {
+    unstoredDrafts.set(key, encoded);
+  }
+};
+
+/** `setDraft` for words with no other stored copy: a refused write holds them in memory. */
+export const keepDraft = ({ id, value }: { id: string; value: string }): void => {
+  if (!canWriteAccountStorage() || !mayWriteComposerText(id)) {
+    return;
+  }
+  if (isSharedComposerDraftId(id)) {
+    claimComposerDraftTab(id);
+  }
+  placeDraft(`${LocalStorageKeys.TEXT_DRAFT}${id}`, encodeBase64(value));
+};
+
+/** Held words are this tab's alone: a clear drops them even where the stored record stays. */
+const dropHeldDraft = (id: string): void => {
+  unstoredDrafts.delete(`${LocalStorageKeys.TEXT_DRAFT}${id}`);
+};
+
+/** Whether a key's words are only in memory, where a reload would lose them. */
+export const isUnstoredDraft = (id: string): boolean =>
+  unstoredDrafts.has(`${LocalStorageKeys.TEXT_DRAFT}${id}`);
+
+/**
+ * Moves a text draft between keys, taking `newer` words over the stored ones when given. Storage
+ * with no room for the destination holds them in memory there, so no reader sees the move fail.
+ */
+export const migrateTextDraft = (fromId: string, toId: string, newer?: string): boolean => {
+  if (!canWriteAccountStorage()) {
+    return false;
+  }
   const key = `${LocalStorageKeys.TEXT_DRAFT}${fromId}`;
-  const draftText = getLocalStorageItem(key);
+  const draftText = newer ? encodeBase64(newer) : getLocalStorageItem(key);
   removeLocalStorageItem(key);
   if (!draftText) {
     return false;
   }
 
-  setLocalStorageItem(`${LocalStorageKeys.TEXT_DRAFT}${toId}`, draftText);
+  placeDraft(`${LocalStorageKeys.TEXT_DRAFT}${toId}`, draftText);
   return true;
 };
 
@@ -1489,6 +1589,9 @@ export const migrateTextDraft = (fromId: string, toId: string): boolean => {
  * it can still recover from the key that kept it.
  */
 export const migrateFilesDraft = (fromId: string, toId: string): string => {
+  if (!canWriteAccountStorage()) {
+    return fromId;
+  }
   const key = `${LocalStorageKeys.FILES_DRAFT}${fromId}`;
   const record = getLocalStorageItem(key);
   if (!record) {
@@ -1510,6 +1613,31 @@ export const migrateFilesDraft = (fromId: string, toId: string): string => {
      * dropping attachments that recovery can still read from the key it came from. */
     setLocalStorageItem(key, record);
     return fromId;
+  }
+};
+
+/**
+ * Moves what a composer wrote under its pane's pending key to the conversation it was written
+ * for, when the composer goes away before its run ends. Its own migration only happens when the
+ * run ends in front of it, and a pane that then shows another conversation would find the
+ * leftover there. The same guards as that migration apply: the pending record has to be this
+ * tab's, and the conversation's key writable by it. Anything else is left exactly as it is.
+ */
+export const settlePendingDraft = (index: number, conversationId: string): void => {
+  const pendingId = getPendingDraftId(index);
+  const pending = getFilesDraft(pendingId);
+  if (!isFilesDraftOwnedByThisTab(pending)) {
+    return;
+  }
+  if (
+    !isFilesDraftOwnedByThisTab(getFilesDraft(conversationId)) ||
+    !mayWriteComposerText(conversationId)
+  ) {
+    return;
+  }
+  migrateTextDraft(pendingId, conversationId);
+  if (pending.fileIds.length > 0 || Object.keys(pending.pendingPastes).length > 0) {
+    migrateFilesDraft(pendingId, conversationId);
   }
 };
 
@@ -1608,6 +1736,7 @@ export const setDraft = ({ id, value }: { id: string; value?: string }) => {
   /** Stricter than the write path: an empty composer in this tab must not erase text another open
    * tab is still holding, and a tab that has only typed still holds it. */
   if (!mayClearComposerDrafts(id)) {
+    dropHeldDraft(id);
     return;
   }
   removeLocalStorageItem(`${LocalStorageKeys.TEXT_DRAFT}${id}`);
@@ -1631,6 +1760,7 @@ export const clearFilesDraft = (id: string): void => {
   if (!mayClearComposerDrafts(id)) {
     return;
   }
+  draftDiscardListeners.forEach((listener) => listener(id));
   setFilesDraft(id, { fileIds: [], pendingPastes: {} });
 };
 
@@ -1648,3 +1778,67 @@ export const getAskAnswerDraftId = (actionId: string): string =>
 
 export const isAskAnswerDraftId = (id?: string | null): boolean =>
   typeof id === 'string' && id.startsWith(ASK_ANSWER_DRAFT_PREFIX);
+
+/** Where a chat remembers which pause it last showed, so typed text is found again after it. */
+export const getPauseDraftId = (conversationId: string): string => `ask-pause:${conversationId}`;
+
+export type ComposerContextDraft = {
+  quotes?: string[];
+  manualSkills?: string[];
+  reasoningOverride?: TMessage['reasoningOverride'];
+};
+
+type StoredComposerContextDraft = ComposerContextDraft & { owner?: string | null };
+
+export const getComposerContextDraft = (id: string): ComposerContextDraft | null => {
+  try {
+    const key = `${COMPOSER_CONTEXT_PREFIX}${id}`;
+    const parsed = JSON.parse(
+      sessionStorage.getItem(key) ?? 'null',
+    ) as StoredComposerContextDraft | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if ((parsed.owner ?? null) !== getLocalStorageItem(STORAGE_OWNER_KEY)) {
+      sessionStorage.removeItem(key);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+};
+
+export const setComposerContextDraft = (id: string, context: ComposerContextDraft): void => {
+  const quotes = context.quotes?.length ? context.quotes : undefined;
+  const manualSkills = context.manualSkills?.length ? context.manualSkills : undefined;
+  const { reasoningOverride } = context;
+  try {
+    const key = `${COMPOSER_CONTEXT_PREFIX}${id}`;
+    if (!quotes && !manualSkills && reasoningOverride == null) {
+      sessionStorage.removeItem(key);
+    } else if (canWriteAccountStorage()) {
+      const owner = getLocalStorageItem(STORAGE_OWNER_KEY);
+      sessionStorage.setItem(
+        key,
+        JSON.stringify({ owner, quotes, manualSkills, reasoningOverride }),
+      );
+    }
+  } catch {
+    // Ignore blocked or full sessionStorage
+  }
+};
+
+export const clearAllComposerContextDrafts = (keep?: ReadonlySet<string>): void => {
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i);
+      if (
+        key?.startsWith(COMPOSER_CONTEXT_PREFIX) &&
+        !keep?.has(key.slice(COMPOSER_CONTEXT_PREFIX.length))
+      ) {
+        sessionStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Ignore blocked sessionStorage
+  }
+};

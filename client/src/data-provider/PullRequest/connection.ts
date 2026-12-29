@@ -27,10 +27,19 @@ const refreshedUnder = new Map<QueryClient, string>();
  * are cancelled first: an invalidation alone joins a first load that is still running, so one
  * that started with the old credential would land afterwards and stand.
  */
-function refetchPullRequests(queryClient: QueryClient): void {
+export function refetchPullRequests(queryClient: QueryClient): void {
   void queryClient
     .cancelQueries([QueryKeys.conversationPullRequest])
     .then(() => queryClient.invalidateQueries([QueryKeys.conversationPullRequest]));
+}
+
+function refreshAccounts(queryClient: QueryClient): void {
+  const key = [QueryKeys.integrations];
+  if (queryClient.getQueryState(key) == null) return;
+  const session = epoch;
+  void queryClient.cancelQueries(key, { exact: true }).then(() => {
+    if (session === epoch) void queryClient.invalidateQueries(key, { exact: true });
+  });
 }
 
 /** Every app that has asked for the status, so the session reset reaches its cache even when no
@@ -46,6 +55,7 @@ export function resetPullRequestCredentials(): void {
    *  without a logout keeps the query cache, so it is reset (and refetched where watched). */
   for (const queryClient of new Set([...statusClients, ...refreshedUnder.keys()])) {
     void queryClient.resetQueries([QueryKeys.pullRequestConnection]);
+    queryClient.removeQueries([QueryKeys.integrations]);
   }
   refreshedUnder.clear();
   epoch += 1;
@@ -85,6 +95,9 @@ export function syncPullRequestConnection(
   if (previous === credential) {
     return;
   }
+  if (previous != null) {
+    refreshAccounts(queryClient);
+  }
   refetchPullRequests(queryClient);
 }
 
@@ -96,6 +109,10 @@ export function syncPullRequestConnection(
 const isConnectionKnowable = (startupConfig?: Partial<TStartupConfig>): boolean =>
   startupConfig?.pullRequestsEnabled === true || startupConfig?.pullRequestsConnect != null;
 
+/** How soon a status is read again while the provider is being asked who signed in. The server
+ *  says so only for as long as its requests may take, so this ends by itself. */
+const NAMING_POLL_MS = 1000;
+
 /**
  * Whether the signed-in user has connected their own account. Asked on a deployment with pull
  * requests on, and again when the window regains focus; a sign-in in progress is
@@ -103,7 +120,7 @@ const isConnectionKnowable = (startupConfig?: Partial<TStartupConfig>): boolean 
  * swaps the token the server looks pull requests up with, so every cached pull request is
  * refetched.
  */
-export const usePullRequestConnectionQuery = () => {
+export const usePullRequestConnectionQuery = ({ naming = false }: { naming?: boolean } = {}) => {
   const queryClient = useQueryClient();
   statusClients.add(queryClient);
   const { data: startupConfig } = useGetStartupConfig();
@@ -117,6 +134,8 @@ export const usePullRequestConnectionQuery = () => {
       /** The row renders inside Settings, whose visibility check (`usePullRequestConnectionStatus`)
        *  asks as Settings mounts; the row reuses that answer instead of asking again. */
       refetchOnMount: false,
+      /** `naming` for the one place that shows the name, so its rows do not each ask again. */
+      refetchInterval: (status) => (naming && status?.naming === true ? NAMING_POLL_MS : false),
     },
   );
 
@@ -178,9 +197,13 @@ export const useDisconnectPullRequestAccountMutation = () => {
       }
       const status = queryClient.setQueryData<TPullRequestConnection>(
         [QueryKeys.pullRequestConnection],
-        (current) => (current == null ? current : { ...current, connected: false }),
+        (current) =>
+          current == null
+            ? current
+            : { configured: current.configured, provider: current.provider, connected: false },
       );
       queryClient.invalidateQueries([QueryKeys.pullRequestConnection]);
+      refreshAccounts(queryClient);
       /** A disconnect always leaves the server's token, whatever this app saw before. */
       refreshedUnder.set(
         queryClient,
@@ -195,6 +218,7 @@ export const useDisconnectPullRequestAccountMutation = () => {
       if (startedIn == null || startedIn !== epoch) {
         return;
       }
+      refreshAccounts(queryClient);
       reconcileConnection(queryClient, startedIn).catch(() =>
         queryClient.invalidateQueries([QueryKeys.pullRequestConnection]),
       );

@@ -80,15 +80,7 @@ export async function decrementTagCounts(
 
 export function createConversationTagMethods(mongoose: typeof import('mongoose')): {
   getConversationTags: (user: string) => Promise<
-    (import('mongoose').FlattenMaps<{
-      [x: string]: unknown;
-      user: string;
-      tag: string;
-      description?: string | undefined;
-      position: number;
-      count: number;
-      createdAt?: Date | undefined;
-    }> & {
+    (IConversationTag & {
       _id: import('mongoose').Types.ObjectId;
     } & {
       __v: number;
@@ -103,15 +95,7 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
       conversationId?: string;
     },
   ) => Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
+    | (IConversationTag & {
         _id: import('mongoose').Types.ObjectId;
       } & {
         __v: number;
@@ -123,15 +107,7 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
     oldTag: string,
     data: { tag?: string; description?: string; position?: number },
   ) => Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
+    | (IConversationTag & {
         _id: import('mongoose').Types.ObjectId;
       } & {
         __v: number;
@@ -142,15 +118,7 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
     user: string,
     tag: string,
   ) => Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
+    | (IConversationTag & {
         _id: import('mongoose').Types.ObjectId;
       } & {
         __v: number;
@@ -169,15 +137,7 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
    * Retrieves all conversation tags for a user.
    */
   async function getConversationTags(user: string): Promise<
-    (import('mongoose').FlattenMaps<{
-      [x: string]: unknown;
-      user: string;
-      tag: string;
-      description?: string | undefined;
-      position: number;
-      count: number;
-      createdAt?: Date | undefined;
-    }> & {
+    (IConversationTag & {
       _id: import('mongoose').Types.ObjectId;
     } & {
       __v: number;
@@ -204,15 +164,7 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
       conversationId?: string;
     },
   ): Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
+    | (IConversationTag & {
         _id: import('mongoose').Types.ObjectId;
       } & {
         __v: number;
@@ -232,28 +184,35 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
       const maxPosition = await ConversationTag.findOne({ user }).sort('-position').lean();
       const position = (maxPosition?.position || 0) + 1;
 
+      /* Only a chat that exists is counted. The bookmark is written before the chat carries it,
+       * so an overlapping removal has a count to lower. */
+      const chat =
+        addToConversation && conversationId
+          ? await Conversation.exists({ user, conversationId })
+          : null;
+
       const newTag = await ConversationTag.findOneAndUpdate(
         { tag, user },
         {
           tag,
           user,
-          count: addToConversation ? 1 : 0,
+          count: chat ? 1 : 0,
           position,
           description,
           $setOnInsert: { createdAt: new Date() },
         },
         {
-          new: true,
+          returnDocument: 'after',
           upsert: true,
           lean: true,
         },
       );
 
-      if (addToConversation && conversationId) {
+      if (chat) {
         await Conversation.findOneAndUpdate(
           { user, conversationId },
           { $addToSet: { tags: tag } },
-          { new: true },
+          { returnDocument: 'after' },
         );
       }
 
@@ -298,15 +257,7 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
     oldTag: string,
     data: { tag?: string; description?: string; position?: number },
   ): Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
+    | (IConversationTag & {
         _id: import('mongoose').Types.ObjectId;
       } & {
         __v: number;
@@ -329,7 +280,12 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
           throw new Error('Tag already exists');
         }
 
-        await Conversation.updateMany({ user, tags: oldTag }, { $set: { 'tags.$': newTag } });
+        /* A chat can list the bookmark more than once; every copy takes the new name. */
+        await Conversation.updateMany(
+          { user, tags: oldTag },
+          { $set: { 'tags.$[name]': newTag } },
+          { arrayFilters: [{ name: oldTag }] },
+        );
       }
 
       const updateData: Record<string, unknown> = {};
@@ -345,7 +301,7 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
       }
 
       return await ConversationTag.findOneAndUpdate({ user, tag: oldTag }, updateData, {
-        new: true,
+        returnDocument: 'after',
         lean: true,
       });
     } catch (error) {
@@ -361,15 +317,7 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
     user: string,
     tag: string,
   ): Promise<
-    | (import('mongoose').FlattenMaps<{
-        [x: string]: unknown;
-        user: string;
-        tag: string;
-        description?: string | undefined;
-        position: number;
-        count: number;
-        createdAt?: Date | undefined;
-      }> & {
+    | (IConversationTag & {
         _id: import('mongoose').Types.ObjectId;
       } & {
         __v: number;
@@ -411,15 +359,21 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
       const ConversationTag = mongoose.models.ConversationTag as Model<IConversationTag>;
       const Conversation = mongoose.models.Conversation;
 
-      const conversation = await Conversation.findOne({ user, conversationId }, 'tags').lean();
-      if (!conversation) {
+      const newTags = new Set(tags);
+
+      /* The write hands back the tags it replaced, so requests that overlap each count only the
+       * change their own write made. */
+      const written = new Date();
+      const previous = await Conversation.findOneAndUpdate(
+        { user, conversationId },
+        { $set: { tags: [...newTags], updatedAt: written } },
+        { returnDocument: 'before', projection: { tags: 1 }, timestamps: false },
+      ).lean<{ tags?: string[] }>();
+      if (!previous) {
         throw new Error('Conversation not found');
       }
 
-      const oldTags = new Set<string>(
-        ((conversation as Record<string, unknown>).tags as string[]) ?? [],
-      );
-      const newTags = new Set(tags);
+      const oldTags = new Set<string>(previous.tags ?? []);
 
       const addedTags = [...newTags].filter((tag) => !oldTags.has(tag));
       const removedTags = [...oldTags].filter((tag) => !newTags.has(tag));
@@ -452,16 +406,22 @@ export function createConversationTagMethods(mongoose: typeof import('mongoose')
       }
 
       if (bulkOps.length > 0) {
-        await tenantSafeBulkWrite(ConversationTag, bulkOps);
+        try {
+          await tenantSafeBulkWrite(ConversationTag, bulkOps);
+        } catch (error) {
+          /* A retry counts only what differs from the chat, so the chat gets its old list back.
+           * Not after a later write: that one may have succeeded on the list saved here. */
+          await Conversation.updateOne(
+            { user, conversationId, updatedAt: written },
+            { $set: { tags: previous.tags ?? [] } },
+          ).catch((restore) =>
+            logger.error('[updateTagsForConversation] Error restoring tags', restore),
+          );
+          throw error;
+        }
       }
 
-      const updatedConversation = await Conversation.findOneAndUpdate(
-        { user, conversationId },
-        { $set: { tags: [...newTags] } },
-        { new: true, projection: { tags: 1 } },
-      ).lean<{ tags: string[] }>();
-
-      return (updatedConversation as { tags: string[] }).tags;
+      return [...newTags];
     } catch (error) {
       logger.error('[updateTagsForConversation] Error updating tags', error);
       throw new Error('Error updating tags for conversation');

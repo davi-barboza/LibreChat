@@ -1,9 +1,19 @@
 import { logger } from '@librechat/data-schemas';
+import { createHmac, randomBytes } from 'node:crypto';
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { Constants, buildServerNameAliases } from 'librechat-data-provider';
+import type { TUpdateUserPlugins } from 'librechat-data-provider';
 import type { PluginAuthMethods } from '@librechat/data-schemas';
 import type { GenericTool } from '@librechat/agents';
+import type { RequestHandler } from 'express';
+import type { ServerKeyReader } from '~/agents/credentials/server';
+import type { ParsedServerConfig } from './types';
+import { getMissingCustomUserVars, splitMCPToolKey } from './utils';
+import { AgentCredentialError } from '~/agents/credentials/errors';
+import { hasSteeringField } from '~/agents/credentials/server';
+import { getRunSecrets } from '~/agents/host/context';
+import { getSafeErrorMetadata } from '~/utils/errors';
 import { getPluginAuthMap } from '~/agents/auth';
-import { splitMCPToolKey } from './utils';
 
 /** Reads one server's customUserVars from a `getUserMCPAuthMap` result */
 export function getServerCustomUserVars(
@@ -11,6 +21,144 @@ export function getServerCustomUserVars(
   serverName: string,
 ): Record<string, string> | undefined {
   return userMCPAuthMap?.[`${Constants.mcp_prefix}${serverName}`];
+}
+
+const fingerprintKey = randomBytes(32);
+
+/**
+ * Identifies one set of saved values without keeping them. Keyed per process, so a fingerprint
+ * cannot be matched against guessed values elsewhere; still never log it.
+ */
+export function fingerprintUserVars(customUserVars: Record<string, string> = {}): string {
+  const entries = Object.entries(customUserVars).sort(([a], [b]) => (a < b ? -1 : 1));
+  return createHmac('sha256', fingerprintKey).update(JSON.stringify(entries)).digest('base64');
+}
+
+/**
+ * The values for a server that is bound to an agent. What the agent has no secret for comes from
+ * the person, unless a field of the server decides where the others go: then all of them have to
+ * be the agent's.
+ */
+export async function loadAgentServerKey({
+  serverName,
+  server,
+  readServerKey,
+  readOwn,
+}: {
+  serverName: string;
+  server: ParsedServerConfig;
+  readServerKey?: ServerKeyReader;
+  /** The values that the person saved for the server. */
+  readOwn?: () => Promise<Record<string, string> | undefined>;
+}): Promise<Record<string, string>> {
+  const { agentId, allowed } = server.agentKey ?? {};
+  if (!allowed) throw new AgentCredentialError('keys_disabled');
+  if (!agentId || !readServerKey) throw new AgentCredentialError('key_needed');
+  let values: Record<string, string>;
+  try {
+    values = await readServerKey({ agentId, serverName, server });
+  } catch (error) {
+    if (error instanceof AgentCredentialError) throw error;
+    logger.error('[MCP] The key of an agent could not be read', getSafeErrorMetadata(error));
+    throw new AgentCredentialError('key_unreadable');
+  }
+  if (hasSteeringField(server)) {
+    if (getMissingCustomUserVars(server, values).length > 0) {
+      throw new AgentCredentialError('key_needed');
+    }
+    return values;
+  }
+  const isComplete = Object.keys(server.customUserVars ?? {}).every((name) => name in values);
+  return isComplete ? values : { ...(await readOwn?.()), ...values };
+}
+
+/** The same, or nothing where the agent has no key that can be used. */
+export async function findAgentServerKey(
+  params: Parameters<typeof loadAgentServerKey>[0],
+): Promise<Record<string, string> | undefined> {
+  try {
+    return await loadAgentServerKey(params);
+  } catch (error) {
+    if (error instanceof AgentCredentialError) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * What `getUserMCPAuthMap` returned, for the servers one agent is about to load. A server that is
+ * bound to the agent has the agent's values in place of the person's, or none where they cannot be
+ * used. The result is for this agent alone: the map of the run is shared by all of its agents.
+ */
+export async function withAgentServerKeys(
+  userMCPAuthMap: Record<string, Record<string, string>> | undefined,
+  servers: ReadonlyArray<{ serverName: string; config: ParsedServerConfig }>,
+  readServerKey: ServerKeyReader,
+): Promise<Record<string, Record<string, string>> | undefined> {
+  const bound = new Map(
+    servers.flatMap(({ serverName, config }) =>
+      config.agentKey ? [[serverName, config] as const] : [],
+    ),
+  );
+  if (bound.size === 0) return userMCPAuthMap;
+  const entries = await Promise.all(
+    [...bound].map(async ([serverName, server]) => {
+      const readOwn = async () => getServerCustomUserVars(userMCPAuthMap, serverName);
+      const values = await findAgentServerKey({ serverName, server, readServerKey, readOwn });
+      return [`${Constants.mcp_prefix}${serverName}`, values ?? {}] as const;
+    }),
+  );
+  return { ...userMCPAuthMap, ...Object.fromEntries(entries) };
+}
+
+/**
+ * Reads the values a user has saved for one server right before a tool call. A running turn holds
+ * the values it started with, and the user may have changed or deleted them since. Throws when
+ * they cannot be read or a required one is gone, so the call never goes out with older values.
+ */
+export async function loadCurrentUserVars({
+  userId,
+  serverName,
+  serverConfig,
+  readServerKey,
+  findPluginAuthsByKeys,
+}: {
+  userId: string;
+  serverName: string;
+  serverConfig: ParsedServerConfig;
+  /** Reads the key of an agent, for a configuration that is bound to one. */
+  readServerKey?: ServerKeyReader;
+  findPluginAuthsByKeys: PluginAuthMethods['findPluginAuthsByKeys'];
+}): Promise<Record<string, string>> {
+  const readOwn = async (): Promise<Record<string, string> | undefined> => {
+    try {
+      /** A server with variables of its own has values as a rule, so no look at the store first. */
+      const auths =
+        (await getRunSecrets()?.servers.values([`${Constants.mcp_prefix}${serverName}`])) ??
+        (await getUserMCPAuthMap({
+          userId,
+          servers: [serverName],
+          findPluginAuthsByKeys,
+          throwOnError: true,
+        }));
+      return getServerCustomUserVars(auths, serverName);
+    } catch {
+      throw new McpError(
+        ErrorCode.InternalError,
+        `The values saved for MCP server "${serverName}" could not be read. Try again.`,
+      );
+    }
+  };
+  const saved = serverConfig.agentKey
+    ? await loadAgentServerKey({ serverName, server: serverConfig, readServerKey, readOwn })
+    : await readOwn();
+  const missing = getMissingCustomUserVars(serverConfig, saved);
+  if (missing.length > 0) {
+    throw new McpError(
+      ErrorCode.InvalidRequest,
+      `MCP server "${serverName}" requires user-provided variable(s) [${missing.join(', ')}] which are not set`,
+    );
+  }
+  return saved ?? {};
 }
 
 export async function getUserMCPAuthMap({
@@ -109,4 +257,71 @@ export async function getUserMCPAuthMap({
   }
 
   return allMcpCustomUserVars;
+}
+
+/** One customUserVars change: a string replaces the stored value, `null` clears it. */
+export type MCPAuthEntry = [field: string, value: string | null];
+
+/**
+ * Reduces a customUserVars save to the fields it changes. A non-empty string replaces the stored
+ * value and `null` clears it; an empty or missing value keeps what is stored, so a form that
+ * submits every field cannot erase the ones the user left untouched. The body is untrusted, so
+ * any value other than a string or `null` is dropped too.
+ */
+export function getMCPAuthEntries(auth: TUpdateUserPlugins['auth']): MCPAuthEntry[] {
+  const entries: MCPAuthEntry[] = [];
+  if (auth == null || typeof auth !== 'object' || Array.isArray(auth)) {
+    return entries;
+  }
+  for (const [field, value] of Object.entries(auth)) {
+    if (field.startsWith('LIBRECHAT_')) {
+      continue;
+    }
+    if (value === null || (typeof value === 'string' && value !== '')) {
+      entries.push([field, value]);
+    }
+  }
+  return entries;
+}
+
+/** Reject reserved credential names before the plugin controller changes any state. */
+export const rejectReservedPluginAuth: RequestHandler = (req, res, next) => {
+  const auth = req.body?.auth;
+  if (
+    auth &&
+    typeof auth === 'object' &&
+    !Array.isArray(auth) &&
+    Object.keys(auth).some((field) => field.startsWith('LIBRECHAT_'))
+  ) {
+    res.status(400).json({ error: 'Reserved credential name' });
+    return;
+  }
+  next();
+};
+
+/** Stores and clears one MCP server's customUserVars; both return the error instead of throwing. */
+export interface MCPAuthWriter<T> {
+  update: (field: string, value: string) => Promise<T | Error>;
+  /** Must delete the field for this server only: servers can share a variable name. */
+  remove: (field: string) => Promise<T | Error>;
+}
+
+/**
+ * Applies a customUserVars save in order. A failed field does not stop the rest, so every
+ * committed write is in `results` for the authorization fence; `error` is the last failure.
+ */
+export async function saveMCPAuthEntries<T>(
+  entries: MCPAuthEntry[],
+  writer: MCPAuthWriter<T>,
+): Promise<{ results: Array<T | Error>; error?: Error }> {
+  const results: Array<T | Error> = [];
+  let error: Error | undefined;
+  for (const [field, value] of entries) {
+    const result = value === null ? await writer.remove(field) : await writer.update(field, value);
+    if (result instanceof Error) {
+      error = result;
+    }
+    results.push(result);
+  }
+  return error ? { results, error } : { results };
 }

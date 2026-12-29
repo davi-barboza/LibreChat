@@ -7,11 +7,13 @@ import type {
   UseMutationResult,
   QueryObserverResult,
 } from '@tanstack/react-query';
+import type { z } from 'zod';
 import type { MCPReinitializeResponse } from '../types/mcpServers';
 import { Constants, initialModelsConfig } from '../config';
 import * as permissions from '../accessPermissions';
 import { ResourceType } from '../accessPermissions';
 import * as dataService from '../data-service';
+import { ContentTypes } from '../types/runs';
 import * as m from '../types/mutations';
 import * as q from '../types/queries';
 import { QueryKeys } from '../keys';
@@ -78,7 +80,7 @@ export const useGetConversationByIdQuery = (
 
 export const useUpdateMessageMutation = (
   id: string,
-): UseMutationResult<unknown, unknown, t.TUpdateMessageRequest, unknown> => {
+): UseMutationResult<t.TUpdatedMessage, unknown, t.TUpdateMessageRequest, unknown> => {
   const queryClient = useQueryClient();
   return useMutation((payload: t.TUpdateMessageRequest) => dataService.updateMessage(payload), {
     onSuccess: () => {
@@ -89,7 +91,7 @@ export const useUpdateMessageMutation = (
 
 export const useUpdateMessageContentMutation = (
   conversationId: string,
-): UseMutationResult<unknown, unknown, t.TUpdateMessageContent, unknown> => {
+): UseMutationResult<t.TUpdatedMessage, unknown, t.TUpdateMessageContent, unknown> => {
   const queryClient = useQueryClient();
   return useMutation(
     (payload: t.TUpdateMessageContent) => dataService.updateMessageContent(payload),
@@ -101,50 +103,13 @@ export const useUpdateMessageContentMutation = (
   );
 };
 
-/** Details from the previous credential cannot authorize a selected assistant while keys refresh. */
 async function invalidateUserKey(queryClient: QueryClient, name?: string): Promise<void> {
   const keyScope = name == null ? [QueryKeys.name] : [QueryKeys.name, name];
-  const assistantScope = name == null || s.isAssistantsEndpoint(name);
-  const detailKey = name == null ? [QueryKeys.assistant] : [QueryKeys.assistant, name];
-  const listKey = name == null ? [QueryKeys.assistants] : [QueryKeys.assistants, name];
-  if (assistantScope) {
-    void queryClient.cancelQueries(detailKey);
-    void queryClient.cancelQueries(listKey);
-    void queryClient.invalidateQueries(detailKey, { refetchType: 'none' });
-    void queryClient.invalidateQueries(listKey, { refetchType: 'none' });
-  }
   void queryClient.cancelQueries(keyScope);
   const keys = queryClient.invalidateQueries(keyScope);
   void queryClient.invalidateQueries([QueryKeys.models]);
   void queryClient.invalidateQueries([QueryKeys.tokenConfig]);
   await keys;
-  if (assistantScope) {
-    const endpoints = queryClient.getQueryData<t.TEndpointsConfig>([QueryKeys.endpoints]);
-    const credentialsReady = (endpoint: unknown): boolean => {
-      if (typeof endpoint !== 'string' || !endpoints?.[endpoint]) return false;
-      const config = endpoints[endpoint];
-      if (!config?.userProvide && !config?.userProvideURL) return true;
-      const key = queryClient.getQueryState<t.TCheckUserKeyResponse>([QueryKeys.name, endpoint]);
-      const expiry = key?.data?.expiresAt;
-      return (
-        key?.status === 'success' &&
-        !key.isInvalidated &&
-        !!expiry &&
-        (expiry === 'never' || new Date(expiry).getTime() > Date.now())
-      );
-    };
-    await queryClient.refetchQueries(
-      {
-        type: 'active',
-        predicate: (query) =>
-          (query.queryKey[0] === QueryKeys.assistant ||
-            query.queryKey[0] === QueryKeys.assistants) &&
-          (name == null || query.queryKey[1] === name) &&
-          credentialsReady(query.queryKey[1]),
-      },
-      { cancelRefetch: false },
-    );
-  }
 }
 
 export const useUpdateUserKeysMutation = (): UseMutationResult<
@@ -159,9 +124,13 @@ export const useUpdateUserKeysMutation = (): UseMutationResult<
   });
 };
 
-export const useClearConversationsMutation = (): UseMutationResult<unknown> => {
+export const useClearConversationsMutation = (): UseMutationResult<
+  t.TDeleteConversationResponse,
+  unknown,
+  t.TClearConversationsRequest
+> => {
   const queryClient = useQueryClient();
-  return useMutation(() => dataService.clearAllConversations(), {
+  return useMutation((payload) => dataService.clearAllConversations(payload), {
     onSuccess: () => {
       queryClient.invalidateQueries([QueryKeys.allConversations]);
       queryClient.invalidateQueries([QueryKeys.pinnedConversations]);
@@ -193,16 +162,7 @@ export const useRevokeUserKeyMutation = (name: string): UseMutationResult<unknow
   const mutation = useMutation<unknown, unknown, KeyRevocation>(
     (variables) => dataService.revokeUserKey(variables.name),
     {
-      onSuccess: (_data, variables) => {
-        const invalidated = invalidateUserKey(queryClient, variables.name);
-        if (s.isAssistantsEndpoint(variables.name)) {
-          queryClient.invalidateQueries([QueryKeys.assistantDocs]);
-          queryClient.invalidateQueries([QueryKeys.mcpTools]);
-          queryClient.invalidateQueries([QueryKeys.actions]);
-          queryClient.invalidateQueries([QueryKeys.tools]);
-        }
-        return invalidated;
-      },
+      onSuccess: (_data, variables) => invalidateUserKey(queryClient, variables.name),
     },
   );
   const { mutate: revoke, mutateAsync: revokeAsync } = mutation;
@@ -224,7 +184,6 @@ export const useRevokeAllUserKeysMutation = (): UseMutationResult<unknown> => {
   return useMutation(() => dataService.revokeAllUserKeys(), {
     onSuccess: () => {
       const invalidated = invalidateUserKey(queryClient);
-      queryClient.invalidateQueries([QueryKeys.assistantDocs]);
       queryClient.invalidateQueries([QueryKeys.mcpTools]);
       queryClient.invalidateQueries([QueryKeys.actions]);
       queryClient.invalidateQueries([QueryKeys.tools]);
@@ -422,9 +381,60 @@ export const useUpdateFeedbackMutation = (
     (payload: t.TUpdateFeedbackRequest) =>
       dataService.updateFeedback(conversationId, messageId, payload),
     {
-      onSuccess: () => {
-        queryClient.invalidateQueries([QueryKeys.messages, messageId]);
+      onSuccess: ({ conversationId, messageId, feedback }) => {
+        queryClient.setQueryData<z.input<typeof s.tMessageSchema>[]>(
+          [QueryKeys.messages, conversationId],
+          (messages) => {
+            if (!messages) {
+              return undefined;
+            }
+            const index = messages.findIndex((message) => message.messageId === messageId);
+            if (index < 0) {
+              return undefined;
+            }
+            const updated = messages.slice();
+            updated[index] = { ...messages[index], feedback: feedback ?? undefined };
+            return updated;
+          },
+        );
       },
+    },
+  );
+};
+
+/** Shows an accepted tool call as fine at once, and takes that back when it cannot be saved. */
+export const useAcceptRatingMutation = (
+  conversationId: string,
+  messageId: string,
+): UseMutationResult<void, Error, t.TAcceptRatingRequest> => {
+  const queryClient = useQueryClient();
+  const accept = ({ toolCallId, stepId }: t.TAcceptRatingRequest, accepted: boolean): void => {
+    queryClient.setQueryData<s.TMessage[]>([QueryKeys.messages, conversationId], (messages) =>
+      messages?.map((message) => {
+        if (message.messageId !== messageId || !message.content) {
+          return message;
+        }
+        const content = message.content.map((part) => {
+          if (part?.type !== ContentTypes.TOOL_CALL) {
+            return part;
+          }
+          const call = part.tool_call;
+          const step = 'stepId' in call ? call.stepId : undefined;
+          const same = call.id === toolCallId && step === stepId;
+          return same && call.rating
+            ? { ...part, tool_call: { ...call, rating: { ...call.rating, accepted } } }
+            : part;
+        });
+        return { ...message, content };
+      }),
+    );
+  };
+  return useMutation(
+    (payload: t.TAcceptRatingRequest) =>
+      dataService.acceptRating(conversationId, messageId, payload),
+    {
+      onMutate: (payload) => accept(payload, true),
+      onError: (_error, payload) => accept(payload, false),
     },
   );
 };

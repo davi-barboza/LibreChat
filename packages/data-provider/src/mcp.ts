@@ -2,6 +2,9 @@ import { z } from 'zod';
 import { TokenExchangeMethodEnum } from './types/agents';
 import { extractEnvVariable } from './utils';
 
+export const DEFAULT_MCP_RESENDS = 5;
+export const DEFAULT_MCP_RESEND_DELAY_MS = 1_000;
+
 /**
  * Upper bound on a stored MCP `iconPath` (URL or data URI). Enforced by
  * `sanitizeMcpIconPath`, not a schema `.max()`, so re-submitting a server whose
@@ -70,6 +73,10 @@ const OAuthOptionsBaseSchema = z.object({
     .optional(),
   /** Token exchange method */
   token_exchange_method: z.nativeEnum(TokenExchangeMethodEnum).optional(),
+  /** Token endpoint auth method to request when dynamically registering a client. */
+  registration_token_endpoint_auth_method: z
+    .enum(['none', 'client_secret_basic', 'client_secret_post'])
+    .optional(),
   /** Supported grant types (defaults to ['authorization_code', 'refresh_token']) */
   grant_types_supported: z.array(z.string()).optional(),
   /** Supported token endpoint authentication methods (defaults to ['client_secret_basic', 'client_secret_post']) */
@@ -138,6 +145,27 @@ const OAuthOptionsBaseSchema = z.object({
    * from user-managed servers.
    */
   send_resource_parameter: z.boolean().optional(),
+  /**
+   * Whether to omit the OIDC `prompt=consent` query parameter that `@modelcontextprotocol/sdk`
+   * appends to `/authorize` whenever `scope` includes `offline_access`.
+   *
+   * Default: `false`. Authorization servers such as Microsoft Entra ID reject forced user
+   * consent (`AADSTS90094`) in tenants where user consent is restricted even after an admin
+   * has already granted consent. Any `prompt` explicitly present on `authorization_url` is
+   * still preserved without duplication.
+   *
+   * This field is only accepted from trusted/admin MCP configuration and is rejected from
+   * user-managed servers.
+   */
+  skip_offline_access_consent_prompt: z.boolean().optional(),
+  /**
+   * With `protocol: auto`, a sign-in is refused if its provider cannot be confirmed: its metadata
+   * names another issuer that does not list the same addresses, or the callback does not name the
+   * expected one. `true` excepts a server whose provider the admin trusts. Default: `false`.
+   *
+   * Only for `librechat.yaml` and the admin's configuration; rejected from user-managed servers.
+   */
+  skip_issuer_check: z.boolean().optional(),
   /** OAuth revocation endpoint (optional - can be auto-discovered) */
   revocation_endpoint: z
     .string()
@@ -175,6 +203,8 @@ const UserOAuthOptionsSchema = OAuthOptionsBaseSchema.omit({
   audience: true,
   forward_audience_on_refresh: true,
   send_resource_parameter: true,
+  skip_offline_access_consent_prompt: true,
+  skip_issuer_check: true,
   client_secretPreview: true,
 })
   .extend({
@@ -185,6 +215,8 @@ const UserOAuthOptionsSchema = OAuthOptionsBaseSchema.omit({
     audience: z.never().optional(),
     forward_audience_on_refresh: z.never().optional(),
     send_resource_parameter: z.never().optional(),
+    skip_offline_access_consent_prompt: z.never().optional(),
+    skip_issuer_check: z.never().optional(),
   })
   .superRefine(validateOAuthClientCredentials);
 
@@ -235,11 +267,62 @@ const DeclaredToolPropertySchema = z
   })
   .strict();
 
+/** Validates that a string compiles to a valid regular expression. */
+const isValidRegex = (value: string): boolean => {
+  try {
+    new RegExp(value);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * A single tool-filter matcher: either an exact tool name or a regular
+ * expression wrapped in `{ regex: "..." }`. Matching is performed against the
+ * server's original (un-prefixed) tool names. Regex patterns are validated at
+ * parse time so misconfigurations surface immediately on config load.
+ */
+export const ToolFilterPatternSchema = z.union([
+  z.string().min(1),
+  z
+    .object({
+      regex: z.string().min(1).refine(isValidRegex, {
+        message: 'Invalid regular expression pattern',
+      }),
+    })
+    .strict(),
+]);
+
+/**
+ * Optional allow/block filtering of the tools an MCP server exposes.
+ * `include` is applied first (allowlist), then `exclude` (blocklist).
+ * An absent or empty filter exposes every tool (backward compatible).
+ */
+export const ToolFilterSchema = z
+  .object({
+    /** Allowlist: only tools matching at least one entry are kept. */
+    include: z.array(ToolFilterPatternSchema).optional(),
+    /** Blocklist: tools matching any entry are removed (after `include`). */
+    exclude: z.array(ToolFilterPatternSchema).optional(),
+  })
+  .strict();
+
+export type ToolFilterPattern = z.infer<typeof ToolFilterPatternSchema>;
+export type ToolFilter = z.infer<typeof ToolFilterSchema>;
+
 const BaseOptionsSchema = z.object({
   /** Display name for the MCP server */
   title: z.string().regex(MCP_SERVER_TITLE_PATTERN, MCP_SERVER_TITLE_ERROR).optional(),
   /** Description of the MCP server */
   description: z.string().optional(),
+  /** Optional support contact displayed to users of the MCP server */
+  support_contact: z
+    .object({
+      name: z.string().optional(),
+      email: z.union([z.literal(''), z.string().email()]).optional(),
+    })
+    .optional(),
   /**
    * Controls whether the MCP server is initialized during application startup.
    * - true (default): Server is initialized during app startup and included in app-level connections
@@ -248,7 +331,37 @@ const BaseOptionsSchema = z.object({
    */
   startup: z.boolean().optional(),
   iconPath: z.string().optional(),
+  /**
+   * Which revisions of the MCP protocol are used with a `streamable-http` or `stdio` server.
+   * - legacy (default): those before 2026-07-28
+   * - auto: the server is asked first. 2026-07-28 if it speaks that, otherwise as with `legacy`.
+   *   A `stdio` program may be started twice for the question.
+   */
+  protocol: z.enum(['legacy', 'auto']).optional(),
+  /** How long (ms) a request waits for an answer. A progress report starts it again. Default: 60_000. */
   timeout: z.number().int().nonnegative().optional(),
+  /**
+   * How long (ms) one tool call may take in total while the server keeps reporting progress.
+   * A value below `timeout` counts as `timeout`. Default: 600_000 (10 min).
+   */
+  maxTimeout: z
+    .number()
+    .int()
+    .positive()
+    .max(24 * 60 * 60_000)
+    .optional(),
+  /**
+   * With `protocol: auto`, a server may answer a tool call with "send it again", without a question
+   * for the person. All of it counts towards `maxTimeout`.
+   */
+  resend: z
+    .object({
+      /** How often one answer to a call is followed this way. `0` never sends it again. */
+      max: z.number().int().nonnegative().max(1_000).default(DEFAULT_MCP_RESENDS),
+      /** How long (ms) to wait before each time. */
+      delay: z.number().int().min(100).max(60_000).default(DEFAULT_MCP_RESEND_DELAY_MS),
+    })
+    .optional(),
   /** Timeout (ms) for the long-lived SSE GET stream body before undici aborts it. Default: 300_000 (5 min). */
   sseReadTimeout: z.number().int().positive().optional(),
   initTimeout: z.number().int().nonnegative().optional(),
@@ -282,6 +395,21 @@ const BaseOptionsSchema = z.object({
    */
   chatMenu: z.boolean().optional(),
   /**
+   * Optional filtering of the tools this server exposes to the model, used to
+   * reduce context-window consumption from large tool sets. `include` (allowlist)
+   * is applied first, then `exclude` (blocklist). Each entry is an exact tool
+   * name or a `{ regex: "..." }` pattern. Omitting this exposes all tools.
+   */
+  toolFilter: ToolFilterSchema.optional(),
+  /**
+   * When `true`, omits top-level `""` (empty-string) tool arguments whose keys
+   * are provably optional in the tool's input schema before invoking the server.
+   * Helps with models that pad unused optional fields with `""` when the server
+   * rejects empty values. Defaults to `false` (pass-through) to preserve servers
+   * where `""` is a meaningful optional value.
+   */
+  omitEmptyOptionalArgs: z.boolean().optional(),
+  /**
    * Controls server instruction behavior:
    * - undefined/not set: No instructions included (default)
    * - true: Use server-provided instructions
@@ -296,9 +424,10 @@ const BaseOptionsSchema = z.object({
   /**
    * When an OAuth server asks the user to sign in:
    * - `on_start` (default): when the conversation turn starts
-   * - `on_use`: when the agent first calls one of the server's tools, as long as every
-   *   tool the agent selected from it is deferred (`defer_loading`) and the server declares
-   *   an `oauthToolCatalog`
+   * - `on_use`: when the agent first needs the server. If every tool the agent selected from
+   *   it is deferred (`defer_loading`) and the server declares an `oauthToolCatalog`, that is
+   *   its first call to one of those tools. Otherwise the agent gets one tool that asks the
+   *   user to sign in, and the server's tools once they have
    */
   oauthPrompt: z.enum(['on_start', 'on_use']).optional(),
   /**
@@ -353,6 +482,17 @@ const BaseOptionsSchema = z.object({
       custom_header: z.string().optional(),
     })
     .optional(),
+  /**
+   * Optional per-server policy for transferring embedded MCP binary resources
+   * (`resource.blob`) into file storage and the code execution environment.
+   * Requires `mcpSettings.fileTransfer.enabled: true` globally.
+   */
+  fileTransfer: z
+    .object({
+      enabled: z.boolean().optional(),
+      allowedMimeTypes: z.array(z.string().trim().min(1)).max(100).optional(),
+    })
+    .optional(),
   customUserVars: z
     .record(
       z.string(),
@@ -365,10 +505,28 @@ const BaseOptionsSchema = z.object({
          * values (e.g. username, project key, base URL) to render as plain text.
          */
         sensitive: z.boolean().optional(),
+        /**
+         * When true the server keeps its tools while the variable is unset, for example to
+         * let a user replace a shared credential with their own. Defaults to required. Has no
+         * effect on a variable used in the URL's host or in `oauth`.
+         */
+        optional: z.boolean().optional(),
       }),
     )
     .optional(),
 });
+
+/**
+ * The protocol of an address. A failed `url()` check does not stop the `refine` after it, and the
+ * error `new URL` throws there carries the whole address, so one without it is thrown instead.
+ */
+const protocolOf = (value: string): string => {
+  try {
+    return new URL(value).protocol;
+  } catch {
+    throw new TypeError('Invalid URL');
+  }
+};
 
 const ProxyUrlSchema = z
   .string()
@@ -376,7 +534,7 @@ const ProxyUrlSchema = z
   .pipe(z.string().url())
   .refine(
     (val: string) => {
-      const protocol = new URL(val).protocol;
+      const protocol = protocolOf(val);
       return (
         protocol === 'http:' ||
         protocol === 'https:' ||
@@ -479,7 +637,7 @@ export const WebSocketOptionsSchema = BaseOptionsSchema.extend({
     .pipe(z.string().url())
     .refine(
       (val: string) => {
-        const protocol = new URL(val).protocol;
+        const protocol = protocolOf(val);
         return protocol === 'ws:' || protocol === 'wss:';
       },
       {
@@ -514,7 +672,7 @@ export const SSEOptionsSchema = BaseOptionsSchema.extend({
     .pipe(z.string().url())
     .refine(
       (val: string) => {
-        const protocol = new URL(val).protocol;
+        const protocol = protocolOf(val);
         return protocol !== 'ws:' && protocol !== 'wss:';
       },
       {
@@ -549,7 +707,7 @@ export const StreamableHTTPOptionsSchema = BaseOptionsSchema.extend({
     .pipe(z.string().url())
     .refine(
       (val: string) => {
-        const protocol = new URL(val).protocol;
+        const protocol = protocolOf(val);
         return protocol !== 'ws:' && protocol !== 'wss:';
       },
       {
@@ -575,7 +733,10 @@ export type MCPOptions = z.infer<typeof MCPOptionsSchema>;
 const omitServerManagedFields = <T extends z.ZodObject<z.ZodRawShape>>(schema: T) =>
   schema.omit({
     startup: true,
+    protocol: true,
     timeout: true,
+    maxTimeout: true,
+    resend: true,
     sseReadTimeout: true,
     initTimeout: true,
     oauthRefreshWaitTimeout: true,
@@ -588,6 +749,9 @@ const omitServerManagedFields = <T extends z.ZodObject<z.ZodRawShape>>(schema: T
     oauthToolCatalog: true,
     customUserVars: true,
     oauth_headers: true,
+    toolFilter: true,
+    omitEmptyOptionalArgs: true,
+    fileTransfer: true,
   });
 
 const userManagedServerFields = <T extends z.ZodObject<z.ZodRawShape>>(schema: T) =>

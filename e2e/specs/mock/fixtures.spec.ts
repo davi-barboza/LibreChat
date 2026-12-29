@@ -1,5 +1,10 @@
+import fs from 'node:fs';
+import tls from 'node:tls';
+import path from 'node:path';
 import type { Page, Route } from '@playwright/test';
 import { closeContext, expect, test, unroute } from './fixtures';
+import { unguardedRoutes } from '../../setup/routes';
+import { GIT_HOST_URL } from './git.helpers';
 
 const CONFIG_PATH = '/api/config';
 
@@ -106,18 +111,56 @@ test.describe('route removal', () => {
   });
 });
 
+test.describe('specs that fetch in a route handler', () => {
+  test('every one of them uses the fixtures', () => {
+    const { file, project } = test.info();
+    /** This file spells the broken forms out in the test below. */
+    const unguarded = unguardedRoutes(project.testDir).filter(
+      (line) => !line.startsWith(path.basename(file)),
+    );
+    expect(unguarded).toEqual([]);
+  });
+
+  test('a spec that does without them is named, also when only its helper fetches', () => {
+    const dir = test.info().outputPath('specs');
+    const own = "import { expect, test } from '@playwright/test';\n";
+    const shared = "import { expect, test } from './fixtures';\n";
+    const handler = 'export const answer = (route) => route.fetch();\n';
+    const files = {
+      'fixtures.ts': '/** `route.fetch()` */\n',
+      'mocks.ts': handler,
+      'direct.spec.ts': own + handler,
+      'indirect.spec.ts': `${own}import { answer } from './mocks';\n`,
+      'unrouted.spec.ts': `${shared}${handler}await page.unroute('**');\n`,
+      'closed.spec.ts': `${shared}${handler}const other = await browser.newContext();\nawait other.close();\n`,
+      'guarded.spec.ts': shared + handler,
+      'plain.spec.ts': `${own}await page.unroute('**');\n`,
+    };
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [name, source] of Object.entries(files)) {
+      fs.writeFileSync(path.join(dir, name), source);
+    }
+
+    expect(unguardedRoutes(dir).map((line) => line.split(' ')[0])).toEqual([
+      'closed.spec.ts',
+      'direct.spec.ts',
+      'indirect.spec.ts',
+      'unrouted.spec.ts',
+    ]);
+  });
+});
+
 /** The servers every mock profile starts, each at the route its readiness check probes. */
 const port = (name: string, fallback: string) => process.env[name] || fallback;
 const HARNESS_SERVERS = [
   CONFIG_PATH,
   `http://127.0.0.1:${port('E2E_LABEL_PORT', '8889')}/`,
-  `http://127.0.0.1:${port('E2E_ASSISTANTS_PORT', '8890')}/`,
   `http://127.0.0.1:${port('E2E_FLUX_PORT', '8794')}/`,
   `http://127.0.0.1:${port('E2E_CODE_API_PORT', '8790')}/health`,
   `http://127.0.0.1:${port('E2E_RAG_API_PORT', '8791')}/health`,
   `http://127.0.0.1:${port('E2E_MCP_HTTP_PORT', '8765')}/`,
   `http://127.0.0.1:${port('E2E_MCP_OAUTH_PORT', '8767')}/`,
-  `https://localhost:${port('E2E_GIT_HOST_PORT', '8793')}/`,
+  `${GIT_HOST_URL}/`,
 ];
 
 test.describe('harness connections', () => {
@@ -135,5 +178,32 @@ test.describe('harness connections', () => {
       expect(headers.connection, url).toBe('keep-alive');
       expect(headers['keep-alive'], url).toBeUndefined();
     }
+  });
+
+  /** A loaded machine can hold the worker up between its first TLS message and the request taking
+   *  the socket, long enough for the server's reply to arrive (see `GIT_HOST_URL`). */
+  test('the fake git host answers a worker that stalls while it connects', async ({ request }) => {
+    const { connect } = tls;
+    let stalls = 0;
+    const stalling = new Proxy(connect, {
+      apply(target, self, args) {
+        const socket: tls.TLSSocket = Reflect.apply(target, self, args);
+        return socket.once('connect', () => {
+          stalls += 1;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+        });
+      },
+    });
+    Reflect.set(tls, 'connect', stalling);
+    try {
+      /** An earlier request may have left one idle connection to reuse; the others open their own. */
+      const responses = await Promise.all(
+        Array.from({ length: 4 }, () => request.get(`${GIT_HOST_URL}/`)),
+      );
+      expect(responses.map((response) => response.status())).toEqual([200, 200, 200, 200]);
+    } finally {
+      Reflect.set(tls, 'connect', connect);
+    }
+    expect(stalls).toBeGreaterThan(0);
   });
 });

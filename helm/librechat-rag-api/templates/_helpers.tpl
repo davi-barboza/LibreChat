@@ -45,3 +45,15 @@ RAG Selector labels
 app.kubernetes.io/name: {{ include "rag.fullname" . }}-rag
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{/*
+Create the name of the service account to use
+*/}}
+{{- define "rag.serviceAccountName" -}}
+{{- $account := default dict .Values.serviceAccount }}
+{{- if $account.create }}
+{{- default (include "rag.fullname" .) $account.name }}
+{{- else }}
+{{- default "default" $account.name }}
+{{- end }}
+{{- end }}

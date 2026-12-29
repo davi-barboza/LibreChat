@@ -9,8 +9,13 @@ import type {
   SharedSlackRoute,
   SharedSlackRouteLookup,
   SharedSlackAppSecurity,
+  SharedSlackSignedRequest,
+  SharedSlackSigner,
+  SlackHomeSnapshot,
+  SlackAgentSwitchResult,
 } from 'librechat-data-provider';
 import type { SharedGatewayConfig } from '../config';
+import { slackHomeSnapshotSchema, slackAgentSwitchResultSchema } from '../client';
 import { ServiceClient } from '../transport';
 
 const identifier = z
@@ -20,6 +25,7 @@ const identifier = z
   .regex(/^[\w-]+$/);
 const bootstrapSchema = z.object({
   gateway: channelGatewayWirePolicySchema,
+  messageAdapter: z.boolean().default(false),
   workers: sharedSlackGatewayWirePolicySchema,
 });
 const appSecuritySchema = z.object({
@@ -27,6 +33,10 @@ const appSecuritySchema = z.object({
   appId: identifier,
   signingSecret: z.string().min(1).max(512),
 });
+const signerSchema = z.discriminatedUnion('signed', [
+  z.object({ signed: z.literal(false), held: z.boolean().optional() }),
+  z.object({ signed: z.literal(true), appId: identifier.optional() }),
+]);
 const scopeSchema = z.object({ tenantId: tenantIdSchema, channelId: identifier });
 const workspaceSchema = z.object({
   tenantId: tenantIdSchema.optional(),
@@ -57,7 +67,10 @@ export class WorkspaceClient extends ServiceClient {
     super(config, transport);
   }
   async bootstrap(signal?: AbortSignal): Promise<SharedSlackGatewayBootstrap> {
-    const result = bootstrapSchema.parse(await this.request<unknown>(root, undefined, signal));
+    /* The server puts addresses without an app ID in a manifest only after this check-in. */
+    const result = bootstrapSchema.parse(
+      await this.request<unknown>(`${root}?tenantAddresses=1`, undefined, signal),
+    );
     if (
       result.gateway.transport !== 'webhook' ||
       (this.config.SLACK_TRANSPORT && this.config.SLACK_TRANSPORT !== 'webhook')
@@ -76,6 +89,12 @@ export class WorkspaceClient extends ServiceClient {
     if (result.tenantId !== tenantId || result.appId !== appId)
       throw new Error('Slack application scope changed');
     return result;
+  }
+  async signer(input: SharedSlackSignedRequest, signal?: AbortSignal): Promise<SharedSlackSigner> {
+    /* Says that this gateway answers a held check; a server that does not hold any ignores it. */
+    return signerSchema.parse(
+      await this.request<unknown>(`${root}/signer?heldChecks=1`, input, signal),
+    );
   }
   async route(
     tenantId: string,
@@ -102,5 +121,30 @@ export class WorkspaceClient extends ServiceClient {
     signal?: AbortSignal,
   ): Promise<void> {
     await this.request(`${root}/lifecycle`, { tenantId, appId, teamId }, signal, true);
+  }
+  async home(
+    tenantId: string,
+    input: { appId: string; teamId: string; externalUserId: string },
+    signal?: AbortSignal,
+  ): Promise<SlackHomeSnapshot> {
+    return slackHomeSnapshotSchema.parse(
+      await this.request<unknown>(`${root}/home`, { tenantId, ...input }, signal),
+    );
+  }
+  async switchAgent(
+    tenantId: string,
+    input: {
+      appId: string;
+      teamId: string;
+      externalUserId: string;
+      channelId?: string;
+      query?: string;
+      reset?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<SlackAgentSwitchResult> {
+    return slackAgentSwitchResultSchema.parse(
+      await this.request<unknown>(`${root}/agent`, { tenantId, ...input }, signal),
+    );
   }
 }

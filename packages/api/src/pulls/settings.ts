@@ -1,9 +1,33 @@
 import { PULL_REQUEST_PROVIDERS } from 'librechat-data-provider';
 import type { PullRequestProvider, TAgentsEndpoint } from 'librechat-data-provider';
+import type { AppConfig } from '@librechat/data-schemas';
+import type { GitHubIntegration } from '~/integrations/settings';
+import { assumeReferences, resolveTokenReference } from './reference';
+import { resolveGitHubIntegration } from '~/integrations/settings';
+export { resolveTokenReference } from './reference';
 
-export type PullRequestSettings = NonNullable<TAgentsEndpoint['pullRequests']>;
+export type PullRequestSettings = Partial<NonNullable<TAgentsEndpoint['pullRequests']>> & {
+  integrations?: AppConfig['integrations'];
+};
 
-const TOKEN_REFERENCE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
+export function supportsIntegrationPulls(
+  settings: PullRequestSettings | undefined,
+  host: string,
+): boolean {
+  return (
+    settings?.enabled !== false &&
+    resolvePullRequestProvider(settings?.provider) === 'github' &&
+    host === resolvePullRequestHost(settings?.host)
+  );
+}
+
+export function pullRequestIntegration(
+  settings: PullRequestSettings,
+  env: Env,
+): GitHubIntegration | null {
+  const gh = resolveGitHubIntegration(settings.integrations, env);
+  return gh?.features.pulls && supportsIntegrationPulls(settings, gh.host) ? gh : null;
+}
 
 /**
  * Tried in order when `token` is not configured, so a deployment that already holds a token for
@@ -33,13 +57,6 @@ export function resolvePullRequestProvider(
 }
 
 type Env = Readonly<Record<string, string | undefined>>;
-
-/** Resolves `${NAME}` against the environment; the config never holds the token itself. */
-export function resolveTokenReference(reference: string | undefined, env: Env): string | null {
-  const name = reference == null ? undefined : TOKEN_REFERENCE.exec(reference)?.[1];
-  if (name == null) return null;
-  return env[name]?.trim() || null;
-}
 
 const HOST = /^(?=[a-z0-9])[a-z0-9.-]*[a-z0-9](?::[0-9]{1,5})?$/;
 
@@ -135,7 +152,11 @@ export function isPullRequestFeatureActive(
   if (provider == null || resolvePullRequestHost(settings?.host, provider) == null) return false;
   /** Users who connect their own account need no repository list: their token sees only what
    *  they can already see. */
-  if (resolvePullRequestOAuth(settings, env) != null) return true;
+  if (
+    pullRequestIntegration(settings ?? {}, env) != null ||
+    resolvePullRequestOAuth(settings, env) != null
+  )
+    return true;
   if (settings?.token == null && resolvePullRequestToken(undefined, env, provider) == null) {
     return false;
   }
@@ -146,13 +167,23 @@ export function isPullRequestFeatureActive(
 
 /**
  * What a lane recorder needs from the settings: whether to record at all, and the host whose pull
- * request links it keeps.
+ * request links it keeps. It uses no secret, and the process it runs in may hold none, so a
+ * variable that the settings name counts as set.
  */
 export function resolvePullRequestRecording(
   settings: Partial<PullRequestSettings> | null | undefined,
   env: Env,
+  integrations?: AppConfig['integrations'],
 ): { enabled: boolean; host?: string } {
-  const enabled = isPullRequestFeatureActive(settings, env);
+  const { oauthApp, app } = integrations?.github ?? {};
+  const configured = assumeReferences(env, [
+    settings?.token,
+    ...[settings?.oauth, oauthApp, app].flatMap((client) => [
+      client?.clientId,
+      client?.clientSecret,
+    ]),
+  ]);
+  const enabled = isPullRequestFeatureActive({ ...settings, integrations }, configured);
   const provider = resolvePullRequestProvider(settings?.provider);
   const host =
     enabled && provider != null ? resolvePullRequestHost(settings?.host, provider) : null;

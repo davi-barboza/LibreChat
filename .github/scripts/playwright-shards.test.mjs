@@ -1,13 +1,33 @@
 import { test } from 'node:test';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
-import { applySkip, estimate, fileSeconds, listedFiles, partition } from './playwright-shards.mjs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import {
+  configTestMatch,
+  discoverFiles,
+  estimate,
+  fileSeconds,
+  listedFiles,
+  partition,
+} from './playwright-shards.mjs';
+import { serialProjects } from '../../e2e/setup/serial.ts';
+import { specs as toolingSpecs } from '../../e2e/setup/tooling.ts';
 
 const script = fileURLToPath(new URL('./playwright-shards.mjs', import.meta.url));
 const scriptsDir = fileURLToPath(new URL('.', import.meta.url));
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 
 /** A `--list --reporter=json` report: one top-level suite per file, tests nested in describes. */
 function listing(files) {
@@ -33,7 +53,7 @@ function scratch(t) {
   return dir;
 }
 
-function plan(t, { files, timings, shard, reserve = '', skip = '' }) {
+function plan(t, { files, timings, shard, reserve = '' }) {
   const dir = scratch(t);
   writeFileSync(join(dir, 'list.json'), JSON.stringify(listing(files)));
   writeFileSync(join(dir, 'timings.json'), JSON.stringify({ files: timings }));
@@ -51,8 +71,6 @@ function plan(t, { files, timings, shard, reserve = '', skip = '' }) {
       shard,
       '--reserve',
       reserve,
-      '--skip',
-      skip,
       '--out',
       out,
     ],
@@ -145,36 +163,6 @@ test('a reservation hands the reserved shard less of the suite', () => {
   assert.deepEqual(reserved.shards.flat().sort(), Object.keys(suite).sort());
 });
 
-test('graduated skips leave the pool before planning, and never empty it', (t) => {
-  const counts = listedFiles(listing(suite));
-  const skipped = applySkip(counts, 'specs/mock/b.spec.ts specs/mock/unknown.spec.ts');
-  assert.equal(skipped.dropped, 1);
-  assert.equal(skipped.counts.has('b.spec.ts'), false);
-  assert.equal(applySkip(counts, 'specs/mock/unknown.spec.ts').dropped, 0);
-  const everything = Object.keys(suite)
-    .map((file) => `specs/mock/${file}`)
-    .join(' ');
-  assert.equal(applySkip(counts, everything).counts, counts);
-
-  const seen = [];
-  for (const shard of ['1/2', '2/2']) {
-    const result = plan(t, {
-      files: suite,
-      timings: recorded,
-      shard,
-      skip: 'specs/mock/f.spec.ts',
-    });
-    assert.match(result.stdout, /codegraph-e2e-skip: dropped 1 graduated specs/);
-    seen.push(...result.files);
-  }
-  assert.deepEqual(
-    seen.sort(),
-    Object.keys(suite)
-      .filter((file) => file !== 'f.spec.ts')
-      .sort(),
-  );
-});
-
 test('a listing with load errors, or a malformed shard, fails the plan', (t) => {
   assert.throws(
     () => listedFiles({ errors: [{ message: 'SyntaxError' }], suites: [] }),
@@ -209,6 +197,231 @@ test('a listing with load errors, or a malformed shard, fails the plan', (t) => 
     );
     assert.notEqual(result.status, 0, `${shard} ${reserve}`);
   }
+});
+
+/** The body of playwright-mock.yml's sharded run step, with its matrix fields filled in. */
+function shardStep({ shard }) {
+  const lines = readFileSync(
+    new URL('../workflows/playwright-mock.yml', import.meta.url),
+    'utf8',
+  ).split('\n');
+  const name = lines.findIndex((line) => line.trim() === "- name: Run the shard's mock-LLM e2e");
+  const run = lines.findIndex((line, i) => i > name && line.trim() === 'run: |');
+  assert.ok(name !== -1 && run !== -1, 'the sharded run step is missing');
+  const indent = lines[run + 1].search(/\S/);
+  const body = [];
+  for (const line of lines.slice(run + 1)) {
+    if (line.trim() && line.search(/\S/) < indent) {
+      break;
+    }
+    body.push(line.slice(indent));
+  }
+  const stepScript = body.join('\n').replaceAll('${{ matrix.shard }}', shard);
+  assert.doesNotMatch(
+    stepScript,
+    /\$\{\{/,
+    'the step uses an expression this test does not fill in',
+  );
+  return stepScript;
+}
+
+/**
+ * Runs the step as the runner's bash does, with `npx` stubbed and a synthetic `e2e/specs/mock`
+ * tree so static discovery exercises the real planner without touching the repo.
+ */
+function runStep(
+  t,
+  {
+    files,
+    shard,
+    reserve = '',
+    status = 0,
+    config = 'e2e/playwright.config.mock.ts',
+    redisMatch = [],
+  },
+) {
+  const dir = scratch(t);
+  mkdirSync(join(dir, '.github', 'scripts'), { recursive: true });
+  mkdirSync(join(dir, 'e2e', 'setup'), { recursive: true });
+  mkdirSync(join(dir, 'e2e', 'specs', 'mock'), { recursive: true });
+  copyFileSync(script, join(dir, '.github', 'scripts', 'playwright-shards.mjs'));
+  copyFileSync(join(repoRoot, 'e2e', 'setup', 'serial.ts'), join(dir, 'e2e', 'setup', 'serial.ts'));
+  writeFileSync(join(dir, 'e2e', 'setup', 'tooling.ts'), 'export const specs = [];\n');
+  writeFileSync(join(dir, 'e2e', 'playwright.config.mock.ts'), 'export default {};\n');
+  writeFileSync(
+    join(dir, 'e2e', 'playwright.config.redis.ts'),
+    `export default {\n  testMatch: [\n${redisMatch.map((re) => `    ${re},`).join('\n')}\n  ],\n};\n`,
+  );
+  for (const [file, count] of Object.entries(files)) {
+    const full = join(dir, 'e2e', 'specs', 'mock', file);
+    mkdirSync(dirname(full), { recursive: true });
+    const tests = Array.from({ length: count }, (_, i) => `test('t${i}', () => {});`).join('\n');
+    writeFileSync(full, `${tests}\n`);
+  }
+  /** The file the shard's timings step resolved; the step hands the run step its path. */
+  const timings = join(dir, 'timings.json');
+  writeFileSync(timings, JSON.stringify({ files: recorded }));
+  mkdirSync(join(dir, 'bin'));
+  const npx = join(dir, 'bin', 'npx');
+  writeFileSync(npx, ['#!/bin/sh', 'echo "$*" >> runs.log', `exit ${status}`, ''].join('\n'));
+  chmodSync(npx, 0o755);
+  const result = spawnSync(
+    'bash',
+    ['--noprofile', '--norc', '-eo', 'pipefail', '-c', shardStep({ shard })],
+    {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: [join(dir, 'bin'), dirname(process.execPath), process.env.PATH].join(delimiter),
+        E2E_SHARD_RESERVE: reserve,
+        E2E_CONFIG: config,
+        E2E_SHARD_TIMINGS: timings,
+      },
+    },
+  );
+  const log = join(dir, 'runs.log');
+  const runs = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+  return { status: result.status, output: result.stdout + result.stderr, runs };
+}
+
+test('a shard the plan leaves empty passes without starting Playwright', (t) => {
+  const pair = { 'a.spec.ts': 3, 'b.spec.ts': 1 };
+  const extra = runStep(t, { files: pair, shard: '3/3' });
+  assert.equal(extra.status, 0, extra.output);
+  assert.match(extra.output, /this shard drew no spec files/);
+  assert.deepEqual(extra.runs, []);
+
+  const reserved = runStep(t, { files: pair, shard: '1/2', reserve: '1:130' });
+  assert.equal(reserved.status, 0, reserved.output);
+  assert.deepEqual(reserved.runs, []);
+
+  const loaded = runStep(t, { files: pair, shard: '2/2', reserve: '1:130' });
+  assert.equal(loaded.status, 0, loaded.output);
+  assert.deepEqual(loaded.runs, [
+    'playwright test --config=e2e/playwright.config.mock.ts --test-list=e2e/.generated/shard-tests.txt',
+  ]);
+
+  /** A transport lane filters by its config testMatch. */
+  const transport = runStep(t, {
+    files: pair,
+    shard: '1/2',
+    config: 'e2e/playwright.config.redis.ts',
+    redisMatch: ['/a\\.spec\\.ts/', '/b\\.spec\\.ts/'],
+  });
+  assert.equal(transport.status, 0, transport.output);
+  assert.deepEqual(transport.runs, [
+    'playwright test --config=e2e/playwright.config.redis.ts --test-list=e2e/.generated/shard-tests.txt',
+  ]);
+});
+
+test('a shard with files still fails when its tests fail, and an empty discovery fails the plan', (t) => {
+  const failed = runStep(t, { files: suite, shard: '1/2', status: 1 });
+  assert.notEqual(failed.status, 0, failed.output);
+  assert.equal(failed.runs.length, 1);
+
+  const empty = runStep(t, { files: {}, shard: '1/2' });
+  assert.notEqual(empty.status, 0, empty.output);
+  assert.match(empty.output, /static discovery found no spec files/);
+  assert.deepEqual(empty.runs, []);
+});
+
+test('static discovery matches serialProjects() and playwright.config.redis.ts 1:1', async () => {
+  const mockDir = join(repoRoot, 'e2e', 'specs', 'mock');
+  const mockConfig = join(repoRoot, 'e2e', 'playwright.config.mock.ts');
+  const redisConfig = join(repoRoot, 'e2e', 'playwright.config.redis.ts');
+
+  const [parallelProject, serialProject] = serialProjects(
+    { name: 'chrome' },
+    mockDir,
+    toolingSpecs,
+  );
+
+  const walk = (dir, out = []) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, out);
+      } else if (entry.name.endsWith('.spec.ts')) {
+        out.push(full);
+      }
+    }
+    return out;
+  };
+  const allAbs = walk(mockDir);
+  const toRel = (abs) => abs.slice(mockDir.length + 1).replaceAll('\\', '/');
+
+  const expectedChrome = allAbs
+    .filter((file) => !parallelProject.testIgnore.test(file))
+    .map(toRel)
+    .sort();
+  const expectedSerial = allAbs
+    .filter((file) => !serialProject.testIgnore.test(file))
+    .map(toRel)
+    .sort();
+
+  const discoveredChrome = [
+    ...(await discoverFiles({ dir: mockDir, project: 'chrome', config: mockConfig })).keys(),
+  ];
+  const discoveredSerial = [
+    ...(await discoverFiles({ dir: mockDir, project: 'chrome-serial', config: mockConfig })).keys(),
+  ];
+  const discoveredAll = [
+    ...(await discoverFiles({ dir: mockDir, project: 'all', config: mockConfig })).keys(),
+  ];
+
+  assert.deepEqual(discoveredChrome, expectedChrome);
+  assert.deepEqual(discoveredSerial, expectedSerial);
+  assert.deepEqual(discoveredAll, [...expectedChrome, ...expectedSerial].sort());
+  assert.equal(
+    discoveredChrome.filter((file) => discoveredSerial.includes(file)).length,
+    0,
+    'chrome and chrome-serial must be disjoint',
+  );
+  for (const toolingFile of toolingSpecs) {
+    assert.equal(discoveredAll.includes(toolingFile), false, `tooling spec leaked: ${toolingFile}`);
+  }
+  for (const serialFile of [
+    'scenarios/projects-permissions.spec.ts',
+    'scenarios/credential-encryption.spec.ts',
+    'scenarios/icon-motion.spec.ts',
+    'scenarios/pinned-drag-rules.spec.ts',
+    'scenarios/principal-type-labels.spec.ts',
+  ]) {
+    assert.equal(
+      discoveredSerial.includes(serialFile),
+      true,
+      `expected ${serialFile} in chrome-serial`,
+    );
+    assert.equal(discoveredChrome.includes(serialFile), false, `${serialFile} leaked into chrome`);
+  }
+
+  /** Redis transport parity: configTestMatch matches the exact regexes in playwright.config.redis.ts. */
+  const redisMatchers = configTestMatch(redisConfig);
+  assert.ok(Array.isArray(redisMatchers) && redisMatchers.length > 0);
+  const expectedRedisChrome = expectedChrome.filter((rel) =>
+    redisMatchers.some((re) => re.test(join(mockDir, rel).replaceAll('\\', '/'))),
+  );
+  const expectedRedisSerial = expectedSerial.filter((rel) =>
+    redisMatchers.some((re) => re.test(join(mockDir, rel).replaceAll('\\', '/'))),
+  );
+  const discoveredRedisChrome = [
+    ...(await discoverFiles({ dir: mockDir, project: 'chrome', config: redisConfig })).keys(),
+  ];
+  const discoveredRedisSerial = [
+    ...(
+      await discoverFiles({ dir: mockDir, project: 'chrome-serial', config: redisConfig })
+    ).keys(),
+  ];
+  assert.deepEqual(discoveredRedisChrome, expectedRedisChrome);
+  assert.deepEqual(discoveredRedisSerial, expectedRedisSerial);
+  assert.ok(discoveredRedisChrome.length > 0 && discoveredRedisSerial.length > 0);
+
+  /** Invalid project fails closed. */
+  await assert.rejects(
+    () => discoverFiles({ dir: mockDir, project: 'invalid-project' }),
+    /--project must be one of/,
+  );
 });
 
 test('record sums every attempt per file from JSON reports', (t) => {

@@ -10,6 +10,7 @@ import {
   mergeUserSubmittedMessageFieldPaths,
   mergeUserSubmittedPaths,
 } from './protection';
+import { appendResolvedToolInputs, attachToolInputs, isToolInputResume } from './input';
 import { attachAskUserQuestionAnswer } from './resume';
 
 interface ResumePreflightBody {
@@ -52,6 +53,7 @@ export interface PreflightResumeContentInput {
   readonly isTemporary: boolean;
   readonly checkpointNamespace?: string;
   readonly resolvedAddedAgent: AssertResumeContentAllowedInput['resolvedAddedAgent'];
+  readonly reader?: AssertResumeContentAllowedInput['reader'];
 }
 
 export interface PreflightResumeContentResult extends ResumeUserSubmittedProvenance {
@@ -100,6 +102,7 @@ export async function preflightResumeContent(
     isTemporary,
     checkpointNamespace = '',
     resolvedAddedAgent,
+    reader,
   }: PreflightResumeContentInput,
   dependencies: ResumeContentProtectionDependencies,
 ): Promise<PreflightResumeContentResult> {
@@ -122,6 +125,12 @@ export async function preflightResumeContent(
     existingPaths: jobMetadata.userSubmittedPaths,
     existingMessageFieldPaths: jobMetadata.userSubmittedMessageFieldPaths,
   });
+  /** The answers as the reply will be saved with them. The run itself does not start from these. */
+  const inspectedContent = isToolInputResume(resumeValue)
+    ? attachToolInputs([...seedContent], {
+        resolvedToolInputs: appendResolvedToolInputs(undefined, pendingAction, resumeValue.answers),
+      })
+    : seedContent;
   const userMessage = jobMetadata.userMessage;
   const storedMessages: AssertResumeContentAllowedInput['storedMessages'] = userMessage
     ? [
@@ -136,7 +145,7 @@ export async function preflightResumeContent(
           parentMessageId: userMessage.messageId,
           isCreatedByUser: false,
           role: 'assistant',
-          content: seedContent,
+          content: inspectedContent,
           ...provenance,
         },
       ]
@@ -150,12 +159,13 @@ export async function preflightResumeContent(
       targetMessageId: userMessage?.messageId,
       user,
       storedMessages,
-      seedContent,
+      seedContent: inspectedContent,
       resumeValue,
       liveFiles,
       isTemporary,
       checkpointNamespace,
       resolvedAddedAgent,
+      reader,
     },
     dependencies,
   );

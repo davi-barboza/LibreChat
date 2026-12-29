@@ -1,0 +1,38 @@
+import { useSearchParams } from 'react-router-dom';
+import SharedBack from '~/components/Workspace/Page/Back';
+import { useUnsaved } from './unsaved';
+import { useLocalize } from '~/hooks';
+
+/** The way back to the agents list, naming the agent being edited. */
+export default function Back({
+  name,
+  onSaveAndLeave,
+  onBack,
+}: {
+  name: string;
+  /** Saves, then calls back once the save has landed. */
+  onSaveAndLeave: (leave: () => void) => void;
+  /** Set while the agent's secrets are open, and leads from them to the agent. */
+  onBack?: () => void;
+}) {
+  const localize = useLocalize();
+  const unsaved = useUnsaved();
+  const [, setParams] = useSearchParams();
+  return (
+    <SharedBack
+      parent={localize('com_ui_agents')}
+      backLabel={localize('com_agents_editor_back')}
+      name={name || localize('com_agents_editor_untitled')}
+      unsaved={unsaved}
+      onLeave={() => setParams({})}
+      onSaveAndLeave={onSaveAndLeave}
+      within={
+        onBack && {
+          name: localize('com_ui_secrets'),
+          backLabel: localize('com_ui_back_to_builder'),
+          onBack,
+        }
+      }
+    />
+  );
+}

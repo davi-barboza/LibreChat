@@ -1,14 +1,31 @@
 import { z } from 'zod';
 import type { MessageMethods } from '@librechat/data-schemas';
 import type { RequestHandler, Request } from 'express';
-import { createPrivateTextCipher } from './crypto';
+import type { UserTextKeyOptions } from './keys';
+import { createPrivateTextCipher, createUserTextCipher, isUserText } from './crypto';
 import { privateTextBinding } from './submission';
+import { createUserTextKeys } from './keys';
 
 /** Defense in depth for search hits and mutation responses that bypass normal Mongo projections. */
-export function stripPrivateMessageFields<
-  T extends { privateText?: unknown; contextMeta?: unknown },
->(message: T): Omit<T, 'privateText' | 'contextMeta'> {
-  const { privateText: _privateText, contextMeta: _contextMeta, ...publicMessage } = message;
+type PrivateField =
+  | 'privateText'
+  | 'contextMeta'
+  | 'providerItems'
+  | 'playgroundEdge'
+  | 'playgroundTurn'
+  | 'playgroundSequence';
+export function stripPrivateMessageFields<T extends Partial<Record<PrivateField, unknown>>>(
+  message: T,
+): Omit<T, PrivateField> {
+  const {
+    privateText: _privateText,
+    contextMeta: _contextMeta,
+    providerItems: _providerItems,
+    playgroundEdge: _playgroundEdge,
+    playgroundTurn: _playgroundTurn,
+    playgroundSequence: _playgroundSequence,
+    ...publicMessage
+  } = message;
   return publicMessage;
 }
 
@@ -18,10 +35,10 @@ const inputSchema = z
   })
   .strict();
 
-export function createPrivateTextView(options: {
-  read: MessageMethods['getPrivateMessageTexts'];
-  getKey(): string;
-}): RequestHandler {
+export function createPrivateTextView(
+  options: UserTextKeyOptions & { read: MessageMethods['getPrivateMessageTexts'] },
+): RequestHandler {
+  const keys = createUserTextKeys(options);
   return async (req, res) => {
     res.setHeader('Cache-Control', 'private, no-store');
     const request = req as Request & { user?: { id?: string; tenantId?: string | null } };
@@ -44,12 +61,18 @@ export function createPrivateTextView(options: {
         conversationId,
         messageIds: input.data.messageIds,
       });
-      const cipher = createPrivateTextCipher(options.getKey());
+      const shared = createPrivateTextCipher(options.getKey());
+      const key = rows.some((row) => isUserText(row.privateText))
+        ? await keys.find(userId)
+        : undefined;
+      const own = key && createUserTextCipher(key);
       const messages = rows.map((row) => {
         try {
+          const cipher = isUserText(row.privateText) ? own : shared;
+          if (!cipher) throw new Error('Private message text is unavailable.');
           const text = cipher.open(
             row.privateText,
-            privateTextBinding(userId, tenantId, { ...row, conversationId }),
+            privateTextBinding(cipher, { userId, tenantId }, { ...row, conversationId }),
           );
           return {
             messageId: row.messageId,

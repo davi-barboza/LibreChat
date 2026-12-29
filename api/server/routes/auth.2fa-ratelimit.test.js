@@ -43,6 +43,7 @@ jest.mock('~/server/controllers/AuthController', () => ({
   resetPasswordController: jest.fn((req, res) => res.status(204).end()),
   resetPasswordRequestController: jest.fn((req, res) => res.status(204).end()),
   graphTokenController: jest.fn((req, res) => res.status(204).end()),
+  sharePointDownloadController: jest.fn((req, res) => res.status(204).end()),
 }));
 
 jest.mock('~/server/controllers/TwoFactorController', () => ({
@@ -94,6 +95,7 @@ jest.mock('~/server/middleware', () => {
     logHeaders: pass,
     requireSameOrigin: pass,
     loginLimiter: pass,
+    loginRangeLimiter: pass,
     passkeyLimiter: pass,
     passkeyStepUpLimiter: pass,
     setTwoFactorTempUser: (...args) => mockSetTwoFactorTempUser(...args),

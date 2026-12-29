@@ -21,9 +21,15 @@ jest.mock('@librechat/agents', () => ({
 }));
 
 jest.mock('@librechat/api', () => ({
+  ...jest.requireActual('../__test-utils__/playground'),
+  sanitizeAzureMessages: jest.requireActual('../../../../packages/api/src/cdn/response')
+    .sanitizeAzureMessages,
+  getAzureResponseEndpoint: jest.requireActual('../../../../packages/api/src/cdn/response')
+    .getAzureResponseEndpoint,
   prepareToolCallPreviews: jest.fn(() => (messages) => Promise.resolve(messages)),
   createToolCallPartHandler: jest.fn(() => (_req, res) => res.status(404).end()),
   createSubagentAttachmentCallsHandler: jest.fn(() => (_req, res) => res.status(404).end()),
+  createAcceptRatingHandler: jest.fn(() => (_req, res) => res.status(404).end()),
   rejectToolCallPreviewWrites: (_req, _res, next) => next(),
   withMessageToolCallPreviews: (_req, message) => message,
   createPrivateTextView: jest.fn(() => (_req, _res, next) => next()),
@@ -43,8 +49,7 @@ jest.mock('@librechat/api', () => ({
     getJob: jest.fn(),
   },
   isPendingActionStale: jest.fn(() => false),
-  CHILD_THREAD_READ_ONLY_ERROR: 'Child thread is view-only.',
-  isSubagentThreadWriteBlocked: jest.fn().mockResolvedValue(false),
+  createConversationWriteGuard: () => jest.fn().mockResolvedValue(false),
   requireFeedbackEnabled: (req, res, next) => next(),
 }));
 
@@ -179,6 +184,7 @@ describe('GET /api/messages/:conversationId with real validation middleware', ()
     expect(getMessages).toHaveBeenCalledWith(
       { conversationId: 'convo-1', user: authenticatedUserId },
       CLIENT_MESSAGE_SELECT,
+      { ownership: expect.any(Promise) },
     );
     expect(response.status).toBe(200);
     expect(response.body).toEqual([{ messageId: 'message-1', conversationId: 'convo-1' }]);

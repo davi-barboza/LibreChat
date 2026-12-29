@@ -1,15 +1,11 @@
-{{- if .Values.channelGateway.enabled }}
-{{- $gateway := .Values.channelGateway }}
+{{- if (.Values.channelGateway).enabled }}
+{{- $gateway := mustMergeOverwrite (dict "metricsSecretKey" "") .Values.channelGateway }}
 {{- $mode := $gateway.mode | default "single" }}
 {{- if not (has $mode (list "single" "shared")) }}
 {{- fail "channelGateway.mode must be single or shared" }}
 {{- end }}
 {{- if and (eq $mode "shared") (or $gateway.channelId (ne $gateway.tenantId "_")) }}
 {{- fail "Shared gateway mode requires an empty channelId and the default tenantId _" }}
-{{- end }}
-{{- $externalMongo := or (get (default dict .Values.librechat.configEnv) "MONGO_URI") (include "librechat.userEnvHas" (dict "root" . "name" "MONGO_URI")) (eq (toString (default dict .Values.librechat.injectBundledCredentials).mongodb) "false") }}
-{{- if and (eq $mode "shared") .Values.mongodb.enabled (not $externalMongo) (ne (.Values.mongodb.architecture | default "standalone") "replicaset") }}
-{{- fail "Shared Slack workspaces require transaction-capable MongoDB: set mongodb.architecture=replicaset, or configure an external transaction-capable MONGO_URI" }}
 {{- end }}
 {{- $replicas := $gateway.replicaCount | toString }}
 {{- if not (regexMatch "^[1-9][0-9]*$" $replicas) }}
@@ -75,7 +71,7 @@ spec:
             - name: LISTEN_HOST
               value: "0.0.0.0"
             - name: LIBRECHAT_INTERNAL_URL
-              value: {{ $gateway.internalUrl | default (printf "http://%s:%v" (include "librechat.fullname" .) .Values.service.port) | quote }}
+              value: {{ $gateway.internalUrl | default (printf "http://%s:%v" (include "librechat.fullname" .) (include "librechat.servicePort" .)) | quote }}
             {{- if eq $mode "single" }}
             - name: CHANNEL_ID
               value: {{ required "channelGateway.channelId is required when enabled" $gateway.channelId | quote }}
@@ -95,6 +91,13 @@ spec:
                   name: {{ $secret | quote }}
                   key: {{ . | quote }}
             {{- end }}
+            {{- end }}
+            {{- with $gateway.metricsSecretKey }}
+            - name: METRICS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: {{ . | quote }}
             {{- end }}
           startupProbe:
             httpGet:

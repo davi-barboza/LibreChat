@@ -24,12 +24,28 @@ jest.mock('../../../packages/api/src/agents/responses/authority', () => ({
 jest.mock('../../../packages/api/src/agents/responses/host', () => ({
   createBackgroundResponsesHost: jest.fn(() => ({ initialize: jest.fn() })),
 }));
+/** `beforeEach` resets the module registry, and these factories would load both packages whole again
+ * for every test. Neither holds state a test reads, so one copy of each serves every load. */
+const mockActualSchemas = jest.requireActual('@librechat/data-schemas');
+const mockActualApi = jest.requireActual('@librechat/api');
 jest.mock('@librechat/api', () => ({
   createInteractiveResponsesHost: jest.requireActual(
     '../../../packages/api/src/agents/responses/interactive',
   ).createInteractiveResponsesHost,
-  createAgentTriggerProducerBinding:
-    jest.requireActual('@librechat/api').createAgentTriggerProducerBinding,
+  createRunIngress: mockActualApi.createRunIngress,
+  createProcessPresence: mockActualApi.createProcessPresence,
+  createLostKeyRunEnder: mockActualApi.createLostKeyRunEnder,
+  createTurnSignInReader: () => jest.fn(),
+  createQueuedSessionReader: () => jest.fn(),
+  createRunGrantReader: () => jest.fn(),
+  createEventRowReader: () => jest.fn(),
+  createRunSignInSwitch: () => ({
+    use: jest.fn(),
+    client: jest.fn(),
+    exchangeVia: (local) => local,
+  }),
+  createBindingAuthority: mockActualApi.createBindingAuthority,
+  createAgentTriggerProducerBinding: mockActualApi.createAgentTriggerProducerBinding,
   getRemoteAgentPermissions: jest.requireActual('../../../packages/api/src/apiKeys/service')
     .getRemoteAgentPermissions,
   createBackgroundResponseAuthority: jest.requireMock(
@@ -40,14 +56,14 @@ jest.mock('@librechat/api', () => ({
   GenerationJobManager: {},
 }));
 jest.mock('@librechat/data-schemas', () => ({
-  ...jest.requireActual('@librechat/data-schemas'),
-  createResponseStorage: jest.fn(),
+  ...mockActualSchemas,
+  createResponseStorage: jest.fn(() => ({})),
   logger: {},
 }));
 jest.mock('./PermissionService', () => ({
   getEffectivePermissions: (...args) => mockGetEffectivePermissions(...args),
 }));
-jest.mock('./ActionService', () => ({ decryptMetadata: jest.fn() }));
+jest.mock('./Agents/balance', () => ({}));
 jest.mock('./Config', () => ({ getAppConfig: jest.fn() }));
 jest.mock('~/models', () => ({}));
 jest.mock('./ChannelAuthority', () => ({

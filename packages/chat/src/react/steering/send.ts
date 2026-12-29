@@ -145,6 +145,7 @@ export default function useQueuedSend({
             recoverySteerId: taken.recoverySteerId,
             expectedPredecessorCreatedAt: taken.expectedPredecessorCreatedAt,
             queuedMessageOrigin: origin,
+            ...(taken.sendUnchecked === true && { sendUnchecked: true }),
           });
         } catch (error) {
           releaseLock();
@@ -181,6 +182,11 @@ export default function useQueuedSend({
     ],
   );
 
+  /** A server row is sent only after its cancel round-trip, and the run can stop
+   *  or end inside it: the send then decides on the pane's state as it is, not
+   *  as it was at the click. */
+  const sendLocalRef = useRef(sendLocalQueuedNow);
+  sendLocalRef.current = sendLocalQueuedNow;
   const queuedActionClaimsRef = useRef(new Set<string>());
   const sendQueuedNow = useCallback(
     (item: QueuedMessage, opts?: { preempt?: boolean }) => {
@@ -201,7 +207,7 @@ export default function useQueuedSend({
       void discardQueued(item)
         .then((discarded) => {
           if (discarded) {
-            sendLocalQueuedNow(item, opts);
+            sendLocalRef.current(item, opts);
           }
         })
         .finally(() => {

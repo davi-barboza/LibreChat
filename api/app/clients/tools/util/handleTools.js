@@ -1,14 +1,25 @@
 const { logger, getTenantId } = require('@librechat/data-schemas');
-const { Calculator, createSearchTool, createCodeExecutionTool } = require('@librechat/agents');
+const { createSearchTool, createCodeExecutionTool } = require('@librechat/agents');
 const {
+  BoundedCalculator,
   checkAccess,
   createGitHubCompareTool,
   getProxyDispatcher,
+  deduplicateToolsByName,
+  filterSelectedToolkitTools,
   toolkitParent,
   toolRolePermissions,
   checkToolRolePermission,
   createSafeUser,
   loadMCPTools,
+  getMCPAgentTools,
+  createToolCredentials,
+  bindAgentKey,
+  createWebSearchLoader,
+  createAuthenticatedToolLoader,
+  createAgentSecretReader,
+  createServerKeyReader,
+  withAgentServerKeys,
   createAuthIdentityContext,
   selectMCPUpstreamTokenProvider,
   mcpToolPattern,
@@ -18,24 +29,28 @@ const {
   findShadowedServerNames,
   isNormalizationSensitiveName,
   buildInlineMemoryTool,
+  toUpdatableAgent,
+  createAgentBuilderToolResolver,
+  createArtifactToolResolver,
+  createScheduleToolResolver,
+  createSubscribeToolResolver,
   getCodeApiAuthHeaders,
+  readUsageKey,
   buildImageToolContext,
   SET_MEMORY_TOOL_NAME,
-  buildWebSearchContext,
+  setWebSearchContext,
   DELETE_MEMORY_TOOL_NAME,
   createAskUserQuestionTool,
   ASK_USER_QUESTION_TOOL_NAME,
-  resolveWebSearchSSRFAgents,
-  buildWebSearchDynamicContext,
   codeExecutionAuthHeaders,
   getCodeFileLocation,
   withRequestCodeInputs,
   resolveAgentCodeExecution,
   resolveMCPClientCapabilityProfile,
   setMissingCodeFilesContext,
+  readChatTurnState,
 } = require('@librechat/api');
 const {
-  AuthType,
   Tools,
   Constants,
   Permissions,
@@ -71,42 +86,76 @@ const { createOpenIDSessionTokenProvider } = require('~/server/services/OpenIDSe
 const { createFileSearchTool, primeFiles: primeSearchFiles } = require('./fileSearch');
 const { primeFiles: primeCodeFiles } = require('~/server/services/Files/Code/process');
 const { loadAuthValues } = require('~/server/services/Tools/credentials');
-const { getMCPServerTools, checkCapability } = require('~/server/services/Config');
+const {
+  checkCapability,
+  getMCPServerTools,
+  getEndpointsConfig,
+} = require('~/server/services/Config');
 const { getMCPServersRegistry } = require('~/config');
-const { getRoleByName, setMemory, deleteMemory, getFormattedMemories } = require('~/models');
+const {
+  getAgent,
+  createFile,
+  findFileById,
+  setMemory,
+  deleteMemory,
+  getRoleByName,
+  getFormattedMemories,
+  recordItemUsage,
+  getListAgentsByAccess,
+  findToolSecrets,
+} = require('~/models');
+const { getFileStrategy } = require('~/server/utils/getFileStrategy');
+const { determineFileType } = require('~/server/utils/files');
+const { getRetentionExpiry } = require('~/server/services/Files/retention');
+const { getStrategyFunctions } = require('~/server/services/Files/strategies');
+const { checkPermission, findAccessibleResources } = require('~/server/services/PermissionService');
+const { hasCapability } = require('~/server/middleware/roles/capabilities');
+const { getEndpointModelsConfig } = require('~/server/controllers/ModelController');
+const agentsController = require('~/server/controllers/agents/v1');
+const { artifactTools } = require('~/server/services/Exhibits');
+
+const resolveAgentBuilderTool = createAgentBuilderToolResolver({
+  getAgent: (filter) => getAgent(filter).then(toUpdatableAgent),
+  hasCapability,
+  checkPermission,
+  findAccessibleResources,
+  getListAgentsByAccess,
+  getRoleByName,
+  checkCapability,
+  getEndpointsConfig,
+  getEndpointModels: (req, endpoint) => getEndpointModelsConfig(req, endpoint),
+  createAgent: (req, input) => agentsController.createAgentForRequest(req, input),
+  updateAgent: (req, authorized, input) =>
+    agentsController.updateAgentForRequest(req, authorized, input),
+  getToolFilterDeps: (req) =>
+    agentsController.getAgentToolFilterDeps(req, createMCPPermissionContext(req)),
+});
+
+const readAgentSecret = createAgentSecretReader({ findToolSecrets });
+const readServerKey = createServerKeyReader({ findToolSecrets });
+
+const resolveArtifactTool = createArtifactToolResolver({
+  ...artifactTools,
+  getRoleByName,
+  checkCapability,
+});
+
+const resolveScheduleTool = createScheduleToolResolver({
+  getRoleByName,
+  checkCapability,
+  getDeps: () => require('~/server/services/Schedules/write').scheduleTools,
+});
+
+const resolveSubscribeTool = createSubscribeToolResolver({
+  getRoleByName,
+  checkCapability,
+  getDeps: () => require('~/server/services/Events/subscribe'),
+});
 
 /** @typedef {typeof import('@librechat/agents/langchain/tools').Tool} ToolConstructor */
 /** @typedef {import('@librechat/agents/langchain/tools').Tool} Tool */
 
-/**
- * Initializes a tool with authentication values for the given user, supporting alternate authentication fields.
- * Authentication fields can have alternates separated by "||", and the first defined variable will be used.
- *
- * @param {string} userId The user ID for which the tool is being loaded.
- * @param {Array<string>} authFields Array of strings representing the authentication fields. Supports alternate fields delimited by "||".
- * @param {ToolConstructor} ToolConstructor The constructor function for the tool to be initialized.
- * @param {Object} options Optional parameters to be passed to the tool constructor alongside authentication values.
- * @returns {() => Promise<Tool>} An Async function that, when called, asynchronously initializes and returns an instance of the tool with authentication.
- */
-const loadToolWithAuth = (userId, authFields, ToolConstructor, options = {}) => {
-  return async function () {
-    const authValues = await loadAuthValues({ userId, authFields });
-    const userProvidedAuthFields = new Set(
-      authFields
-        .flatMap((authField) => authField.split('||'))
-        .filter((authField) => {
-          const value = process.env[authField];
-          return !value || value.trim() === '' || value === AuthType.USER_PROVIDED;
-        }),
-    );
-    return new ToolConstructor({
-      ...options,
-      ...authValues,
-      userId,
-      userProvidedAuthFields,
-    });
-  };
-};
+const loadToolWithAuth = createAuthenticatedToolLoader({ loadAuthValues, env: process.env });
 
 /**
  * @param {string} toolKey
@@ -150,7 +199,7 @@ const loadTools = async ({
 }) => {
   const toolConstructors = {
     flux: FluxAPI,
-    calculator: Calculator,
+    calculator: BoundedCalculator,
     google: GoogleSearchAPI,
     open_weather: OpenWeather,
     wolfram: StructuredWolfram,
@@ -159,6 +208,14 @@ const loadTools = async ({
     traversaal_search: TraversaalSearch,
     tavily_search_results_json: TavilySearchResults,
   };
+
+  const credentials = createToolCredentials({
+    agent,
+    userId: user,
+    config: options.req?.config,
+    readAgentSecret,
+    env: process.env,
+  });
 
   const customConstructors = {
     github_compare: () =>
@@ -170,7 +227,9 @@ const loadTools = async ({
       }),
     image_gen_oai: async (_toolContextMap, dynamicToolContextMap) => {
       const authFields = getAuthFields('image_gen_oai');
-      const authValues = await loadAuthValues({ userId: user, authFields });
+      const authValues = await credentials.load('image_gen_oai', authFields, () =>
+        loadAuthValues({ userId: user, authFields }),
+      );
       const imageFiles = options.tool_resources?.[EToolResources.image_edit]?.files ?? [];
       const toolContext = buildImageToolContext({
         imageFiles,
@@ -180,18 +239,24 @@ const loadTools = async ({
       if (toolContext) {
         dynamicToolContextMap.image_edit_oai = toolContext;
       }
-      return createOpenAIImageTools({
-        ...authValues,
-        isAgent: !!agent,
-        req: options.req,
-        imageOutputType,
-        fileStrategy,
-        imageFiles,
-      });
+      return filterSelectedToolkitTools(
+        await createOpenAIImageTools({
+          ...authValues,
+          isAgent: !!agent,
+          req: options.req,
+          imageOutputType,
+          fileStrategy,
+          imageFiles,
+          readRemoteFileBuffer: options.readRemoteFileBuffer,
+        }),
+        tools,
+      );
     },
     gemini_image_gen: async (_toolContextMap, dynamicToolContextMap) => {
       const authFields = getAuthFields('gemini_image_gen');
-      const authValues = await loadAuthValues({ userId: user, authFields, throwError: false });
+      const authValues = await credentials.load('gemini_image_gen', authFields, () =>
+        loadAuthValues({ userId: user, authFields, throwError: false }),
+      );
       const imageFiles = options.tool_resources?.[EToolResources.image_edit]?.files ?? [];
       const toolContext = buildImageToolContext({
         imageFiles,
@@ -229,6 +294,7 @@ const loadTools = async ({
     processFileURL: options.processFileURL,
     returnMetadata: options.returnMetadata,
     uploadImageBuffer: options.uploadImageBuffer,
+    readRemoteFileBuffer: options.readRemoteFileBuffer,
   };
 
   const timeoutOptions = { timeouts: options.req?.config?.timeouts };
@@ -299,12 +365,6 @@ const loadTools = async ({
   const shadowedServers = findShadowedServerNames(collisionAudit.names);
 
   for (const tool of tools) {
-    /** `loadTools` is the shared boundary for every runtime that equips these
-     *  tools — agents, and the Assistants required-action flow via
-     *  `processRequiredActions`, which never passes through the agent capability
-     *  filter. Gate here so a denied role cannot reach the sandbox or the search
-     *  index down any of them. The check is request-cached, so the agent path
-     *  that already resolved this grant pays nothing for the second look. */
     const rolePermission = toolRolePermissions[tool];
     if (rolePermission != null && options.req?.user != null) {
       const allowed = await checkToolRolePermission({
@@ -317,6 +377,27 @@ const loadTools = async ({
       if (!allowed) {
         continue;
       }
+    }
+
+    const { req, toolRegistry } = options;
+    const markerTool =
+      resolveAgentBuilderTool({ tool, req, agentId: agent?.id, toolRegistry }) ??
+      resolveScheduleTool({ tool, req, agent, toolRegistry }) ??
+      resolveSubscribeTool({ tool, req, agent, toolRegistry }) ??
+      resolveArtifactTool({
+        tool,
+        req,
+        agent,
+        toolRegistry,
+        channel: options.artifactChannel,
+        res: options.res,
+        serverNames: options.accessibleMcpServerNames,
+        upstreamTokenProvider: options.upstreamTokenProvider,
+        isUnattended: options.upstreamTokenProviderResolver != null,
+      });
+    if (markerTool) {
+      requestedTools[tool] = markerTool;
+      continue;
     }
 
     if (tool === Tools.execute_code) {
@@ -400,32 +481,18 @@ const loadTools = async ({
       };
       continue;
     } else if (tool === Tools.web_search) {
-      const result = await loadWebSearchAuth({
-        userId: user,
-        loadAuthValues,
-        webSearchConfig: webSearch,
+      const load = await createWebSearchLoader({
+        credentials,
+        config: webSearch,
+        callbacks: options?.[Tools.web_search],
+        loadDefault: () =>
+          loadWebSearchAuth({ userId: user, loadAuthValues, webSearchConfig: webSearch }),
+        createTool: (params) => {
+          setWebSearchContext(options.req, toolContextMap, dynamicToolContextMap);
+          return createSearchTool({ ...params, logger });
+        },
       });
-      if (!result.authenticated) {
-        logger.warn('[handleTools] Skipping web search because authentication is incomplete.');
-        continue;
-      }
-      const { onSearchResults, onGetHighlights } = options?.[Tools.web_search] ?? {};
-      const { httpAgent, httpsAgent } = resolveWebSearchSSRFAgents(
-        result.authResult,
-        webSearch?.allowedAddresses,
-      );
-      requestedTools[tool] = async () => {
-        toolContextMap[tool] = buildWebSearchContext();
-        dynamicToolContextMap[tool] = buildWebSearchDynamicContext(options.req?.turnStartedAt);
-        return createSearchTool({
-          ...result.authResult,
-          httpAgent,
-          httpsAgent,
-          onSearchResults,
-          onGetHighlights,
-          logger,
-        });
-      };
+      if (load) requestedTools[tool] = load;
       continue;
     } else if (tool === ASK_USER_QUESTION_TOOL_NAME) {
       requestedTools[tool] = async () => createAskUserQuestionTool();
@@ -516,6 +583,11 @@ const loadTools = async ({
         );
         continue;
       }
+      serverConfig = bindAgentKey(serverConfig, {
+        agent,
+        serverName,
+        config: options.req?.config,
+      });
       if (toolName === Constants.mcp_all) {
         requestedMCPTools[serverName] = [
           {
@@ -537,7 +609,9 @@ const loadTools = async ({
       continue;
     }
 
-    const toolKey = customConstructors[tool] ? tool : toolkitParent[tool];
+    const toolKey = Object.hasOwn(customConstructors, tool)
+      ? tool
+      : Object.hasOwn(toolkitParent, tool) && toolkitParent[tool];
     if (toolKey && customConstructors[toolKey]) {
       if (!requestedTools[toolKey]) {
         let cached;
@@ -550,18 +624,21 @@ const loadTools = async ({
       continue;
     }
 
-    if (toolConstructors[tool]) {
+    if (Object.hasOwn(toolConstructors, tool)) {
       const options = toolOptions[tool] || {};
       const toolInstance = loadToolWithAuth(
         user,
         getAuthFields(tool),
         toolConstructors[tool],
         options,
+        (authFields) => credentials.values(tool, authFields),
       );
       requestedTools[tool] = toolInstance;
       continue;
     }
   }
+
+  credentials.guard(requestedTools);
 
   if (returnMap) {
     return requestedTools;
@@ -569,7 +646,7 @@ const loadTools = async ({
 
   const toolPromises = [];
   for (const tool of tools) {
-    const validTool = requestedTools[tool];
+    const validTool = Object.hasOwn(requestedTools, tool) && requestedTools[tool];
     if (validTool) {
       toolPromises.push(
         validTool().catch((error) => {
@@ -580,7 +657,9 @@ const loadTools = async ({
     }
   }
 
-  const loadedTools = (await Promise.all(toolPromises)).flatMap((plugin) => plugin || []);
+  const loadedTools = deduplicateToolsByName(
+    (await Promise.all(toolPromises)).flatMap((plugin) => plugin || []),
+  );
   const safeUser = createSafeUser(options.req?.user);
   const admittedAppConfig = options.req?.config;
   const admittedMCPAppsPolicy = resolveMCPAppsPolicy(
@@ -623,19 +702,52 @@ const loadTools = async ({
 
   loadedTools.push(
     ...(await loadMCPTools({
+      usage: {
+        settings: options.req?.config?.interfaceConfig,
+        user: options.req?.user,
+        write: recordItemUsage,
+        secret: readUsageKey(),
+      },
       userId: user,
       requestedTools: requestedMCPTools,
       availableTools: options.mcpAvailableTools,
+      fileConfig: options.req?.config?.fileConfig,
+      fileTransfer: {
+        req: options.req,
+        runFileSharingActive: options.runFileSharingActive,
+        codeExecutionContext: options.codeExecutionContext,
+        provisionContext: options.provisionContext,
+        provisionContexts: options.provisionContexts,
+        endpoint: agent?.endpoint ?? endpoint,
+        checkCapability,
+        getRoleByName,
+        getFileStrategy,
+        getStrategyFunctions,
+        createFile,
+        findFileById,
+        getRetentionExpiry,
+        detectFileType: determineFileType,
+      },
+      endpoint: agent?.endpoint,
       createTools: createMCPTools,
       createTool: createMCPTool,
       getAvailableTools: (userId, serverName, config) =>
         getMCPServerTools(userId, serverName, config, capabilityProfile),
       context: {
         agentId: agent?.id,
+        agentTools: getMCPAgentTools({
+          tools: agent?.tools,
+          registry: options.toolRegistry,
+          serverNames: [...mcpServerNames, ...serverNameAliases.values()],
+        }),
         mcpPermissionContext,
         signal,
         user: safeUser,
-        userMCPAuthMap,
+        userMCPAuthMap: await withAgentServerKeys(
+          userMCPAuthMap,
+          Object.values(requestedMCPTools).flat(),
+          readServerKey,
+        ),
         mcpApps: admittedMCPAppsPolicy,
         configServers,
         requestBody: options.requestBody ?? options.req?.body,
@@ -644,7 +756,7 @@ const loadTools = async ({
         upstreamTokenProvider,
         upstreamTokenProviderResolver,
         oboIdentityContext,
-        streamId: options.req?._resumableStreamId || null,
+        streamId: readChatTurnState(options.req).streamId || null,
         jobCreatedAt: options.jobCreatedAt,
         unattended: options.unattended,
         model: agent?.model ?? model,

@@ -12,6 +12,7 @@ import {
 import type { IPromptGroup, AccessRole as TAccessRole, AclEntry as TAclEntry } from '..';
 import { tenantStorage } from '~/config/tenantContext';
 import { createAclEntryMethods } from './aclEntry';
+import { recountDirtyInstalls } from './installs';
 import { createMethods } from './index';
 
 // Disable console for tests
@@ -171,9 +172,9 @@ async function setupTestData() {
 
 /** Helper: grant permission via direct AclEntry.create */
 async function grantPermission(params: {
-  principalType: string;
+  principalType: PrincipalType;
   principalId: mongoose.Types.ObjectId | string;
-  resourceType: string;
+  resourceType: ResourceType;
   resourceId: mongoose.Types.ObjectId | string;
   accessRoleId: string;
   grantedBy: mongoose.Types.ObjectId | string;
@@ -199,7 +200,7 @@ async function grantPermission(params: {
 /** Helper: check permission via getUserPrincipals + hasPermission */
 async function checkPermission(params: {
   userId: mongoose.Types.ObjectId | string;
-  resourceType: string;
+  resourceType: ResourceType;
   resourceId: mongoose.Types.ObjectId | string;
   requiredPermission: number;
   includePublic?: boolean;
@@ -747,6 +748,28 @@ describe('Prompt method failure contracts', () => {
     await expect(methods.makePromptProduction(promptId)).rejects.toBe(dbError);
   });
 
+  it('can list without a database read only when there are no accessible IDs', async () => {
+    jest.spyOn(PromptGroup, 'find').mockImplementation(() => {
+      throw dbError;
+    });
+
+    const empty = {
+      object: 'list',
+      data: [],
+      first_id: null,
+      last_id: null,
+      has_more: false,
+      after: null,
+    };
+    await expect(methods.getListPromptGroupsByAccess({})).resolves.toEqual(empty);
+    await expect(
+      methods.getListPromptGroupsByAccess({ accessibleIds: [], limit: 1, after: 'invalid' }),
+    ).resolves.toEqual(empty);
+    await expect(
+      methods.getListPromptGroupsByAccess({ accessibleIds: [new mongoose.Types.ObjectId()] }),
+    ).rejects.toBe(dbError);
+  });
+
   it('filters the access listing by plain name and category inputs', async () => {
     const first = await createGroupWithPrompt('Listing Alpha (v1)', 'writing');
     const second = await createGroupWithPrompt('Listing Beta', '');
@@ -786,6 +809,100 @@ describe('Prompt method failure contracts', () => {
     expect(await Prompt.findById(promptId)).toBeNull();
     expect(await PromptGroup.findById(groupId)).toBeNull();
     expect(await AclEntry.countDocuments({ resourceId: new ObjectId(groupId) })).toBe(0);
+  });
+
+  it('keeps the ACL retry keys when detaching a listing fails, so a retry detaches it', async () => {
+    const { groupId } = await createGroupWithPrompt('detach retry');
+    await grantPermission({
+      principalType: PrincipalType.USER,
+      principalId: testUsers.owner._id,
+      resourceType: ResourceType.PROMPTGROUP,
+      resourceId: groupId,
+      accessRoleId: AccessRoleIds.PROMPTGROUP_OWNER,
+      grantedBy: testUsers.owner._id,
+    });
+
+    jest.spyOn(mongoose.models.Listing, 'updateMany').mockRejectedValueOnce(dbError);
+    await expect(methods.deleteUserPrompts(String(testUsers.owner._id))).rejects.toBe(dbError);
+    expect(await AclEntry.countDocuments({ resourceId: new ObjectId(groupId) })).toBeGreaterThan(0);
+  });
+
+  it('keeps the group when deleting its revisions fails, so the same delete can be repeated', async () => {
+    const { groupId } = await createGroupWithPrompt('group delete retry');
+
+    jest.spyOn(Prompt, 'deleteMany').mockRejectedValueOnce(dbError);
+    await expect(methods.deletePromptGroup({ _id: groupId })).rejects.toBe(dbError);
+    expect(await PromptGroup.findById(groupId)).not.toBeNull();
+
+    await expect(methods.deletePromptGroup({ _id: groupId })).resolves.toEqual({
+      message: 'Prompt group deleted successfully',
+    });
+    expect(await Prompt.countDocuments({ groupId: new ObjectId(groupId) })).toBe(0);
+  });
+
+  it('repairs an interrupted cleanup after the deleted group can no longer authorize a retry', async () => {
+    const { groupId } = await createGroupWithPrompt('installed copy');
+    const listingId = new ObjectId();
+    await mongoose.models.Listing.collection.insertOne({ _id: listingId, stats: { installs: 1 } });
+    await mongoose.models.Install.create({
+      userId: testUsers.owner._id,
+      listingId,
+      versionId: new ObjectId(),
+      targetType: ResourceType.PROMPTGROUP,
+      targetId: new ObjectId(groupId),
+      state: 'active',
+      idempotencyKey: 'copy-key',
+    });
+
+    jest.spyOn(PromptGroup, 'deleteOne').mockRejectedValueOnce(dbError);
+    await expect(methods.deletePromptGroup({ _id: groupId })).rejects.toBe(dbError);
+    await recountDirtyInstalls(mongoose, 10);
+    expect(await mongoose.models.Install.countDocuments({ listingId })).toBe(1);
+
+    const cleanup = jest
+      .spyOn(mongoose.models.Install, 'deleteMany')
+      .mockRejectedValueOnce(dbError);
+    try {
+      await expect(methods.deletePromptGroup({ _id: groupId })).rejects.toBe(dbError);
+    } finally {
+      cleanup.mockRestore();
+    }
+    expect(await PromptGroup.findById(groupId)).toBeNull();
+    /** A later sweep must finish the cleanup without a second DELETE request. */
+    await recountDirtyInstalls(mongoose, 10);
+
+    expect(await mongoose.models.Install.countDocuments({ listingId })).toBe(0);
+    const listing = await mongoose.models.Listing.findOne({ _id: listingId }).lean<{
+      stats: { installs: number };
+    }>();
+    expect(listing?.stats.installs).toBe(0);
+    await mongoose.models.Listing.collection.deleteMany({ _id: listingId });
+  });
+
+  it('untracks the install when the final revision of an installed copy is deleted', async () => {
+    const { groupId, promptId } = await createGroupWithPrompt('installed last revision');
+    const listingId = new ObjectId();
+    await mongoose.models.Listing.collection.insertOne({ _id: listingId, stats: { installs: 1 } });
+    await mongoose.models.Install.create({
+      userId: testUsers.owner._id,
+      listingId,
+      versionId: new ObjectId(),
+      targetType: ResourceType.PROMPTGROUP,
+      targetId: new ObjectId(groupId),
+      state: 'active',
+      idempotencyKey: 'copy-key-last',
+    });
+
+    await methods.deletePrompt({ promptId, groupId });
+    /** The count is owed a recount; the repair sweep settles it. */
+    await recountDirtyInstalls(mongoose, 10);
+
+    expect(await mongoose.models.Install.countDocuments({ listingId })).toBe(0);
+    const listing = await mongoose.models.Listing.findOne({ _id: listingId }).lean<{
+      stats: { installs: number };
+    }>();
+    expect(listing?.stats.installs).toBe(0);
+    await mongoose.models.Listing.collection.deleteMany({ _id: listingId });
   });
 });
 
@@ -1251,6 +1368,75 @@ describe('createLangfusePromptGroup and findLangfusePromptGroup', () => {
     const queryPlanner = explain.queryPlanner as Record<string, unknown>;
     const winningPlan = queryPlanner.winningPlan as Record<string, unknown>;
     expect(hasIndexScan(winningPlan)).toBe(true);
+  });
+});
+
+describe('Prompt revision ordering with equal createdAt', () => {
+  const tiedAt = new Date('2026-01-01T00:00:00.000Z');
+
+  afterEach(async () => {
+    await Prompt.deleteMany({});
+    await PromptGroup.deleteMany({});
+  });
+
+  /**
+   * Creates a group whose revisions all share one `createdAt`, inserted in an
+   * order that matches neither `_id` nor creation sequence, so only an
+   * explicit `_id` tie-break can order them.
+   */
+  async function createTiedGroup(name: string) {
+    const [lowId, midId, highId] = [new ObjectId(), new ObjectId(), new ObjectId()].sort((a, b) =>
+      a.toString().localeCompare(b.toString()),
+    );
+    const group = await PromptGroup.create({
+      name,
+      author: testUsers.owner._id,
+      authorName: testUsers.owner.name,
+      productionId: highId,
+    });
+
+    for (const [id, label] of [
+      [midId, 'middle'],
+      [highId, 'newest'],
+      [lowId, 'oldest'],
+    ] as const) {
+      await Prompt.create({
+        _id: id,
+        prompt: `${name} ${label}`,
+        type: 'text',
+        author: testUsers.owner._id,
+        groupId: group._id,
+      });
+    }
+    await Prompt.collection.updateMany(
+      { groupId: group._id },
+      { $set: { createdAt: tiedAt, updatedAt: tiedAt } },
+    );
+
+    return {
+      groupId: String(group._id),
+      lowId: String(lowId),
+      midId: String(midId),
+      highId: String(highId),
+    };
+  }
+
+  it('getPrompts returns revisions newest first, breaking createdAt ties by _id', async () => {
+    const { groupId, lowId, midId, highId } = await createTiedGroup('Tied revisions');
+
+    const prompts = await methods.getPrompts({ groupId: new ObjectId(groupId) });
+
+    expect(prompts.map((prompt) => String(prompt._id))).toEqual([highId, midId, lowId]);
+    expect(await methods.getPromptIds(groupId)).toEqual([highId, midId, lowId]);
+  });
+
+  it('deletePrompt promotes the newest remaining revision, breaking createdAt ties by _id', async () => {
+    const { groupId, midId, highId } = await createTiedGroup('Tied delete');
+
+    await methods.deletePrompt({ promptId: highId, groupId });
+
+    const group = await methods.getPromptGroup({ _id: groupId });
+    expect(String(group?.productionId)).toBe(midId);
   });
 });
 

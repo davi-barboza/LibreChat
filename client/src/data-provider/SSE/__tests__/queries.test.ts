@@ -25,7 +25,11 @@ jest.mock('librechat-data-provider', () => ({
 jest.mock('@tanstack/react-query', () => ({
   useQuery: jest.fn(() => ({ data: undefined })),
   useQueries: jest.fn(() => []),
-  useQueryClient: jest.fn(() => ({ setQueryData: jest.fn(), removeQueries: jest.fn() })),
+  useQueryClient: jest.fn(() => ({
+    setQueryData: jest.fn(),
+    removeQueries: jest.fn(),
+    invalidateQueries: jest.fn(async () => undefined),
+  })),
 }));
 
 /** `queries.ts` imports `useGetStartupConfig` from `../Endpoints` (i.e.
@@ -39,6 +43,7 @@ import { useQuery } from '@tanstack/react-query';
 import { request } from 'librechat-data-provider';
 import {
   fetchStreamStatus,
+  useStreamStatus,
   genTitleQueryKey,
   queueTitleGeneration,
   markTitleGenerationProcessed,
@@ -53,10 +58,29 @@ import {
 } from '../queries';
 
 describe('fetchStreamStatus generation protocol advertisement', () => {
+  it('starts a separate status query for each detached visit, including while a previous read is pending', () => {
+    const query = jest.mocked(useQuery);
+    useStreamStatus('conversation-1', true, 'first-visit');
+    const first = query.mock.lastCall?.[0];
+    useStreamStatus('conversation-1', true, 'second-visit');
+    const second = query.mock.lastCall?.[0];
+    expect(first).toMatchObject({
+      queryKey: ['streamStatus', 'conversation-1', 'first-visit'],
+      cacheTime: 0,
+    });
+    expect(second).toMatchObject({
+      queryKey: ['streamStatus', 'conversation-1', 'second-visit'],
+      cacheTime: 0,
+    });
+  });
+
   it('sends v2 in both the query and header', async () => {
     (request.get as jest.Mock).mockResolvedValueOnce({ active: false });
 
-    await expect(fetchStreamStatus('conversation-1')).resolves.toEqual({ active: false });
+    await expect(fetchStreamStatus('conversation-1')).resolves.toEqual({
+      active: false,
+      askedAt: expect.any(Number),
+    });
     expect(request.get).toHaveBeenCalledWith(
       '/api/agents/chat/status/conversation-1?generationProtocolVersion=2',
       { headers: { 'X-LibreChat-Generation-Protocol': '2' } },
@@ -88,7 +112,7 @@ describe('useActiveJobs focus behaviour', () => {
      * off while nothing is listed, so nothing else would come back for it.
      * Returning to a tab is exactly when a pane needs to know its history moved.
      */
-    expect(options.refetchOnWindowFocus).toBe('always');
+    expect(options.refetchOnWindowFocus()).toBe('always');
     expect(options.staleTime).toBe(5_000);
   });
 

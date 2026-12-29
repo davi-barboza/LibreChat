@@ -3,37 +3,20 @@
  */
 import React from 'react';
 import { getDefaultStore } from 'jotai';
+import userEvent from '@testing-library/user-event';
+import { A2AQuestions } from 'librechat-data-provider';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { Agents } from 'librechat-data-provider';
 import type { AskAnswerStatus } from '../../../../react/parts/ask';
 import { ChatSurfaceProvider } from '../../../../react/subagents/provider';
 import { askSubmitStatusAtom } from '../../../../react/parts/ask';
 import { ASK_USER_DECLINED_ANSWER } from '../../../../core';
+import { initEnglish } from '../../../../__fixtures__/i18n';
 import AskUserQuestions from '../Questions';
 
 const mockSubmitAskAnswer = jest.fn();
 
-jest.mock('@librechat/client', () => ({
-  ...jest.requireActual('@librechat/client'),
-  useLocalize: () => (key: string, values?: Record<number, number>) => {
-    const labels: Record<string, string> = {
-      com_ui_question_number: `Question ${values?.[0] ?? ''}`,
-      com_ui_question_step: `Question ${values?.[0] ?? ''} of ${values?.[1] ?? ''}`,
-      com_ui_question_step_answered: `Go to question ${values?.[0] ?? ''}, answered`,
-      com_ui_question_step_unanswered: `Go to question ${values?.[0] ?? ''}, not answered`,
-      com_ui_question_navigation: 'Question navigation',
-      com_ui_questions_remaining_one: `${values?.[0] ?? ''} question still needs an answer`,
-      com_ui_questions_remaining: `${values?.[0] ?? ''} questions still need an answer`,
-      com_ui_your_answer: 'Your answer',
-      com_ui_back: 'Back',
-      com_ui_next: 'Next',
-      com_ui_skip: 'Skip',
-      com_ui_submit: 'Submit',
-      com_ui_submitting: 'Submitting',
-    };
-    return labels[key] ?? key;
-  },
-}));
+beforeAll(initEnglish);
 
 const setStatus = (actionId: string, status: AskAnswerStatus) => {
   const store = getDefaultStore();
@@ -89,6 +72,35 @@ const optionBatch: Agents.AskUserQuestionBatchItem[] = [
 
 /** Only the active step renders. */
 const isShown = (text: string) => screen.queryByText(text) != null;
+
+describe('the card of a remote agent', () => {
+  it('has our words in the language of the user, and the agent\u2019s own as they are', () => {
+    renderBatch('a2a-approval', [
+      {
+        id: A2AQuestions.APPROVAL,
+        header: 'raw',
+        question: 'refund (travel.example.com)',
+        options: [
+          { label: 'raw yes', value: 'approve' },
+          { label: 'raw no', value: 'reject' },
+        ],
+      },
+    ]);
+    expect(isShown('The agent needs approval to run a tool')).toBe(true);
+    expect(isShown('refund (travel.example.com)')).toBe(true);
+    expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Reject/ })).toBeInTheDocument();
+    expect(screen.queryByText(/raw/)).not.toBeInTheDocument();
+  });
+
+  it('leaves any other question alone', () => {
+    renderBatch('a2a-other', [
+      { id: 'constructor', header: 'Raw', question: 'Q', options: [{ label: 'A', value: 'done' }] },
+    ]);
+    expect(isShown('Raw')).toBe(true);
+    expect(screen.getByRole('button', { name: /A/ })).toBeInTheDocument();
+  });
+});
 
 describe('AskUserQuestions', () => {
   beforeEach(() => {
@@ -280,6 +292,22 @@ describe('AskUserQuestions', () => {
     );
   });
 
+  test('an answer written on two lines with Shift+Enter is sent with both', async () => {
+    const user = userEvent.setup();
+    renderBatch('ask-two-lines', [{ id: 'notes', question: 'Anything else?' }]);
+
+    await user.type(
+      screen.getByRole('textbox', { name: /Anything else/ }),
+      'First line{Shift>}{Enter}{/Shift}Second line{Enter}',
+    );
+
+    expect(mockSubmitAskAnswer).toHaveBeenCalledWith(
+      'ask-two-lines',
+      { notes: 'First line\nSecond line' },
+      expect.anything(),
+    );
+  });
+
   test('Enter that confirms an IME composition neither advances nor submits', () => {
     renderBatch('ask-ime');
     const first = screen.getByRole('textbox', { name: /Where should this run/ });
@@ -297,7 +325,18 @@ describe('AskUserQuestions', () => {
     fireEvent.keyDown(first, { key: 'Enter' });
 
     expect(isShown('Which time window?')).toBe(true);
-    expect(screen.getByRole('textbox', { name: /Which time window/ })).toHaveFocus();
+    const next = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /Which time window/ });
+    expect(next).toHaveFocus();
+
+    /* A step that already has text takes the caret after it, so typing carries on. */
+    fireEvent.change(next, { target: { value: 'Today' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.keyDown(screen.getByRole('textbox', { name: /Where should this run/ }), {
+      key: 'Enter',
+    });
+    const again = screen.getByRole<HTMLTextAreaElement>('textbox', { name: /Which time window/ });
+    expect(again).toHaveFocus();
+    expect(again.selectionStart).toBe('Today'.length);
   });
 
   test('Ctrl/Cmd+Enter confirm like Enter; Shift+Enter never does', () => {
@@ -317,7 +356,7 @@ describe('AskUserQuestions', () => {
     expect(mockSubmitAskAnswer).toHaveBeenCalledTimes(1);
   });
 
-  test('modified or repeated Enter in an answer field keeps the enclosing form from submitting', () => {
+  test('Alt+Enter and a held Enter neither confirm nor reach the enclosing form', () => {
     const onSubmit = jest.fn((event: React.FormEvent) => event.preventDefault());
     render(
       <form onSubmit={onSubmit}>
@@ -331,8 +370,8 @@ describe('AskUserQuestions', () => {
     const first = screen.getByRole('textbox', { name: /Where should this run/ });
     fireEvent.change(first, { target: { value: 'Locally' } });
 
-    for (const init of [{ shiftKey: true }, { altKey: true }, { repeat: true }]) {
-      /* fireEvent returns false when the default (implicit submit) was prevented. */
+    for (const init of [{ altKey: true }, { repeat: true }]) {
+      /* fireEvent returns false when the default (a new line, or implicit submit) was prevented. */
       expect(fireEvent.keyDown(first, { key: 'Enter', ...init })).toBe(false);
     }
     expect(isShown('Where should this run?')).toBe(true);
@@ -717,6 +756,16 @@ describe('AskUserQuestions', () => {
     expect(screen.getByRole('button', { name: 'Back' })).toBeDisabled();
   });
 
+  test.each<[AskAnswerStatus, string]>([
+    ['error', "Your answer couldn't be sent. Try again."],
+    ['balance', 'You do not have enough balance left for this request.'],
+  ])('says why an answer failed (%s) and stays answerable', (status, text) => {
+    act(() => setStatus(`ask-failed-${status}`, status));
+    renderBatch(`ask-failed-${status}`);
+    expect(screen.getByText(text)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled();
+  });
+
   test('skips the whole batch from any step', () => {
     renderBatch('ask-skip');
 
@@ -744,13 +793,15 @@ describe('AskUserQuestions', () => {
     test('keeps partial answers instead of skipping', () => {
       renderBatch('ask-escape-partial');
       fireEvent.click(screen.getByRole('button', { name: /Staging/ }));
-      fireEvent.keyDown(screen.getByRole('textbox', { name: /Your answer/ }), { key: 'Escape' });
+      fireEvent.keyDown(screen.getByRole('textbox', { name: /Type your answer…/ }), {
+        key: 'Escape',
+      });
       expect(mockSubmitAskAnswer).not.toHaveBeenCalled();
     });
 
     test('ignores Escape that cancels an IME composition or carries a modifier', () => {
       renderBatch('ask-escape-ime', [{ id: 'window', question: 'Which time window?' }]);
-      const field = screen.getByRole('textbox', { name: /Your answer/ });
+      const field = screen.getByRole('textbox', { name: /Type your answer…/ });
       fireEvent.keyDown(field, { key: 'Escape', isComposing: true });
       fireEvent.keyDown(field, { key: 'Escape', shiftKey: true });
       expect(mockSubmitAskAnswer).not.toHaveBeenCalled();

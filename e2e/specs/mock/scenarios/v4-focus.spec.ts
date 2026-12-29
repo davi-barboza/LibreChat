@@ -20,7 +20,7 @@ const PALETTE_TRIGGER = '[data-testid="composer-palette-button"]';
 /** The composer control that halves its own ring
  *  (`focus-visible:ring-text-primary/50`, Chat/Input/CollapseChat.tsx). It only
  *  renders once the draft outgrows three rows. */
-const HALVED_RING_CONTROL = 'button[aria-label="Collapse Chat"]';
+const HALVED_RING_CONTROL = 'button[aria-label="Collapse chat"]';
 const TALL_DRAFT = ['one', 'two', 'three', 'four', 'five'].join('\n');
 
 /** Focus a composer control by keyboard, because both classes are behind
@@ -75,8 +75,7 @@ test.describe('Tailwind v4 focus treatment', () => {
 
     /** The restoring rule is `html.high-contrast *`, so it has to hold for every
      *  control that halves its own ring rather than only the one focused above:
-     *  the assistants attach button and the composer's collapse both write the
-     *  same class. */
+     *  attachment and composer controls can share that class. */
     for (const selector of ['#attach-file', HALVED_RING_CONTROL]) {
       const control = page.locator(selector);
       if ((await control.count()) === 0) continue;
@@ -150,7 +149,7 @@ test.describe('Tailwind v4 focus ownership', () => {
         timeout: 30000,
       });
       await page.keyboard.press('Control+Shift+Slash');
-      const dialog = page.getByRole('dialog', { name: 'Keyboard Shortcuts' });
+      const dialog = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
       await expect(dialog).toBeVisible();
       const close = dialog.getByRole('button', { name: 'Close' });
       for (let press = 0; press < 10; press++) {

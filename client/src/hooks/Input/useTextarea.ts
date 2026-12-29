@@ -1,10 +1,12 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { v4 } from 'uuid';
+import { useAtom } from 'jotai';
 import debounce from 'lodash/debounce';
 import { useToastContext } from '@librechat/client';
 import { useRecoilValue, useRecoilState } from 'recoil';
 import { resolveComposerKeyDown } from '@librechat/chat';
-import { Constants, EToolResources, isAssistantsEndpoint } from 'librechat-data-provider';
+import { Constants, EToolResources } from 'librechat-data-provider';
+import { pendingComposerTextByConvoId } from '@librechat/chat/react';
 import type { TEndpointOption } from 'librechat-data-provider';
 import type { KeyboardEvent } from 'react';
 import type { UploadLifecycleCallbacks } from '~/hooks/Files/useFileHandling';
@@ -26,7 +28,6 @@ import {
   getEntity,
   checkIfScrollable,
 } from '~/utils';
-import { useAssistantsMapContext } from '~/Providers/AssistantsMapContext';
 import { useLatestMessageMeta } from '~/hooks/Messages/useLatestMessage';
 import { useChatFormContext, useUploadModalContext } from '~/Providers';
 import useComposerBindings from '~/hooks/Input/useComposerBindings';
@@ -35,6 +36,7 @@ import { useAgentsMapContext } from '~/Providers/AgentsMapContext';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import useGetSender from '~/hooks/Conversations/useGetSender';
 import useUploadOptions from '~/hooks/Files/useUploadOptions';
+import { useTargetContext } from '~/Providers/TargetContext';
 import { useInteractionHealthCheck } from '~/data-provider';
 import { useChatContext } from '~/Providers/ChatContext';
 import { globalAudioId } from '~/common';
@@ -48,6 +50,7 @@ export default function useTextarea({
   submitButtonRef,
   setIsScrollable,
   disabled = false,
+  playground = false,
   placeholder,
   allowSubmitWhileGenerating = false,
   onDuringRunModifier,
@@ -58,6 +61,7 @@ export default function useTextarea({
   submitButtonRef: React.RefObject<HTMLButtonElement>;
   setIsScrollable: React.Dispatch<React.SetStateAction<boolean>>;
   disabled?: boolean;
+  playground?: boolean;
   placeholder?: string;
   /** Lets Enter submit during a run (during-run steering/queuing routes it). */
   allowSubmitWhileGenerating?: boolean;
@@ -70,10 +74,14 @@ export default function useTextarea({
   enterToSend: boolean;
 }) {
   const localize = useLocalize();
-  const getSender = useGetSender();
+  const { saveDrafts, lang } = useChatSettings();
+  const getSender = useGetSender(lang);
   const { setValue } = useChatFormContext();
   const isComposing = useRef(false);
   const agentsMap = useAgentsMapContext();
+  const { pending, missing, denied } = useTargetContext();
+  /** The selected agent is known to be out of reach, so another one has to be picked. */
+  const agentGone = missing || denied;
   const { showToast } = useToastContext();
   const {
     getOptions: getUploadOptions,
@@ -84,9 +92,7 @@ export default function useTextarea({
   } = useUploadOptions();
   const routeFiles = useFileUploadRouter();
   const { openModal } = useUploadModalContext();
-  const assistantMap = useAssistantsMapContext();
   const checkHealth = useInteractionHealthCheck();
-  const { saveDrafts } = useChatSettings();
   const pasteLongTextAsFile = useRecoilValue(store.pasteLongTextAsFile);
   const { shortcutsEnabled, submitOverride, yieldedChords } = useComposerBindings();
 
@@ -102,22 +108,19 @@ export default function useTextarea({
   const reservedPasteFilenames = useRef<Set<string>>(new Set());
   const latestMessage = useLatestMessageMeta(index);
   const [activePrompt, setActivePrompt] = useRecoilState(store.activePromptByIndex(index));
-  const [pendingComposerText, setPendingComposerText] = useRecoilState(
-    store.pendingComposerTextByConvoId(conversation?.conversationId ?? Constants.NEW_CONVO),
+  const [pendingComposerText, setPendingComposerText] = useAtom(
+    pendingComposerTextByConvoId(conversation?.conversationId ?? Constants.NEW_CONVO),
   );
 
   const { endpoint = '' } = conversation || {};
-  const { entity, isAgent, isAssistant } = getEntity({
+  const { entity, isAgent } = getEntity({
     endpoint,
     agentsMap,
-    assistantMap,
     agent_id: conversation?.agent_id,
-    assistant_id: conversation?.assistant_id,
   });
   const entityName = entity?.name ?? '';
 
-  const isNotAppendable =
-    latestMessage?.error === true && latestMessage.isCreatedByUser === true && !isAssistant;
+  const isNotAppendable = latestMessage?.error === true && latestMessage.isCreatedByUser === true;
   // && (conversationId?.length ?? 0) > 6; // also ensures that we don't show the wrong placeholder
 
   const insertComposerText = useCallback(
@@ -164,6 +167,12 @@ export default function useTextarea({
      * cancel request was in flight. Keep both messages distinct when the
      * composer already owns text; an empty composer receives the exact steer. */
     const currentText = textAreaRef.current?.value ?? '';
+    /* The words can reach this composer twice: handed over, and restored from the draft saved
+     * for the conversation. When it already holds exactly them, there is nothing to add. */
+    if (currentText === text) {
+      setPendingComposerText(undefined);
+      return;
+    }
     const handoffText = currentText.length > 0 ? `\n${text}` : text;
     if (!insertComposerText(handoffText)) {
       return;
@@ -173,25 +182,22 @@ export default function useTextarea({
   }, [insertComposerText, pendingComposerText, setPendingComposerText, textAreaRef]);
 
   useEffect(() => {
-    const currentValue = textAreaRef.current?.value ?? '';
-    if (currentValue) {
-      return;
-    }
-
+    /* Update even while the field holds text: a draft restored from code leaves the
+     * previous answer hint on the element, which would resurface once the text is cleared. */
     const getPlaceholderText = () => {
+      if (playground) return localize('com_ui_playground_placeholder');
       if (disabled) {
         return localize('com_endpoint_config_placeholder');
       }
-      const currentEndpoint = conversation?.endpoint ?? '';
       const currentAgentId = conversation?.agent_id ?? '';
-      const currentAssistantId = conversation?.assistant_id ?? '';
-      if (isAgent && (!currentAgentId || !agentsMap?.[currentAgentId])) {
-        return localize('com_endpoint_agent_placeholder');
-      } else if (
-        isAssistant &&
-        (!currentAssistantId || !assistantMap?.[currentEndpoint]?.[currentAssistantId])
-      ) {
-        return localize('com_endpoint_assistant_placeholder');
+      if (isAgent && !(currentAgentId && agentsMap?.[currentAgentId])) {
+        /* No text while the agent is still loading: it may well be there. */
+        if (pending) {
+          return '';
+        }
+        if (!currentAgentId || agentGone) {
+          return localize('com_endpoint_agent_placeholder');
+        }
       }
 
       if (isNotAppendable) {
@@ -203,7 +209,7 @@ export default function useTextarea({
       }
 
       let sender: string | undefined;
-      if (isAssistant || isAgent) {
+      if (isAgent) {
         sender = getEntityName({ name: entityName, isAgent, localize });
       } else if (conversation) {
         sender = getSender(conversation as TEndpointOption);
@@ -225,7 +231,6 @@ export default function useTextarea({
 
       if (textAreaRef.current?.getAttribute('placeholder') !== placeholderText) {
         textAreaRef.current?.setAttribute('placeholder', placeholderText);
-        forceResize(textAreaRef.current);
       }
     };
 
@@ -237,12 +242,13 @@ export default function useTextarea({
     isAgent,
     localize,
     disabled,
+    playground,
     getSender,
     agentsMap,
+    pending,
+    agentGone,
     entityName,
     textAreaRef,
-    isAssistant,
-    assistantMap,
     conversation,
     latestMessage,
     isNotAppendable,
@@ -348,11 +354,6 @@ export default function useTextarea({
       };
 
       try {
-        /** Assistants use their own upload path; bypass option resolution like drag-and-drop does */
-        if (isAssistantsEndpoint(conversation?.endpoint)) {
-          return await upload();
-        }
-
         /* Unified mode decides the destination from the file itself, matching the drop
          * handler. A caller that already knows where the file belongs, as the long-text
          * paste does, still passes that through. */
@@ -402,7 +403,6 @@ export default function useTextarea({
       showToast,
       openModal,
       routeFiles,
-      conversation,
       setFilesLoading,
       getUploadOptions,
       isUploadConfigPending,
@@ -454,7 +454,6 @@ export default function useTextarea({
       const attachment = resolvePastedTextFile(pastedText, {
         enabled: pasteLongTextAsFile,
         uploadsDisabled,
-        isAssistants: isAssistantsEndpoint(conversation?.endpoint),
         attachedFilenames,
         configPending: isUploadConfigPending,
         getOptions: getUploadOptions,

@@ -1,6 +1,9 @@
 process.env.CREDS_KEY =
   process.env.CREDS_KEY ?? '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
+import mongoose from 'mongoose';
+import { PrincipalType } from 'librechat-data-provider';
+import { MongoMemoryServer } from 'mongodb-memory-server';
 import type {
   TLangfuseUnavailableReason,
   TLangfuseUnavailableResponse,
@@ -135,6 +138,7 @@ function syncListBody(
 
 function mockReq(overrides = {}) {
   return {
+    productTracking: { enabled: true },
     user: { id: 'u1', role: 'ADMIN', tenantId: 't1' },
     params: {},
     body: {},
@@ -593,6 +597,62 @@ describe('createAdminLangfuseHandlers', () => {
   });
 
   describe('updateConnection', () => {
+    it('records only confirmed connection writes and excludes credentials', async () => {
+      const { handlers, deps } = createHandlers();
+      const productTracker = jest.fn();
+      const req = mockReq({
+        productTracker,
+        body: {
+          enabled: true,
+          destination: 'eu',
+          publicKey: 'pk-private',
+          secretKey: 'sk-private',
+        },
+      });
+      const res = mockRes();
+      await handlers.updateConnection(req, res);
+      expect(res.statusCode).toBe(200);
+      expect(productTracker.mock.calls).toEqual([
+        [
+          {
+            name: 'librechat.langfuse.connection.updated',
+            enabled: true,
+            configured: true,
+          },
+        ],
+      ]);
+      productTracker.mockClear();
+      deps.patchConfigFields.mockResolvedValueOnce(null);
+      await handlers.updateConnection(req, mockRes());
+      expect(productTracker).not.toHaveBeenCalled();
+      deps.patchConfigFields.mockRejectedValueOnce(new Error('write failed'));
+      await handlers.updateConnection(req, mockRes());
+      expect(productTracker).not.toHaveBeenCalled();
+      await handlers.updateConnection(mockReq({ productTracker, body: {} }), mockRes());
+      expect(productTracker).not.toHaveBeenCalled();
+    });
+
+    it('preserves a confirmed connection response when the tracker throws', async () => {
+      const { handlers } = createHandlers();
+      const res = mockRes();
+      await handlers.updateConnection(
+        mockReq({
+          productTracker: () => {
+            throw new Error('offline');
+          },
+          body: {
+            enabled: true,
+            destination: 'eu',
+            publicKey: 'pk-private',
+            secretKey: 'sk-private',
+          },
+        }),
+        res,
+      );
+      expect(res.statusCode).toBe(200);
+      expect(res.body?.enabled).toBe(true);
+    });
+
     it('requires destination', async () => {
       const { handlers } = createHandlers();
       const res = mockRes();
@@ -878,8 +938,7 @@ describe('createAdminLangfuseHandlers', () => {
       expect(res.statusCode).toBe(200);
       expect(global.fetch).not.toHaveBeenCalled();
       expect(deps.patchConfigFields).toHaveBeenCalledTimes(1);
-      expect(deps.patchConfigFields.mock.calls[0][3]['langfuse.enabled']).toBe(true);
-      expect(deps.patchConfigFields.mock.calls[0][3]['langfuse.projectId']).toBe('project-1');
+      expect(deps.patchConfigFields.mock.calls[0][3]).toEqual({ 'langfuse.enabled': true });
       expect(deps.recordConnectionUpdate).toHaveBeenCalledWith(
         expect.objectContaining({
           tenant_id: 't1',
@@ -916,10 +975,35 @@ describe('createAdminLangfuseHandlers', () => {
       expect(res.statusCode).toBe(200);
       expect(global.fetch).not.toHaveBeenCalled();
       expect(deps.patchConfigFields).toHaveBeenCalledTimes(1);
-      expect(deps.patchConfigFields.mock.calls[0][3]).toMatchObject({
-        'langfuse.enabled': false,
-        'langfuse.destination': 'removed-destination',
-        'langfuse.publicKey': 'pk-lf-1',
+      expect(deps.patchConfigFields.mock.calls[0][3]).toEqual({ 'langfuse.enabled': false });
+    });
+
+    it('does not reactivate a Base watermark over a role that keeps original images', async () => {
+      const body = { enabled: true, destination: 'eu', publicKey: 'pk-lf-1' };
+      const langfuse = { ...body, secretKey: encryptV3('sk-lf-secret') };
+      const watermark = { enabled: true };
+      const stored = {
+        ...baseConfigDoc(langfuse),
+        overrides: { langfuse, fileConfig: { imageGeneration: { watermark } } },
+        isActive: false,
+        configVersion: 1,
+      };
+      const role = {
+        ...baseConfigDoc({}),
+        principalId: 'artist',
+        overrides: { fileConfig: { imageGeneration: { keepOriginal: true } } },
+      };
+      const { handlers } = createHandlers({
+        findConfigByPrincipal: async () => stored,
+        patchConfigFields: async () => stored,
+        withImageConfigLock: async (_tenant: string, write: () => Promise<void>) => write(),
+        getImageConfigPeers: async () => [[role]],
+      });
+      const res = mockRes();
+      await handlers.updateConnection(mockReq({ body }), res);
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toMatchObject({
+        issues: [expect.objectContaining({ path: 'fileConfig.imageGeneration.watermark.enabled' })],
       });
     });
 
@@ -963,8 +1047,75 @@ describe('createAdminLangfuseHandlers', () => {
       });
       /** No priority is sent, so the store keeps the stored 42. */
       expect(deps.patchConfigFields.mock.calls[0][4]).toBeUndefined();
-      expect(deps.toggleConfigActive).toHaveBeenCalledWith('role', '__base__', true);
       expect(res.body).toMatchObject({ configured: true, enabled: true });
+    });
+
+    it('records the prompt-sync switch that a reactivating connection save restores', async () => {
+      process.env.LANGFUSE_PROMPT_SYNC_AVAILABLE = 'true';
+      const inactiveExisting = { ...baseConfigDoc(withPromptSync(true)), isActive: false };
+      const inactiveUpdated = {
+        ...baseConfigDoc({ ...withPromptSync(true), enabled: true }),
+        isActive: false,
+      };
+      const { handlers } = createHandlers({
+        findConfigByPrincipal: jest.fn().mockResolvedValue(inactiveExisting),
+        patchConfigFields: jest.fn().mockResolvedValue(inactiveUpdated),
+        toggleConfigActive: jest.fn().mockResolvedValue({ ...inactiveUpdated, isActive: true }),
+      });
+      const productTracker = jest.fn();
+      const res = mockRes();
+      await handlers.updateConnection(
+        mockReq({
+          productTracker,
+          body: { enabled: true, destination: 'eu', publicKey: 'pk-lf-1' },
+        }),
+        res,
+      );
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toMatchObject({ enabled: true, promptSync: { enabled: true } });
+      expect(productTracker.mock.calls).toEqual([
+        [{ name: 'librechat.langfuse.connection.updated', configured: true, enabled: true }],
+        [{ name: 'librechat.langfuse.promptSync.updated', enabled: true }],
+      ]);
+    });
+
+    it('records the committed change when a fail-closed audit write fails', async () => {
+      const { handlers } = createHandlers({
+        recordAuditEntry: jest.fn().mockRejectedValue(new Error('audit down')),
+        auditFailClosed: true,
+      });
+      const productTracker = jest.fn();
+      const res = mockRes();
+      await handlers.updateConnection(
+        mockReq({
+          productTracker,
+          body: { enabled: true, destination: 'eu', publicKey: 'pk-lf-1', secretKey: 'sk-lf-2' },
+        }),
+        res,
+      );
+      expect(res.statusCode).toBe(500);
+      expect(productTracker.mock.calls).toEqual([
+        [{ name: 'librechat.langfuse.connection.updated', configured: true, enabled: true }],
+      ]);
+    });
+
+    it('records nothing when a connection save keeps the effective state', async () => {
+      const stored = { ...tenantLangfuseConnection(), enabled: true };
+      const { handlers } = createHandlers({
+        findConfigByPrincipal: jest.fn().mockResolvedValue(baseConfigDoc(stored)),
+        patchConfigFields: jest.fn().mockResolvedValue(baseConfigDoc(stored)),
+      });
+      const productTracker = jest.fn();
+      const res = mockRes();
+      await handlers.updateConnection(
+        mockReq({
+          productTracker,
+          body: { enabled: true, destination: 'eu', publicKey: 'pk-lf-1' },
+        }),
+        res,
+      );
+      expect(res.statusCode).toBe(200);
+      expect(productTracker).not.toHaveBeenCalled();
     });
   });
 
@@ -1403,6 +1554,71 @@ describe('createAdminLangfuseHandlers', () => {
 
   describe('updatePromptSync', () => {
     it.each([true, false])(
+      'records the effective prompt-sync switch after a confirmed save (%s)',
+      async (enabled) => {
+        process.env.LANGFUSE_PROMPT_SYNC_AVAILABLE = 'true';
+        const { handlers, deps } = createHandlers({
+          findConfigByPrincipal: jest
+            .fn()
+            .mockResolvedValue(baseConfigDoc({ promptSync: { enabled: !enabled } })),
+          patchConfigFields: jest
+            .fn()
+            .mockResolvedValue(baseConfigDoc({ promptSync: { enabled } })),
+        });
+        const productTracker = jest.fn();
+        const req = mockReq({ productTracker, body: { enabled } });
+        await handlers.updatePromptSync(req, mockRes());
+        expect(deps.findConfigByPrincipal).toHaveBeenCalledWith('role', '__base__', {
+          includeInactive: true,
+        });
+        expect(productTracker.mock.calls).toEqual([
+          [
+            {
+              name: 'librechat.langfuse.promptSync.updated',
+              enabled,
+            },
+          ],
+        ]);
+        productTracker.mockClear();
+        deps.patchConfigFields.mockResolvedValueOnce(null);
+        await handlers.updatePromptSync(req, mockRes());
+        expect(productTracker).not.toHaveBeenCalled();
+        deps.patchConfigFields.mockRejectedValueOnce(new Error('write failed'));
+        await handlers.updatePromptSync(req, mockRes());
+        expect(productTracker).not.toHaveBeenCalled();
+        await handlers.updatePromptSync(mockReq({ productTracker, body: {} }), mockRes());
+        expect(productTracker).not.toHaveBeenCalled();
+      },
+    );
+
+    it('records nothing when the saved prompt-sync switch is unchanged or unread', async () => {
+      process.env.LANGFUSE_PROMPT_SYNC_AVAILABLE = 'true';
+      const doc = baseConfigDoc({ promptSync: { enabled: true } });
+      const { handlers, deps } = createHandlers({
+        findConfigByPrincipal: jest.fn().mockResolvedValue(doc),
+        patchConfigFields: jest.fn().mockResolvedValue(doc),
+      });
+      const productTracker = jest.fn();
+      const req = mockReq({ productTracker, body: { enabled: true } });
+      await handlers.updatePromptSync(req, mockRes());
+      deps.findConfigByPrincipal.mockRejectedValueOnce(new Error('read failed'));
+      const res = mockRes();
+      await handlers.updatePromptSync(req, res);
+      expect(res.statusCode).toBe(200);
+      expect(productTracker).not.toHaveBeenCalled();
+    });
+
+    it('does not read Base for product facts when tracking is off', async () => {
+      process.env.LANGFUSE_PROMPT_SYNC_AVAILABLE = 'true';
+      const { handlers, deps } = createHandlers();
+      await handlers.updatePromptSync(
+        mockReq({ productTracking: { enabled: false }, body: { enabled: true } }),
+        mockRes(),
+      );
+      expect(deps.findConfigByPrincipal).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])(
       'audits the saved prompt switch value %s after cache invalidation',
       async (enabled) => {
         process.env.LANGFUSE_PROMPT_SYNC_AVAILABLE = 'true';
@@ -1528,10 +1744,14 @@ describe('createAdminLangfuseHandlers', () => {
         patchConfigFields: jest.fn().mockResolvedValue(inactiveUpdated),
       });
       const res = mockRes();
+      const productTracker = jest.fn();
 
-      await handlers.updatePromptSync(mockReq({ body: { enabled: true } }), res);
+      await handlers.updatePromptSync(mockReq({ productTracker, body: { enabled: true } }), res);
 
-      expect(deps.findConfigByPrincipal).not.toHaveBeenCalled();
+      /** The only read is the product fact comparison; the patch sends no priority. */
+      expect(deps.findConfigByPrincipal.mock.calls).toEqual([
+        ['role', '__base__', { includeInactive: true }],
+      ]);
       expect(deps.patchConfigFields.mock.calls[0][4]).toBeUndefined();
       expect(deps.toggleConfigActive).not.toHaveBeenCalled();
       expect(res.statusCode).toBe(200);
@@ -1543,6 +1763,8 @@ describe('createAdminLangfuseHandlers', () => {
       await getConnectionHandlers.getConnection(mockReq(), getConnectionRes);
 
       expect(res.body).toEqual(getConnectionRes.body);
+      /** An inactive Base has no effective prompt sync before or after the save. */
+      expect(productTracker).not.toHaveBeenCalled();
     });
 
     it('returns the fresh connection status shape, same as GET /connection', async () => {
@@ -2624,6 +2846,76 @@ describe('createAdminLangfuseHandlers', () => {
         tenantId: undefined,
       });
       delete process.env.LANGFUSE_PROJECT_ID;
+    });
+  });
+});
+
+describe('a Langfuse toggle against the stored config', () => {
+  let mongo: MongoMemoryServer;
+  let dataSchemas: typeof import('@librechat/data-schemas');
+  let methods: ReturnType<typeof import('@librechat/data-schemas').createMethods>;
+
+  beforeAll(async () => {
+    dataSchemas = await import('@librechat/data-schemas');
+    mongo = await MongoMemoryServer.create();
+    await mongoose.connect(mongo.getUri());
+    dataSchemas.createModels(mongoose);
+    methods = dataSchemas.createMethods(mongoose);
+  });
+
+  afterAll(async () => {
+    await mongoose.disconnect();
+    await mongo.stop();
+  });
+
+  it('keeps a connection saved while the toggle was in flight', async () => {
+    let holdToggle: (() => Promise<void>) | undefined;
+    const { handlers } = createHandlers({
+      findConfigByPrincipal: async (...args: Parameters<typeof methods.findConfigByPrincipal>) => {
+        const seen = await methods.findConfigByPrincipal(...args);
+        const hold = holdToggle;
+        holdToggle = undefined;
+        await hold?.();
+        return seen;
+      },
+      patchConfigFields: methods.patchConfigFields,
+      toggleConfigActive: methods.toggleConfigActive,
+    });
+    const save = async (body: Record<string, unknown>, project = 'project-1') => {
+      global.fetch = jest
+        .fn()
+        .mockResolvedValue(projectResponse(project)) as unknown as typeof fetch;
+      const res = mockRes();
+      await handlers.updateConnection(mockReq({ body }), res);
+      return res;
+    };
+
+    await dataSchemas.tenantStorage.run({ tenantId: 't1' }, async () => {
+      await save(
+        { enabled: false, destination: 'eu', publicKey: 'pk-old', secretKey: 'sk-old' },
+        'project-old',
+      );
+      let replacement: MockRes | undefined;
+      holdToggle = async () => {
+        replacement = await save(
+          { enabled: false, destination: 'us', publicKey: 'pk-new', secretKey: 'sk-new' },
+          'project-new',
+        );
+      };
+
+      const toggle = await save({ enabled: true, destination: 'eu', publicKey: 'pk-old' });
+
+      expect(replacement?.statusCode).toBe(200);
+      expect(toggle.statusCode).toBe(200);
+      const config = await methods.findConfigByPrincipal(PrincipalType.ROLE, '__base__');
+      expect(config?.overrides).toMatchObject({
+        langfuse: {
+          enabled: true,
+          destination: 'us',
+          publicKey: 'pk-new',
+          projectId: 'project-new',
+        },
+      });
     });
   });
 });

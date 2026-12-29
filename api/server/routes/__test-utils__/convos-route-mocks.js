@@ -85,9 +85,20 @@ module.exports = {
   agents: () => ({ sleep: jest.fn() }),
 
   api: (overrides = {}) => ({
+    createModelsService: jest.fn(() => ({ getEndpointModelsConfig: jest.fn() })),
+    createSavedSpecTargetResolver: jest.fn(() => jest.fn()),
     createGetConversationHandler: jest.requireActual(
       '../../../../packages/api/src/conversations/load.ts',
     ).createGetConversationHandler,
+    createFileExclusionHandler: jest.requireActual(
+      '../../../../packages/api/src/conversations/exclusion.ts',
+    ).createFileExclusionHandler,
+    createFileExclusionReadHandler: jest.requireActual(
+      '../../../../packages/api/src/conversations/exclusion.ts',
+    ).createFileExclusionReadHandler,
+    createCodeApprovalModeHandler: jest.requireActual(
+      '../../../../packages/api/src/conversations/approval.ts',
+    ).createCodeApprovalModeHandler,
     withToolCallPreviews: (_req, result) => result,
     createGeneratedTitleHandler: jest.fn(() => jest.fn()),
     createRenameConversationHandler: jest.fn((deps) => {
@@ -139,6 +150,9 @@ module.exports = {
         .resolveConversationListFilters,
     ),
     resolveImportMaxFileSize: jest.fn(() => 262144000),
+    createLegacyImportUploadMiddleware: jest.fn(
+      (uploadSingle) => (req, res, next) => uploadSingle(req, res, next),
+    ),
     createAxiosInstance: jest.fn(() => ({
       get: jest.fn(),
       post: jest.fn(),
@@ -149,13 +163,16 @@ module.exports = {
     restoreTenantContextFromReq: jest.fn((req, res, next) => next()),
     createArchiveAllHandler: jest.fn(({ archiveAllConvos }) => {
       archiveAllHandler.mockImplementation(async (req, res) => {
-        const result = await archiveAllConvos(req.user.id);
+        const result = await archiveAllConvos(req.user.id, req.config?.interfaceConfig);
         return res.status(200).json(result);
       });
       return archiveAllHandler;
     }),
     createSubagentThreadViewHandler: jest.fn(() => (_req, res) => res.status(200).json({})),
     createSubagentTaskContentHandler: jest.fn(() => (_req, res) => res.status(200).json({})),
+    createChildThreadMessagesHandler: jest.fn(() => (_req, res) => res.status(200).json([])),
+    createChildThreadToolCallPartHandler: jest.fn(() => (_req, res) => res.status(200).json({})),
+    prepareToolCallPreviews: jest.fn(() => (messages) => messages),
     createSubagentControlHandler: jest.fn(() => (_req, res) => res.status(200).json({})),
     createSubagentControlReceiptHandler: () => jest.fn(),
     createBackgroundTaskIndexHandler: jest.fn(
@@ -167,6 +184,7 @@ module.exports = {
     createPullRequestLookup: jest.fn(() => jest.fn()),
     createPullRequestLookupStore: jest.fn(() => undefined),
     createPullRequestUserTokenFromEnv: jest.fn(() => undefined),
+    createIntegrationPullRequestToken: ({ fallback }) => fallback,
     createConversationPullRequestsHandler: jest.fn(() => jest.fn()),
     createConversationPullRequestHandler: jest.fn(
       () => (_req, res) => res.status(200).json({ pullRequest: null }),
@@ -234,16 +252,24 @@ module.exports = {
       });
       return markConvoUnreadHandler;
     }),
+    deleteAllOwnerConversations: jest.requireActual(
+      '../../../../packages/api/src/conversations/deleteAll.ts',
+    ).deleteAllOwnerConversations,
     deleteConvoSharedLinksWithCleanup: jest.fn(),
     deleteAllSharedLinksWithCleanup: jest.fn(),
     deleteAgentCheckpoints,
     deleteOwnedAgentCheckpoints,
     openCheckpointDeletion,
+    openChatFiles: (_req, db) => ({
+      deleteConvos: (...args) => db.deleteConvos(...args),
+      settle: async (result) => result,
+    }),
     isConversationImportError: jest.fn((error) => error?.name === 'ConversationImportError'),
     ...overrides,
   }),
 
   dataSchemas: () => ({
+    MAX_EXCLUDED_FILES: 500,
     logger: {
       debug: jest.fn(),
       info: jest.fn(),
@@ -261,10 +287,10 @@ module.exports = {
   dataProvider: (overrides = {}) => ({
     conversationListConfigSchema:
       jest.requireActual('librechat-data-provider').conversationListConfigSchema,
+    CODE_APPROVAL_MODES: jest.requireActual('librechat-data-provider').CODE_APPROVAL_MODES,
     CacheKeys: { GEN_TITLE: 'GEN_TITLE' },
     EModelEndpoint: {
-      azureAssistants: 'azureAssistants',
-      assistants: 'assistants',
+      agents: 'agents',
     },
     ...overrides,
   }),
@@ -293,6 +319,9 @@ module.exports = {
     setConvoPinned: jest.fn(),
     markConvoSeen: jest.fn(),
     markConvoUnread: jest.fn(),
+    setConvoFileExclusion: jest.fn(),
+    getConvoExcludedFiles: jest.fn(),
+    changeConvoCodeApprovalMode: jest.fn(),
     deleteAllSharedLinks: jest.fn(),
     deleteConvoSharedLink: jest.fn(),
     deleteToolCalls: jest.fn(),
@@ -337,8 +366,6 @@ module.exports = {
         next();
       }),
     })),
-
-  assistantEndpoint: () => ({ initializeClient: jest.fn() }),
 
   subagentThreadStore: () => ({
     subscribeActivity: jest.fn(),

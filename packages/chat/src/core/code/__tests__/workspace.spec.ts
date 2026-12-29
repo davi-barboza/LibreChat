@@ -17,7 +17,11 @@ import type {
   CodeEnvironmentStatusSnapshot,
   CodeWorkspaceEnvironmentResult,
 } from '../workspace';
-import { aggregateState, resolveCodeWorkspace } from '../workspace';
+import {
+  aggregateState,
+  resolveCodeWorkspace,
+  reconcileDraftWorkspaceCheckout,
+} from '../workspace';
 
 const agent = (overrides: Partial<Agent> & Pick<Agent, 'id'>): Agent => ({
   name: null,
@@ -93,6 +97,38 @@ const inputs = (overrides: Partial<CodeWorkspaceInputs> = {}): CodeWorkspaceInpu
 
 const projectA: CodeWorkspaceSelection = { environmentId: 'personal-vm', workspaceId: 'project-a' };
 
+describe('reconcileDraftWorkspaceCheckout', () => {
+  it.each([false, true])(
+    'filters inherited attachments when one is isolated-capable: %s',
+    (capable) => {
+      const selected = { ...projectA, additionalWorkspaceIds: ['project-b', 'project-c'] };
+      const target: CodeWorkspaceEnvironmentResult = {
+        environment: {
+          id: 'personal-vm',
+          name: 'Personal VM',
+          type: 'attached',
+          configSchema: { workspaces: { allowCheckoutSelection: true } },
+        },
+        state: 'ready',
+        selected,
+        workspaces: [
+          { id: 'project-a', workspaceInstances: ['git_worktree'] },
+          { id: 'project-b', ...(capable ? { workspaceInstances: ['git_worktree'] } : {}) },
+          { id: 'project-c' },
+        ],
+      };
+
+      expect(
+        reconcileDraftWorkspaceCheckout({ ...selected, checkout: 'isolated' }, target),
+      ).toEqual({
+        ...projectA,
+        checkout: 'isolated',
+        ...(capable ? { additionalWorkspaceIds: ['project-b'] } : {}),
+      });
+    },
+  );
+});
+
 describe('resolveCodeWorkspace', () => {
   it('returns an empty submission when no workspace is required', () => {
     const result = resolveCodeWorkspace(inputs({ canRunCode: false }));
@@ -131,6 +167,82 @@ describe('resolveCodeWorkspace', () => {
         inputs({ replacingDecision: true, canRunCode: false }),
       ).resolveSubmission(),
     ).toEqual({});
+  });
+
+  describe('while a new chat does not know its workspaces yet', () => {
+    const loading: CodeEnvironmentStatusSnapshot = { isLoading: true, isError: false };
+    const pendingStatus = (overrides: Partial<CodeWorkspaceInputs> = {}) =>
+      inputs({ statuses: { 'personal-vm': loading }, ...overrides });
+
+    it.each<[string, CodeWorkspaceInputs]>([
+      ['the status of its machine is loading', pendingStatus()],
+      ['the status has not been asked for', pendingStatus({ statuses: {} })],
+      ['the configuration is loading', inputs({ configurationLoaded: false })],
+      [
+        'the catalog may still name one of its subagents',
+        inputs({
+          capabilities: ['execute_code', 'stateful_code_sessions', 'subagents'],
+          primaryAgent: agent({
+            id: 'agent_primary',
+            code_environment_id: 'personal-vm',
+            subagents: { enabled: true, agent_ids: ['reviewer'] },
+          }),
+          agentsMap: undefined,
+          catalogPending: true,
+        }),
+      ],
+    ])('holds the send when %s', (_case, snapshot) => {
+      const result = resolveCodeWorkspace(snapshot);
+      expect(result.state).toBe('loading');
+      expect(result.mode).toBeUndefined();
+      expect(result.canSubmit).toBe(false);
+      expect(result.visible).toBe(true);
+      expect(result.resolveSubmission()).toBeUndefined();
+    });
+
+    it('sends at once when its owner chose to go without a workspace', () => {
+      const result = resolveCodeWorkspace(
+        pendingStatus({ conversation: conversation({ codeEnvironmentMode: 'without_attached' }) }),
+      );
+      expect(result.canSubmit).toBe(true);
+      expect(result.resolveSubmission(undefined, 'without_attached')).toEqual({
+        codeEnvironmentMode: 'without_attached',
+      });
+    });
+
+    it('sends at once for an agent without an attached machine', () => {
+      const result = resolveCodeWorkspace(
+        pendingStatus({ primaryAgent: agent({ id: 'agent_primary' }), catalogPending: true }),
+      );
+      expect(result.required).toBe(false);
+      expect(result.resolveSubmission()).toEqual({});
+    });
+
+    it('stops holding the send once the status failed, also while it is asked for again', () => {
+      for (const status of [
+        { isLoading: false, isError: true, isFetched: true },
+        { isLoading: true, isError: false, isFetched: true },
+      ]) {
+        const result = resolveCodeWorkspace(inputs({ statuses: { 'personal-vm': status } }));
+        expect(result.state).toBe('unavailable');
+        expect(result.resolveSubmission()).toEqual({ codeEnvironmentMode: 'without_attached' });
+      }
+    });
+
+    it('stops waiting for an agent the loaded catalog does not name', () => {
+      const result = resolveCodeWorkspace(
+        inputs({
+          capabilities: ['execute_code', 'stateful_code_sessions', 'subagents'],
+          primaryAgent: agent({
+            id: 'agent_primary',
+            subagents: { enabled: true, agent_ids: ['reviewer'] },
+          }),
+          catalogPending: false,
+        }),
+      );
+      expect(result.state).toBe('unavailable');
+      expect(result.canSubmit).toBe(true);
+    });
   });
 
   it('sends without attached workspaces only when the API supports decisions', () => {
@@ -174,6 +286,58 @@ describe('resolveCodeWorkspace', () => {
     expect(result.canSubmit).toBe(false);
   });
 
+  it.each([
+    { capabilities: ['subagent_graphs'], graphsEnabled: true, enabled: false, active: true },
+    { capabilities: ['subagents'], graphsEnabled: true, enabled: false, active: false },
+    { capabilities: ['subagent_graphs'], graphsEnabled: false, enabled: true, active: false },
+    { capabilities: ['subagents'], graphsEnabled: undefined, enabled: true, active: true },
+    { capabilities: ['subagent_graphs'], graphsEnabled: undefined, enabled: true, active: false },
+  ])(
+    'projects saved graph capabilities at send time: %j',
+    ({ capabilities, graphsEnabled, enabled, active }) => {
+      const result = resolveCodeWorkspace(
+        inputs({
+          capabilities: ['execute_code', 'stateful_code_sessions', ...capabilities],
+          primaryAgent: agent({
+            id: 'agent_primary',
+            stateful_code_sessions: false,
+            tools: [],
+            subagents: {
+              enabled,
+              allowSelf: false,
+              ...(graphsEnabled === undefined ? {} : { graphsEnabled }),
+              graphs: [
+                {
+                  type: 'team',
+                  name: 'Team',
+                  description: 'Work',
+                  agent_ids: ['member'],
+                  entry_agent_id: 'member',
+                  result_agent_id: 'member',
+                  edges: [],
+                },
+              ],
+            },
+          }),
+          agentsMap: {
+            member: agent({
+              id: 'member',
+              code_environment_id: 'personal-vm',
+              subagents: { enabled: true, agent_ids: ['unreachable'] },
+              edges: [{ from: 'member', to: 'unused-handoff', edgeType: 'handoff' }],
+            }),
+          },
+        }),
+      );
+      expect(result.required).toBe(active);
+      expect(result.canSubmit).toBe(true);
+      expect(result.environments.map(({ environment }) => environment.id)).toEqual(
+        active ? ['personal-vm'] : [],
+      );
+      expect(result.resolveSubmission()?.codeWorkspaces).toEqual(active ? [projectA] : undefined);
+    },
+  );
+
   describe('subagent machine inheritance', () => {
     const sealedChoice: CodeWorkspaceSelection[] = [
       { environmentId: 'runtime-vm', workspaceId: 'project-a', agentIds: ['agent_primary'] },
@@ -189,6 +353,7 @@ describe('resolveCodeWorkspace', () => {
     const graph = (startupConfig: Partial<TStartupConfig>) =>
       inputs({
         startupConfig,
+        capabilities: ['execute_code', 'stateful_code_sessions', 'subagents'],
         conversation: conversation({
           conversationId: 'saved',
           codeEnvironmentMode: 'attached',

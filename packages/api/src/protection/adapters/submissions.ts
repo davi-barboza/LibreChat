@@ -1,4 +1,5 @@
 import { isProxy } from 'node:util/types';
+import type { GraphEdge } from 'librechat-data-provider';
 import type { ContentFieldMap, ContentSource, JsonPointer, TextContentFragment } from '../types';
 import type { ContentTraversalScope, VisitNestedStringsBudget } from './nested';
 import {
@@ -19,7 +20,8 @@ import { getCanonicalFileInspectionCoverage } from '../files';
 
 interface AgentEdgeInput {
   readonly description?: string;
-  readonly prompt?: string;
+  /** Only a saved prompt is text to check; one built in code is a function. */
+  readonly prompt?: GraphEdge['prompt'];
   readonly promptKey?: string;
 }
 
@@ -64,10 +66,6 @@ interface FunctionToolContentInput extends FunctionDefinitionContentInput {
   readonly function?: FunctionDefinitionContentInput;
 }
 
-export interface AssistantContentInput extends AgentContentInput {
-  readonly tools?: readonly (string | FunctionToolContentInput | null | undefined)[];
-}
-
 interface ActionAuthContentInput {
   readonly authorization_type?: unknown;
   readonly custom_auth_header?: unknown;
@@ -88,7 +86,7 @@ interface ActionMetadataContentInput extends ActionAuthContentInput {
   readonly auth?: ActionAuthContentInput | null;
 }
 
-export interface AssistantActionContentInput {
+export interface ActionContentInput {
   readonly functions?: readonly (FunctionToolContentInput | null | undefined)[];
   readonly metadata?: ActionMetadataContentInput | null;
 }
@@ -218,6 +216,8 @@ interface StoredToolCallInput {
   readonly args?: unknown;
   readonly arguments?: unknown;
   readonly output?: unknown;
+  /** The questions of the tool, with the answers it got. */
+  readonly inputs?: readonly ({ readonly answer?: unknown } | null | undefined)[];
   readonly function?: {
     readonly name?: unknown;
     readonly arguments?: unknown;
@@ -828,39 +828,8 @@ function throwCollectedTraversalErrors(
   );
 }
 
-export function extractAssistantContent(
-  input: AssistantContentInput | null | undefined,
-  shouldInspect?: (fragment: TextContentFragment) => boolean,
-): readonly TextContentFragment[] {
-  const fragments: TextContentFragment[] = [];
-  const traversalErrors: ContentTraversalLimitError[] = [];
-  const traversalBudget: VisitNestedStringsBudget = { visitedNodes: 0 };
-  appendAgentDefinitionContent(fragments, input, traversalBudget);
-  appendFunctionToolsContent(
-    fragments,
-    input?.toolDefinitions,
-    '/toolDefinitions',
-    traversalErrors,
-    traversalBudget,
-    shouldInspect,
-  );
-  appendFunctionToolsContent(
-    fragments,
-    input?.tools,
-    '/tools',
-    traversalErrors,
-    traversalBudget,
-    shouldInspect,
-  );
-  collectTraversalAwareContent(fragments, traversalErrors, () =>
-    extractModelParameterContent(input),
-  );
-  throwCollectedTraversalErrors(fragments, traversalErrors);
-  return fragments;
-}
-
-export function extractAssistantActionContent(
-  input: AssistantActionContentInput | null | undefined,
+export function extractActionContent(
+  input: ActionContentInput | null | undefined,
   shouldInspect?: (fragment: TextContentFragment) => boolean,
 ): readonly TextContentFragment[] {
   const fragments: TextContentFragment[] = [];
@@ -1225,6 +1194,9 @@ const STORED_MESSAGE_ATTACHMENT_ARRAY_SCOPES: readonly ContentTraversalScope[] =
 ];
 const STORED_MESSAGE_TOOL_CALL_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
   { source: 'tool_argument', fields: ['name', 'arguments', 'output'] },
+];
+const STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
+  { source: 'tool_argument', fields: ['arguments'] },
 ];
 const STORED_MESSAGE_QUOTE_ARRAY_SCOPES: readonly ContentTraversalScope[] = [
   { source: 'message', fields: ['quote'] },
@@ -1727,6 +1699,23 @@ function extractStoredMessageContentWithBudget(
             'arguments',
             `stored-message.content.${index}.tool-call.arguments`,
             `/content/${index}/tool_call/arguments`,
+          );
+          /** What a person answered is an argument of the tool that asked. */
+          withReservedTraversalWork(1, () =>
+            visitBoundedArray(
+              captureBoundedArray<{ readonly answer?: unknown }>(
+                toolCall?.inputs,
+                STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES,
+              ),
+              STORED_MESSAGE_TOOL_INPUT_ARRAY_SCOPES,
+              (input, at) =>
+                addToolValue(
+                  input?.answer,
+                  'arguments',
+                  `stored-message.content.${index}.tool-call.input.${at}`,
+                  `/content/${index}/tool_call/inputs/${at}/answer`,
+                ),
+            ),
           );
           addToolValue(
             toolCall?.function?.name,

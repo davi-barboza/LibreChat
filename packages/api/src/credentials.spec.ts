@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-
 import type { CredentialRuntimeState } from './credentials';
 import {
   bootstrapCredentials,
@@ -10,8 +9,19 @@ import {
   getCredentialRuntimeState,
   isLegacyCredential,
 } from './credentials';
+import {
+  expectPrivateWindowsAcl,
+  grantWindowsEveryone,
+  inspectWindowsAcl,
+} from './utils/windowsAcl.helper';
 
 const credentialRuntimeKey = Symbol.for('librechat.credentials.runtime');
+const windows = process.platform === 'win32';
+
+function writeLegacyFile(file: string, contents: string): void {
+  fs.writeFileSync(file, contents, { mode: 0o600 });
+  if (process.platform === 'win32') grantWindowsEveryone(file, 'Read');
+}
 
 function resetCredentialRuntime(): void {
   const runtime = globalThis as typeof globalThis &
@@ -44,6 +54,28 @@ describe('credentials', () => {
     fs.rmSync(tempDirectory, { recursive: true, force: true });
   });
 
+  it('cleans what a client library reads by itself and leaves the rest as written', () => {
+    Object.assign(process.env, {
+      OPENAI_ORG_ID: 'made-up-\norg',
+      ANTHROPIC_CUSTOM_HEADERS: 'X-One: made-up-\u0001one\r\nX-Two: made-up-two',
+      OPENAI_PROJECT_ID: '\n',
+      OPENAI_ORGANIZATION: '',
+      GOOGLE_API_KEY: ' made-up-value ',
+      MADE_UP_OTHER: 'made-up-\nother',
+    });
+    delete process.env.GEMINI_API_KEY;
+
+    bootstrapCredentials();
+
+    expect(process.env.OPENAI_ORG_ID).toBe('made-up-org');
+    expect(process.env.ANTHROPIC_CUSTOM_HEADERS).toBe('X-One: made-up-one\r\nX-Two: made-up-two');
+    expect(process.env).not.toHaveProperty('OPENAI_PROJECT_ID');
+    expect(process.env.OPENAI_ORGANIZATION).toBe('');
+    expect(process.env.GOOGLE_API_KEY).toBe(' made-up-value ');
+    expect(process.env).not.toHaveProperty('GEMINI_API_KEY');
+    expect(process.env.MADE_UP_OTHER).toBe('made-up-\nother');
+  });
+
   it('generates and persists temporary credentials when values are absent', () => {
     const state = bootstrapCredentials();
 
@@ -51,7 +83,8 @@ describe('credentials', () => {
     expect(state.loadedFromFile).toEqual([]);
     expect(state.persistenceFailed).toBe(false);
     expect(getCredentialRuntimeState()).toEqual(state);
-    expect(fs.statSync(tempFile).mode & 0o777).toBe(0o600);
+    if (process.platform === 'win32') expectPrivateWindowsAcl(tempFile, 'file');
+    else expect(fs.statSync(tempFile).mode & 0o777).toBe(0o600);
     expect(getCredentialFingerprints()).toEqual(
       expect.objectContaining({
         CREDS_KEY: expect.any(String),
@@ -88,14 +121,13 @@ describe('credentials', () => {
       JWT_SECRET: 'c'.repeat(64),
       JWT_REFRESH_SECRET: 'd'.repeat(64),
     };
-    fs.writeFileSync(
+    writeLegacyFile(
       tempFile,
       `CREDS_KEY=${winningValues.CREDS_KEY}\nCREDS_IV=${winningValues.CREDS_IV}\n`,
     );
-    fs.writeFileSync(
+    writeLegacyFile(
       `${tempFile}.lock`,
       credentialNames.map((name) => `${name}=${winningValues[name]}`).join('\n'),
-      { mode: 0o600 },
     );
 
     const state = bootstrapCredentials();
@@ -104,6 +136,7 @@ describe('credentials', () => {
     expect(state.loadedFromFile).toEqual(credentialNames);
     expect(state.persistenceFailed).toBe(false);
     expect(fs.existsSync(`${tempFile}.lock`)).toBe(false);
+    if (process.platform === 'win32') expectPrivateWindowsAcl(tempFile, 'file');
     for (const name of credentialNames) {
       expect(process.env[name]).toBe(winningValues[name]);
     }
@@ -174,6 +207,8 @@ describe('credentials', () => {
   });
 
   it.each([
+    ['JWT_SECRET', 'secret'],
+    ['JWT_REFRESH_SECRET', 'secret'],
     ['JWT_SECRET', '16f8c0ef4a5d391b26034086c628469d3f9f497f08163ab9b40137092f2909ef'],
     ['JWT_REFRESH_SECRET', 'eaa5191f2914e30b9387fd84e254e4ba6fc51b4654968a9b0803b456a54b8418'],
   ] as const)('rejects retired default %s values', (name, value) => {
@@ -188,7 +223,7 @@ describe('credentials', () => {
     ['JWT_SECRET', '16f8c0ef4a5d391b26034086c628469d3f9f497f08163ab9b40137092f2909ef'],
     ['JWT_REFRESH_SECRET', 'eaa5191f2914e30b9387fd84e254e4ba6fc51b4654968a9b0803b456a54b8418'],
   ] as const)('rejects retired default %s values from temporary credentials', (name, value) => {
-    fs.writeFileSync(tempFile, `${name}=${value}\n`);
+    writeLegacyFile(tempFile, `${name}=${value}\n`);
 
     expect(() => bootstrapCredentials()).toThrow(
       `[credentials] ${name} uses a retired default value. Configure a unique replacement before starting LibreChat.`,
@@ -196,8 +231,8 @@ describe('credentials', () => {
   });
 
   it('rejects a retired default adopted from a concurrent temporary credential write', () => {
-    fs.writeFileSync(tempFile, `CREDS_KEY=${'a'.repeat(64)}\nCREDS_IV=${'b'.repeat(32)}\n`);
-    fs.writeFileSync(
+    writeLegacyFile(tempFile, `CREDS_KEY=${'a'.repeat(64)}\nCREDS_IV=${'b'.repeat(32)}\n`);
+    writeLegacyFile(
       `${tempFile}.lock`,
       [
         `CREDS_KEY=${'a'.repeat(64)}`,
@@ -205,13 +240,108 @@ describe('credentials', () => {
         'JWT_SECRET=16f8c0ef4a5d391b26034086c628469d3f9f497f08163ab9b40137092f2909ef',
         `JWT_REFRESH_SECRET=${'c'.repeat(64)}`,
       ].join('\n'),
-      { mode: 0o600 },
     );
 
     expect(() => bootstrapCredentials()).toThrow(
       '[credentials] JWT_SECRET uses a retired default value. Configure a unique replacement before starting LibreChat.',
     );
   });
+
+  if (windows) {
+    it('removes inherited and explicit unrelated grants before adopting a file', () => {
+      grantWindowsEveryone(tempDirectory, 'ReadAndExecute', 'ContainerInherit, ObjectInherit');
+      writeLegacyFile(
+        tempFile,
+        credentialNames
+          .map((name) => `${name}=${'a'.repeat(name === 'CREDS_IV' ? 32 : 64)}`)
+          .join('\n'),
+      );
+      expect(inspectWindowsAcl(tempFile).entries).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ sid: 'S-1-1-0', flags: 16 }),
+          expect.objectContaining({ sid: 'S-1-1-0', flags: 0 }),
+        ]),
+      );
+
+      const state = bootstrapCredentials();
+
+      expect(state.loadedFromFile).toEqual(credentialNames);
+      expect(state.generated).toEqual([]);
+      expect(state.persistenceFailed).toBe(false);
+      expectPrivateWindowsAcl(tempFile, 'file');
+    });
+
+    it.each(['WriteData', 'ChangePermissions'])(
+      'rejects a credential file with unrelated %s authority',
+      (right) => {
+        const contents = `CREDS_KEY=${'a'.repeat(64)}\n`;
+        writeLegacyFile(tempFile, contents);
+        grantWindowsEveryone(tempFile, right);
+        const acl = inspectWindowsAcl(tempFile);
+
+        const state = bootstrapCredentials();
+
+        expect(state.loadedFromFile).toEqual([]);
+        expect(state.persistenceFailed).toBe(true);
+        expect(fs.readFileSync(tempFile, 'utf8')).toBe(contents);
+        expect(inspectWindowsAcl(tempFile)).toEqual(acl);
+      },
+    );
+
+    it('replaces an incomplete file with a private file and removes the repair name', () => {
+      tempFile = path.join(tempDirectory, "settings [test] & 'private'");
+      process.env.LIBRECHAT_TEMP_CREDENTIALS_PATH = tempFile;
+      writeLegacyFile(tempFile, `CREDS_KEY=${'a'.repeat(64)}\n`);
+
+      const state = bootstrapCredentials();
+
+      expect(state.loadedFromFile).toEqual(['CREDS_KEY']);
+      expect(state.generated).toEqual(['CREDS_IV', 'JWT_SECRET', 'JWT_REFRESH_SECRET']);
+      expect(state.persistenceFailed).toBe(false);
+      expectPrivateWindowsAcl(tempFile, 'file');
+      expect(fs.readdirSync(tempDirectory)).toEqual([path.basename(tempFile)]);
+    });
+
+    it('rejects a multi-link credential without hardening or replacing either name', () => {
+      const alias = path.join(tempDirectory, 'alias');
+      writeLegacyFile(tempFile, `CREDS_KEY=${'a'.repeat(64)}\n`);
+      fs.linkSync(tempFile, alias);
+      const acl = inspectWindowsAcl(alias);
+
+      const state = bootstrapCredentials();
+
+      expect(state.loadedFromFile).toEqual([]);
+      expect(state.persistenceFailed).toBe(true);
+      expect(fs.statSync(tempFile).nlink).toBe(2);
+      expect(inspectWindowsAcl(alias)).toEqual(acl);
+    });
+
+    it('does not promote a multiply linked repair candidate', () => {
+      writeLegacyFile(tempFile, `CREDS_KEY=${'a'.repeat(64)}\n`);
+      const lock = `${tempFile}.lock`;
+      writeLegacyFile(lock, `JWT_SECRET=${'b'.repeat(64)}\n`);
+      fs.linkSync(lock, `${lock}.alias`);
+
+      const state = bootstrapCredentials();
+
+      expect(state.loadedFromFile).toEqual(['CREDS_KEY']);
+      expect(state.persistenceFailed).toBe(true);
+      expect(fs.statSync(lock).nlink).toBe(2);
+    });
+
+    it.each(['DeleteSubdirectoriesAndFiles', 'CreateFiles'])(
+      'does not stage credentials below a parent with unrelated %s rights',
+      (right) => {
+        grantWindowsEveryone(tempDirectory, right);
+
+        const state = bootstrapCredentials();
+
+        expect(state.loadedFromFile).toEqual([]);
+        expect(state.persistenceFailed).toBe(true);
+        expect(fs.readdirSync(tempDirectory)).toEqual([]);
+      },
+    );
+  }
 
   it('does not overwrite an explicitly selected environment file', () => {
     const environmentFile = path.join(tempDirectory, '.env');

@@ -26,12 +26,31 @@ export interface OAuthMetadata {
   revocation_endpoint_auth_methods_supported?: string[];
 }
 
+/**
+ * What happens to a sign-in whose provider names another issuer:
+ * - `strict`: refused unless the issuer is confirmed.
+ * - `evidence`: refused if the issuer's own metadata lists another token address.
+ * - `warn`: only logged.
+ */
+export type IssuerPolicy = 'strict' | 'evidence' | 'warn';
+
+/** What a sign-in keeps for its callback about the provider it began with. */
+export interface RecordedIssuer {
+  /** The issuer that the provider's metadata names. */
+  name: string;
+  /** Whether the provider says that it names itself in the callback (RFC 9207). */
+  announced: boolean;
+  policy: IssuerPolicy;
+}
+
 /** How the OAuth client credentials associated with stored tokens were obtained. */
 export type OAuthClientSource = 'configured' | 'dynamic';
 
 export interface OAuthStoredClientMetadata extends OAuthMetadata {
-  /** Random identifier shared by the access, refresh, and client records from one authorization. */
+  /** Random identifier shared by the access, refresh, and client records from one token generation. */
   credential_set_id?: string;
+  /** Internal approval identity retained across refreshes of one interactive authorization. */
+  authorization_id?: string;
   /** Internal upstream rejection marker, valid only while it matches this credential generation. */
   rejected_credential_set_id?: string;
   /** Canonical MCP server URL the tokens and client registration are bound to. */
@@ -66,11 +85,16 @@ export interface OAuthClientInformation {
   response_types?: string[];
   /** Scope */
   scope?: string;
+  /** Outcome of asking for supplemental offline access during dynamic registration. */
+  offlineAccess?: boolean;
   /** Token endpoint auth method */
   token_endpoint_auth_method?: string;
 }
 
 export interface MCPOAuthFlowMetadata extends FlowMetadata {
+  csrfAttemptBound?: boolean;
+  /** Whether this sign-in asked for offline access beyond the resource scopes. */
+  addedOfflineAccess?: boolean;
   serverName: string;
   userId: string;
   serverUrl: string;
@@ -84,6 +108,8 @@ export interface MCPOAuthFlowMetadata extends FlowMetadata {
   /** Whether this flow uses a configured client or a dynamically registered client. */
   clientSource?: OAuthClientSource;
   metadata?: OAuthMetadata;
+  /** Absent if the provider publishes no metadata, or if its addresses are configured. */
+  issuer?: RecordedIssuer;
   resourceMetadata?: OAuthProtectedResourceMetadata;
   authorizationUrl?: string;
   /**
@@ -109,11 +135,19 @@ export interface MCPOAuthFlowMetadata extends FlowMetadata {
    * parameters as the authorization request that produced the code.
    */
   sendResourceParameter?: boolean;
+  /**
+   * True when `oauth.skip_offline_access_consent_prompt` opted this server out of the
+   * SDK-injected `prompt=consent` parameter on `/authorize`. Captured at flow initiation
+   * so pending flows are not replayed after the operator flips the setting.
+   */
+  skipOfflineAccessConsentPrompt?: boolean;
 }
 
 export interface MCPOAuthTokens extends OAuthTokens {
   /** Internal identifier for the persisted credential set; never sent to the OAuth provider. */
   credential_set_id?: string;
+  /** Internal approval identity retained across refreshes of one interactive authorization. */
+  authorization_id?: string;
   /** When the tokens were obtained */
   obtained_at: number;
   /** Calculated expiry time */
@@ -130,4 +164,6 @@ export interface MCPOAuthTokens extends OAuthTokens {
 export interface ExtendedOAuthTokens extends OAuthTokens {
   /** Refresh token expiry in seconds (non-standard, some providers include this) */
   refresh_token_expires_in?: number;
+  /** Keycloak's name for `refresh_token_expires_in`; `0` means the refresh token has no expiry */
+  refresh_expires_in?: number;
 }

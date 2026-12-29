@@ -1,9 +1,8 @@
 import { PrincipalType, ResourceType } from 'librechat-data-provider';
-import type { RecordAuditEntryInput } from '@librechat/data-schemas';
-import type { RecordAuditEntry } from '~/admin/audit';
+import type { RecordAuditEntryInput, RecordAuditEntryOptions } from '@librechat/data-schemas';
 import type { PermissionChange } from './types';
 import type { ServerRequest } from '~/types';
-import { getAuditActor, isAuditFailClosed } from '~/admin/audit';
+import { getAuditActor, isAuditFailClosed, resolveAuditPolicy } from '~/admin/audit';
 import { PERMISSION_AUDIT_UNAVAILABLE } from './codes';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { buildAuditContext } from '~/admin/context';
@@ -16,14 +15,24 @@ const canonicalPrincipalId = (type: string, id: unknown): string => {
   return type !== PrincipalType.ROLE && OBJECT_ID_HEX.test(raw) ? raw.toLowerCase() : raw;
 };
 
+/** The permission boundary carries plain identifiers, independent of the audit storage. */
+export type PermissionAuditEntry = Omit<RecordAuditEntryInput, 'actor' | 'target'> & {
+  actor: { type: RecordAuditEntryInput['actor']['type']; id?: string; name: string };
+  target: { type: string; id?: string; name?: string };
+};
+
 export type AuditPlanItem = {
-  input: RecordAuditEntryInput;
+  input: PermissionAuditEntry;
   /** Grants or widens access; only these are held back when the audit store is down. */
   widening: boolean;
 };
 
 type AclAuditDeps = {
-  recordAuditEntry: RecordAuditEntry;
+  recordAuditEntry: (
+    input: PermissionAuditEntry,
+    options?: RecordAuditEntryOptions,
+  ) => Promise<unknown>;
+  recordAuditEntries?: (inputs: readonly PermissionAuditEntry[]) => Promise<(boolean | null)[]>;
   logger: { error: (message: string, error?: unknown) => void };
 };
 
@@ -203,6 +212,7 @@ export function planResourceAudit({
 }
 
 export type PermissionPlan = {
+  lease?: { ownerId: string; ttlMs: number };
   aclChanges: PermissionChange[];
   insightsChanges: PermissionChange[];
 };
@@ -221,7 +231,7 @@ export async function runAuditedPermissionUpdate<T>({
   req,
   resourceType,
   resourceId: rawResourceId,
-  failClosed = isAuditFailClosed(),
+  failClosed = resolveAuditPolicy(req, isAuditFailClosed()),
   deps,
   update,
 }: {
@@ -313,7 +323,29 @@ export async function runAuditedPermissionUpdate<T>({
         ...items.filter((item) => item.widening),
         ...items.filter((item) => !item.widening),
       ];
-      for (const item of ordered) {
+      let persisted: (boolean | null)[] = [];
+      if (ordered.length > 1 && deps.recordAuditEntries) {
+        try {
+          persisted = await deps.recordAuditEntries(ordered.map((item) => item.input));
+        } catch (error) {
+          deps.logger.error('[ResourcePermissions] Audit batch unavailable', safeMeta(error));
+        }
+      }
+      for (const [index, item] of ordered.entries()) {
+        if (persisted[index] === null) {
+          deps.logger.error('[ResourcePermissions] Audit append outcome unknown');
+          if (failClosed && item.widening) {
+            throw statusError(
+              'Permission change could not be audited',
+              PERMISSION_AUDIT_UNAVAILABLE,
+            );
+          }
+          continue;
+        }
+        if (persisted[index]) {
+          recorded.push(item);
+          continue;
+        }
         try {
           await deps.recordAuditEntry(item.input, { failClosed });
           recorded.push(item);

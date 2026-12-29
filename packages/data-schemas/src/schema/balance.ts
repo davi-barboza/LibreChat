@@ -42,6 +42,10 @@ const balanceSchema: Schema<t.IBalance> = new Schema<t.IBalance>({
     enum: BALANCE_REFILL_MODES,
     default: 'add',
   },
+  /** ISO timestamp with offset that periods align to; null or absent for rolling periods */
+  refillAnchor: {
+    type: String,
+  },
   /** Credits granted at the start of the current period; usage percent is measured against it */
   allotment: {
     type: Number,
@@ -69,6 +73,18 @@ const balanceSchema: Schema<t.IBalance> = new Schema<t.IBalance>({
   },
   reservedCredits: {
     type: Number,
+    select: false,
+  },
+  /** Debits that may be sent again until then; the write that debits adds its id here */
+  appliedDebits: {
+    type: [
+      {
+        _id: false,
+        id: { type: String, required: true },
+        until: { type: Date, required: true },
+      },
+    ],
+    default: undefined,
     select: false,
   },
   pendingRefill: {

@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import { nanoid } from 'nanoid';
 import { timingSafeEqual } from 'node:crypto';
-import { runAsSystem, tenantStorage, TransactionUnavailableError } from '@librechat/data-schemas';
+import { runAsSystem, tenantStorage } from '@librechat/data-schemas';
 import {
   channelConfigSchema,
+  CHANNEL_THREAD_CONTEXTS,
   channelGatewayWirePolicySchema,
   CHANNEL_GATEWAY_POLICY_VERSION,
 } from 'librechat-data-provider';
@@ -18,6 +19,7 @@ import { getSafeErrorMetadata } from '~/utils/errors';
 export interface SlackIdentity {
   teamId: string;
   botUserId: string;
+  appId: string;
 }
 
 function authenticatedUserId(req: Request): string | undefined {
@@ -52,6 +54,7 @@ const createInput = z
   .object({
     type: z.literal('slack'),
     credentialMode: z.enum(['shared', 'per_user']),
+    threadContext: z.enum(CHANNEL_THREAD_CONTEXTS).optional(),
   })
   .strict();
 const activateInput = z
@@ -66,6 +69,7 @@ const activateInput = z
   })
   .strict();
 const statusInput = z.object({ status: z.literal('disabled') }).strict();
+const threadContextInput = z.object({ threadContext: z.enum(CHANNEL_THREAD_CONTEXTS) }).strict();
 const modeInput = z
   .object({ credentialMode: z.enum(['shared', 'per_user']), revision: identifier })
   .strict();
@@ -81,9 +85,12 @@ export function publicChannel(
   | 'type'
   | 'status'
   | 'credentialMode'
+  | 'threadContext'
   | 'revision'
   | 'workspaceId'
   | 'slack'
+  | 'gatewayStartedAt'
+  | 'lastMessageAt'
 > {
   return {
     channelId: channel.channelId,
@@ -93,9 +100,12 @@ export function publicChannel(
     type: channel.type,
     status: channel.status,
     credentialMode: channel.credentialMode,
+    threadContext: channel.threadContext,
     revision: channel.revision,
     workspaceId: channel.workspaceId,
     slack: channel.slack,
+    gatewayStartedAt: channel.gatewayStartedAt,
+    lastMessageAt: channel.lastMessageAt,
   };
 }
 
@@ -138,7 +148,26 @@ export async function verifySlackChannelToken(token: string): Promise<SlackIdent
   ) {
     return null;
   }
-  return { teamId: result.data.team_id, botUserId: result.data.user_id };
+  const endpoint = new URL('https://slack.com/api/bots.info');
+  endpoint.searchParams.set('bot', result.data.bot_id);
+  endpoint.searchParams.set('team_id', result.data.team_id);
+  const botResponse = await fetch(endpoint, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!botResponse.ok) throw new Error('Slack bot identity service unavailable');
+  const bot = z
+    .object({
+      ok: z.literal(true),
+      bot: z.object({ id: z.string(), app_id: z.string().regex(/^A[A-Z0-9]+$/) }),
+    })
+    .safeParse(await botResponse.json());
+  if (!bot.success || bot.data.bot.id !== result.data.bot_id) return null;
+  return {
+    teamId: result.data.team_id,
+    botUserId: result.data.user_id,
+    appId: bot.data.bot.app_id,
+  };
 }
 
 export function createChannelHandlers(deps: ChannelDependencies): {
@@ -148,15 +177,12 @@ export function createChannelHandlers(deps: ChannelDependencies): {
   remove: RequestHandler;
   manifest: RequestHandler;
   bundle: RequestHandler;
+  started: RequestHandler;
   getThread: RequestHandler;
   putThread: RequestHandler;
   service: ChannelServiceGuard;
 } {
   function operationFailed(error: unknown, res: Response): void {
-    if (error instanceof TransactionUnavailableError) {
-      res.status(503).json({ error: error.code });
-      return;
-    }
     deps.logError(getSafeErrorMetadata(error));
     res.status(503).json({ error: 'channel_operation_failed' });
   }
@@ -212,6 +238,7 @@ export function createChannelHandlers(deps: ChannelDependencies): {
       type: 'slack',
       status: 'pending_install',
       credentialMode: parsed.data.credentialMode,
+      threadContext: parsed.data.threadContext,
       revision: nanoid(),
     });
     res.status(201).json(publicChannel(channel));
@@ -219,7 +246,7 @@ export function createChannelHandlers(deps: ChannelDependencies): {
 
   const update = protect(async (req, res, config) => {
     const channel = await ownedChannel(req);
-    if (!channel) {
+    if (!channel || channel.type !== 'slack') {
       res.status(404).json({ error: 'channel_not_found' });
       return;
     }
@@ -243,6 +270,21 @@ export function createChannelHandlers(deps: ChannelDependencies): {
         return;
       }
       res.json(publicChannel(disabled));
+      return;
+    }
+    const context = threadContextInput.safeParse(req.body);
+    if (context.success) {
+      // The revision stays: it would end every account link, and whose account is used is the same.
+      const updated = await deps.db.updateAgentChannel(
+        channel.channelId,
+        channel.createdBy,
+        context.data,
+      );
+      if (!updated) {
+        res.status(409).json({ error: 'channel_changed' });
+        return;
+      }
+      res.json(publicChannel(updated));
       return;
     }
     if (channel.workspaceId) {
@@ -282,7 +324,7 @@ export function createChannelHandlers(deps: ChannelDependencies): {
       return;
     }
     const identity = await deps.verifySlackToken(parsed.data.slack.botToken);
-    if (!identity) {
+    if (!identity || identity.appId !== parsed.data.slack.appId) {
       res.status(400).json({ error: 'invalid_slack_token' });
       return;
     }
@@ -298,7 +340,7 @@ export function createChannelHandlers(deps: ChannelDependencies): {
       {
         status: 'active',
         revision: nanoid(),
-        slack: { ...identity, appId: parsed.data.slack.appId },
+        slack: { ...identity, appIdVerified: true },
         encryptedBotToken,
 
         encryptedSigningSecret,
@@ -331,7 +373,7 @@ export function createChannelHandlers(deps: ChannelDependencies): {
 
   const manifest = protect(async (req, res, config) => {
     const channel = await ownedChannel(req);
-    if (!channel) {
+    if (!channel || channel.type !== 'slack') {
       res.status(404).json({ error: 'channel_not_found' });
       return;
     }
@@ -347,6 +389,8 @@ export function createChannelHandlers(deps: ChannelDependencies): {
         channelId: channel.channelId,
         transport: config?.transport,
         gatewayUrl: config?.gatewayUrl,
+        nativeSessions: config?.nativeSessions,
+        requireSlackLinkEmailMatch: config?.requireSlackLinkEmailMatch,
       }),
     );
   });
@@ -376,6 +420,7 @@ export function createChannelHandlers(deps: ChannelDependencies): {
         const requestedTenant = req.params.tenantId ?? req.get('x-tenant-id') ?? '_';
         if (
           !channel ||
+          channel.type !== 'slack' ||
           channel.status !== 'active' ||
           requestedTenant !== (channel.tenantId || '_')
         ) {
@@ -431,20 +476,38 @@ export function createChannelHandlers(deps: ChannelDependencies): {
       res.status(409).json({ error: 'channel_signing_secret_required' });
       return;
     }
+    // Activity is for the admin page; the gateway's copy of its connection never carries it.
+    const { gatewayStartedAt: _started, lastMessageAt: _message, ...wire } = publicChannel(channel);
     res.json({
       channel: {
-        ...publicChannel(channel),
+        ...wire,
         revision: channel.revision,
         slack,
       },
       credentials: { botToken, signingSecret },
       agent: { id: agent.id, name: agent.name ?? 'Agent' },
-      delivery: { maxDeliveryParts: config.maxDeliveryParts },
+      delivery: {
+        maxDeliveryParts: config.maxDeliveryParts,
+        preview: config.preview,
+        telemetryFooter: config.telemetryFooter,
+      },
       gateway: channelGatewayWirePolicySchema.parse({
         version: CHANNEL_GATEWAY_POLICY_VERSION,
         ...config,
       }),
     } satisfies ChannelServiceBundle);
+  });
+
+  /**
+   * A bound gateway reports once that it finished starting; the admin page shows when. A
+   * shared-workspace connection has no gateway of its own, so storage records nothing for it.
+   */
+  const started = serviceWithConfig(async (_req, res, channel) => {
+    if (await deps.db.recordAgentChannelStart(channel.channelId, Date.now())) {
+      res.sendStatus(204);
+      return;
+    }
+    res.status(404).json({ error: 'channel_not_found' });
   });
 
   const getThread = service(async (_req, res) => {
@@ -453,5 +516,16 @@ export function createChannelHandlers(deps: ChannelDependencies): {
 
   const putThread = getThread;
 
-  return { list, create, update, remove, manifest, bundle, getThread, putThread, service };
+  return {
+    list,
+    create,
+    update,
+    remove,
+    manifest,
+    bundle,
+    started,
+    getThread,
+    putThread,
+    service,
+  };
 }

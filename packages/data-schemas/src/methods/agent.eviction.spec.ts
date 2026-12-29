@@ -3,6 +3,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import { CacheKeys, AUTH_USER_DOC_BY_ID_PREFIX } from 'librechat-data-provider';
 import type { CacheStore, IUser } from '~/types';
 import { buildAuthUserDocEvictionFenceKey } from '~/utils/eviction';
+import { runAsSystem } from '~/config/tenantContext';
 import { createModels } from '~/models';
 import { createMethods } from './index';
 
@@ -17,7 +18,7 @@ const cache: CacheStore = {
 const originalMode = process.env.AUTH_USER_CACHE_MODE;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
+  mongoServer = await MongoMemoryServer.create({ instance: { args: ['--nounixsocket'] } });
   await mongoose.connect(mongoServer.getUri());
   createModels(mongoose);
   methods = createMethods(mongoose, {
@@ -132,5 +133,167 @@ describe('agent favorite cleanup evicts cached auth users', () => {
     expect(distinct).not.toHaveBeenCalled();
     distinct.mockRestore();
     expectCached(holder, holderKey);
+  });
+});
+
+describe('agent action credential cleanup', () => {
+  async function seed(id: string, actionId: string, author: mongoose.Types.ObjectId) {
+    await createAgent(id, author);
+    await mongoose.models.Action.create({
+      agent_id: id,
+      action_id: actionId,
+      user: author,
+      metadata: { domain: 'https://example.test' },
+    });
+    for (const type of ['oauth', 'oauth_refresh']) {
+      await methods.createToken({
+        userId: author,
+        type,
+        identifier: `${author}:${actionId}${type === 'oauth_refresh' ? ':refresh' : ''}`,
+        token: 'fixture',
+        expiresIn: 3600,
+      });
+    }
+  }
+
+  it('clears action documents and tokens when deleting an agent', async () => {
+    const author = new mongoose.Types.ObjectId();
+    await seed('agent_deleted', 'action_deleted', author);
+    await seed('agent_kept', 'action_kept', author);
+    await methods.deleteAgent({ id: 'agent_deleted' });
+    expect(await mongoose.models.Action.countDocuments({ agent_id: 'agent_deleted' })).toBe(0);
+    expect(await mongoose.models.Token.countDocuments({ identifier: /action_deleted/ })).toBe(0);
+    expect(await mongoose.models.Token.countDocuments({ identifier: /action_kept/ })).toBe(2);
+  });
+
+  it("keeps another tenant's actions and tokens when deleting a same-ID agent", async () => {
+    const author = new mongoose.Types.ObjectId();
+    const shared = 'agent_shared';
+    for (const tenantId of ['tenant-a', 'tenant-b']) {
+      await mongoose.models.Agent.create({
+        id: shared,
+        tenantId,
+        name: shared,
+        author,
+        provider: 'test',
+        model: 'test-model',
+      });
+      await mongoose.models.Action.create({
+        agent_id: shared,
+        action_id: 'action_shared',
+        tenantId,
+        user: author,
+        metadata: { domain: 'https://example.test' },
+      });
+      await mongoose.models.Token.create({
+        userId: author,
+        tenantId,
+        type: 'oauth',
+        identifier: `${author}:action_shared`,
+        token: 'fixture',
+        expiresAt: new Date(Date.now() + 3600000),
+      });
+    }
+    await runAsSystem(() => methods.deleteAgent({ id: shared, tenantId: 'tenant-a' }));
+    expect(
+      await mongoose.models.Action.countDocuments({ agent_id: shared, tenantId: 'tenant-a' }),
+    ).toBe(0);
+    expect(
+      await mongoose.models.Action.countDocuments({ agent_id: shared, tenantId: 'tenant-b' }),
+    ).toBe(1);
+    expect(
+      await mongoose.models.Token.countDocuments({ tenantId: 'tenant-b', type: 'oauth' }),
+    ).toBe(1);
+  });
+
+  it("keeps another tenant's actions during bulk owner erasure in system context", async () => {
+    const owner = new mongoose.Types.ObjectId();
+    const other = new mongoose.Types.ObjectId();
+    await mongoose.models.Agent.create([
+      {
+        id: 'agent_shared',
+        tenantId: 'tenant-a',
+        name: 'A',
+        author: owner,
+        provider: 'test',
+        model: 'test-model',
+      },
+      {
+        id: 'agent_shared',
+        tenantId: 'tenant-b',
+        name: 'B',
+        author: other,
+        provider: 'test',
+        model: 'test-model',
+      },
+    ]);
+    for (const tenantId of ['tenant-a', 'tenant-b']) {
+      await mongoose.models.Action.create({
+        agent_id: 'agent_shared',
+        action_id: 'action_shared',
+        tenantId,
+        user: tenantId === 'tenant-a' ? owner : other,
+        metadata: { domain: 'https://example.test' },
+      });
+      await mongoose.models.Token.create({
+        userId: tenantId === 'tenant-a' ? owner : other,
+        tenantId,
+        type: 'oauth',
+        identifier: `${owner}:action_shared`,
+        token: 'fixture',
+        expiresAt: new Date(Date.now() + 3600000),
+      });
+    }
+    await runAsSystem(() => methods.deleteUserAgents(owner.toString()));
+    expect(await mongoose.models.Action.countDocuments({ tenantId: 'tenant-a' })).toBe(0);
+    expect(await mongoose.models.Action.countDocuments({ tenantId: 'tenant-b' })).toBe(1);
+    expect(await mongoose.models.Token.countDocuments({ tenantId: 'tenant-a' })).toBe(0);
+    expect(await mongoose.models.Token.countDocuments({ tenantId: 'tenant-b' })).toBe(1);
+  });
+
+  it('clears actions and tokens on bulk owner deletion', async () => {
+    const author = new mongoose.Types.ObjectId();
+    await seed('agent_owned', 'action_owned', author);
+    await methods.deleteUserAgents(author.toString());
+    expect(await mongoose.models.Action.countDocuments({ agent_id: 'agent_owned' })).toBe(0);
+    expect(await mongoose.models.Token.countDocuments({ identifier: /action_owned/ })).toBe(0);
+  });
+});
+
+describe('the secrets of an agent', () => {
+  const secret = (agentId: string) => ({
+    agentId,
+    name: 'SHOP_TOKEN',
+    value: 'sealed',
+    hosts: ['api.example.com'],
+  });
+  const save = async (agentId: string) => {
+    await methods.createAgentSecret({
+      ...secret(agentId),
+      uses: { coding: true },
+      setBy: 'editor-1',
+    });
+    await methods.saveOwnAgentSecret({ ...secret(agentId), userId: 'person-1' });
+  };
+  const left = async () => {
+    const { AgentSecret, OwnAgentSecret } = mongoose.models;
+    return [await AgentSecret.distinct('agentId'), await OwnAgentSecret.distinct('agentId')];
+  };
+
+  it.each([
+    ['the agent', () => methods.deleteAgent({ id: 'agent_kept_secrets' })],
+    ['its author', (author: string) => methods.deleteUserAgents(author)],
+  ])('go with %s, also what people saved for themselves', async (_, remove) => {
+    const author = new mongoose.Types.ObjectId();
+    await createAgent('agent_kept_secrets', author);
+    await createAgent('agent_other', new mongoose.Types.ObjectId());
+    await save('agent_kept_secrets');
+    await save('agent_other');
+
+    await remove(author.toString());
+
+    await expect(left()).resolves.toEqual([['agent_other'], ['agent_other']]);
+    await methods.deleteAgent({ id: 'agent_other' });
+    await expect(left()).resolves.toEqual([[], []]);
   });
 });

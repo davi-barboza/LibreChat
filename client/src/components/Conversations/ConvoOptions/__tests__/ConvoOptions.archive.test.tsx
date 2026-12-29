@@ -5,14 +5,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import '@testing-library/jest-dom';
 import ConvoOptions from '../ConvoOptions';
 
-const mockArchiveMutate = jest.fn();
+const mockArchive = jest.fn();
+const mockRestore = jest.fn();
 const mockNavigate = jest.fn();
 const mockNewConversation = jest.fn();
 const mockRetainView = jest.fn();
 const mockSetIsPopoverActive = jest.fn();
-const mockAnnouncePolite = jest.fn();
-const mockSetConversation = jest.fn();
 const mockMutationHook = jest.fn();
+const mockDeleteOptions: { current?: { onSuccess?: () => void } } = {};
 
 jest.mock('@ariakit/react', () => ({
   MenuButton: jest
@@ -66,15 +66,12 @@ jest.mock('@librechat/client', () => ({
 jest.mock('~/data-provider', () => ({
   useDuplicateConversationMutation: () => ({ mutate: jest.fn(), isLoading: false }),
   useAssignConversationToProjectMutation: () => ({ mutate: jest.fn(), isLoading: false }),
-  useDeleteConversationMutation: () => {
+  useDeleteConversationMutation: (options: { onSuccess?: () => void }) => {
     mockMutationHook('delete');
+    mockDeleteOptions.current = options;
     return { mutate: jest.fn(), isLoading: false };
   },
   useGetStartupConfig: () => ({ data: { sharedLinksEnabled: false } }),
-  useArchiveConvoMutation: () => {
-    mockMutationHook('archive');
-    return { mutate: mockArchiveMutate, isLoading: false };
-  },
   usePinConversationMutation: () => {
     mockMutationHook('pin');
     return { mutate: jest.fn(), isLoading: false };
@@ -92,23 +89,27 @@ jest.mock('~/hooks', () => ({
   useNewConvo: () => ({ newConversation: mockNewConversation }),
 }));
 
-jest.mock('~/Providers', () => ({
-  useChatContext: () => ({
-    index: 0,
-    conversation: { conversationId: 'conversation-1', isArchived: true },
-    setConversation: mockSetConversation,
-  }),
-  useLiveAnnouncer: () => ({ announcePolite: mockAnnouncePolite }),
+jest.mock('~/hooks/Conversations/useArchive', () => ({
+  __esModule: true,
+  default: () => {
+    mockMutationHook('archive');
+    return { archive: mockArchive, restore: mockRestore, isLoading: false };
+  },
 }));
 
-let mockOpenRouteConvoId: string | undefined = 'conversation-1';
+/** The chat on screen when a request settles; `useOpenConversationId.spec` covers how it is read. */
+let mockOpenConvoId: string | undefined = 'conversation-1';
+
+jest.mock('~/hooks/Conversations/useOpenConversationId', () => ({
+  __esModule: true,
+  default: () => () => mockOpenConvoId,
+}));
 
 jest.mock('react-router-dom', () => {
   const actual = jest.requireActual('react-router-dom');
   return {
     ...actual,
     useNavigate: () => mockNavigate,
-    useParams: () => ({ conversationId: mockOpenRouteConvoId }),
   };
 });
 
@@ -148,83 +149,54 @@ const renderOptions = (isArchived: boolean, isActiveConvo = false) => {
 
 describe('ConvoOptions archive action', () => {
   beforeEach(() => {
-    jest.useFakeTimers();
-    mockArchiveMutate.mockReset();
-    mockNavigate.mockReset();
-    mockNewConversation.mockReset();
-    mockRetainView.mockReset();
-    mockSetIsPopoverActive.mockReset();
-    mockAnnouncePolite.mockReset();
-    mockSetConversation.mockReset();
-    mockOpenRouteConvoId = 'conversation-1';
-  });
-
-  afterEach(() => {
-    jest.useRealTimers();
+    mockArchive.mockReset();
+    mockRestore.mockReset();
   });
 
   /** The row's own state decides the direction: an unarchived pin stays listed beside the
    *  archive, and the previous page's rows outlive a status switch, so a list-level flag
    *  would offer to restore a conversation that was never archived. */
-  it('restores the open archived conversation state without navigating away from it', () => {
-    renderOptions(true);
+  it.each([
+    ['archives', false, 'com_ui_archive'],
+    ['restores', true, 'com_ui_unarchive'],
+  ])('%s the conversation of its row', (_name, isArchived, label) => {
+    renderOptions(isArchived);
+    fireEvent.click(screen.getByRole('button', { name: label }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'com_ui_unarchive' }));
+    const [asked, other] = isArchived ? [mockRestore, mockArchive] : [mockArchive, mockRestore];
+    expect(asked).toHaveBeenCalledWith('conversation-1');
+    expect(other).not.toHaveBeenCalled();
+  });
+});
 
-    expect(mockArchiveMutate).toHaveBeenCalledWith(
-      { conversationId: 'conversation-1', isArchived: false },
-      expect.objectContaining({ onSuccess: expect.any(Function), onError: expect.any(Function) }),
-    );
-    const [, callbacks] = mockArchiveMutate.mock.calls[0];
-    act(() => callbacks.onSuccess());
-    expect(mockNavigate).not.toHaveBeenCalled();
-    expect(mockNewConversation).not.toHaveBeenCalled();
-    /* The restored row leaves the archived list, unmounting this menu, so the message has
-       to reach the app-level live region rather than one inside the row. */
-    expect(mockAnnouncePolite).toHaveBeenCalledWith({
-      message: 'com_ui_convo_unarchived',
-      isStatus: true,
-    });
-    const [updater] = mockSetConversation.mock.calls[0];
-    expect(updater({ conversationId: 'conversation-1', isArchived: true })).toEqual({
-      conversationId: 'conversation-1',
-      isArchived: false,
-    });
-    /* The request outlives the row: if another chat is open by the time it resolves, the
-       restore must not replace it with the one the callback was created for. */
-    const otherOpen = { conversationId: 'conversation-2', isArchived: false };
-    expect(updater(otherOpen)).toBe(otherOpen);
+describe('ConvoOptions delete action', () => {
+  beforeEach(() => {
+    mockNavigate.mockReset();
+    mockNewConversation.mockReset();
+    mockRetainView.mockReset();
+    mockOpenConvoId = 'conversation-1';
+    mockDeleteOptions.current = undefined;
   });
 
-  it('archives an unarchived conversation and leaves the one it just hid', () => {
-    renderOptions(false);
+  it('opens a new chat when the conversation it deleted is the one on screen', () => {
+    renderOptions(false, true);
 
-    fireEvent.click(screen.getByRole('button', { name: 'com_ui_archive' }));
+    act(() => mockDeleteOptions.current?.onSuccess?.());
 
-    expect(mockArchiveMutate).toHaveBeenCalledWith(
-      { conversationId: 'conversation-1', isArchived: true },
-      expect.objectContaining({ onSuccess: expect.any(Function), onError: expect.any(Function) }),
-    );
-    const [, callbacks] = mockArchiveMutate.mock.calls[0];
-    act(() => callbacks.onSuccess());
     expect(mockNewConversation).toHaveBeenCalledTimes(1);
     expect(mockNavigate).toHaveBeenCalledWith('/c/new', { replace: true });
+    expect(mockRetainView).toHaveBeenCalled();
   });
 
-  /** Archiving the open chat opens a new one in its place, but the request outlives the
-   *  click: if the user has opened another chat by then, that is the one on screen and it
-   *  must be left alone. */
-  it('leaves a newer selection alone when the archive resolves', () => {
-    const { openAnotherChat } = renderOptions(false, true);
+  it('leaves an unsent chat alone when another conversation is deleted', () => {
+    mockOpenConvoId = 'new';
+    renderOptions(false);
 
-    fireEvent.click(screen.getByRole('button', { name: 'com_ui_archive' }));
-    mockOpenRouteConvoId = 'conversation-2';
-    act(() => openAnotherChat());
+    act(() => mockDeleteOptions.current?.onSuccess?.());
 
-    const [, callbacks] = mockArchiveMutate.mock.calls[0];
-    act(() => callbacks.onSuccess());
     expect(mockNewConversation).not.toHaveBeenCalled();
     expect(mockNavigate).not.toHaveBeenCalled();
+    expect(mockRetainView).toHaveBeenCalled();
   });
 });
 

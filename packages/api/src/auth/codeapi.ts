@@ -1,7 +1,9 @@
 import { SYSTEM_TENANT_ID, getTenantId } from '@librechat/data-schemas';
 import { createHash, createPrivateKey, randomUUID, sign as cryptoSign } from 'crypto';
 import type { KeyObject, JsonWebKey } from 'crypto';
-import type { ServerRequest } from '~/types';
+import type { Lent } from '~/agents/host/context';
+import type { TurnCaller } from '~/agents/scope';
+import { getRunSecrets } from '~/agents/host/context';
 import { isEnabled } from '~/utils';
 
 type CodeApiJwtAlg = 'EdDSA' | 'RS256';
@@ -208,7 +210,7 @@ function stringifyClaimValue(value: unknown): string | undefined {
   return undefined;
 }
 
-function resolveUser(req: ServerRequest): CodeApiUserContext {
+function resolveUser(req: TurnCaller): CodeApiUserContext {
   const user = req.user as CodeApiUserContext | undefined;
   if (!user) {
     throw new Error('Code API token minting requires an authenticated user');
@@ -256,7 +258,7 @@ export function getCodeApiTenantIdForUser(user: { tenantId?: string }): string {
   return tenantId;
 }
 
-export function getCodeApiTenantId(req: ServerRequest): string {
+export function getCodeApiTenantId(req: TurnCaller): string {
   const user = resolveUser(req);
   return getCodeApiTenantIdForUser({ tenantId: stringifyClaimValue(user.tenantId) });
 }
@@ -270,7 +272,7 @@ export function isCodeApiJwtAuthEnabled(): boolean {
   return isManagedCodeApiJwtMode() || isEnabled(process.env.CODEAPI_JWT_ENABLED);
 }
 
-function resolvePrincipalSource(req: ServerRequest): PrincipalSource {
+function resolvePrincipalSource(req: TurnCaller): PrincipalSource {
   if (req.authStrategy === 'openidJwt') {
     return 'openid_reuse';
   }
@@ -299,7 +301,7 @@ function canonicalContextHash(input: {
 }
 
 function buildClaims(
-  req: ServerRequest,
+  req: TurnCaller,
   config: SigningConfig,
   now: number,
   codeWorkerId?: string,
@@ -392,11 +394,17 @@ function pruneTokenCache(now: number): void {
   }
 }
 
-export async function mintCodeApiToken(req: ServerRequest, codeWorkerId?: string): Promise<string> {
+/** The token of `signCodeApiToken`, by the web process where a run executes elsewhere. */
+export async function mintCodeApiToken(req: TurnCaller, codeWorkerId?: string): Promise<string> {
   if (!isCodeApiJwtAuthEnabled()) {
     return '';
   }
+  const secrets = getRunSecrets();
+  return secrets ? secrets.sandbox(codeWorkerId) : signCodeApiToken(req, codeWorkerId).token;
+}
 
+/** Signs `req.user` in to the sandbox. `until` says how long the token may be used again. */
+export function signCodeApiToken(req: TurnCaller, codeWorkerId?: string): Lent {
   const config = getSigningConfig();
   const now = Math.floor(Date.now() / 1000);
   pruneTokenCache(now);
@@ -408,23 +416,20 @@ export async function mintCodeApiToken(req: ServerRequest, codeWorkerId?: string
     cached.cachedUntil > now &&
     cached.expiresAt > now + TOKEN_REUSE_SAFETY_WINDOW_SECONDS
   ) {
-    return cached.token;
+    return { token: cached.token, until: cached.cachedUntil * 1000 };
   }
 
   const token = signJwt(config, claims);
-  tokenCache.set(key, {
-    token,
-    expiresAt: claims.exp,
-    cachedUntil: Math.min(
-      now + config.cacheSeconds,
-      claims.exp - TOKEN_REUSE_SAFETY_WINDOW_SECONDS,
-    ),
-  });
-  return token;
+  const cachedUntil = Math.min(
+    now + config.cacheSeconds,
+    claims.exp - TOKEN_REUSE_SAFETY_WINDOW_SECONDS,
+  );
+  tokenCache.set(key, { token, expiresAt: claims.exp, cachedUntil });
+  return { token, until: cachedUntil * 1000 };
 }
 
 export async function getCodeApiAuthHeaders(
-  req?: ServerRequest,
+  req?: TurnCaller,
   codeWorkerId?: string,
 ): Promise<Record<string, string>> {
   if (!req || !isCodeApiJwtAuthEnabled()) {

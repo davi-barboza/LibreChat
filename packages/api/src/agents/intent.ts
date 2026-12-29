@@ -24,12 +24,17 @@
  */
 
 import { logger } from '@librechat/data-schemas';
-import { Tools, Constants } from 'librechat-data-provider';
 import {
   Constants as AgentConstants,
   INTENT_LABEL_MARKER,
   INTENT_DESCRIPTION,
 } from '@librechat/agents';
+import {
+  Tools,
+  Constants,
+  CREATE_AGENT_TOOL_NAME,
+  UPDATE_AGENT_TOOL_NAME,
+} from 'librechat-data-provider';
 import type { LCTool, LCToolRegistry, JsonSchemaType } from '@librechat/agents';
 import type { AgentToolOptions } from 'librechat-data-provider';
 import type { CapabilityToolNames } from './selection';
@@ -61,6 +66,8 @@ export const NATIVE_INTENT_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
   EDIT_FILE_TOOL_NAME,
   SET_MEMORY_TOOL_NAME,
   DELETE_MEMORY_TOOL_NAME,
+  CREATE_AGENT_TOOL_NAME,
+  UPDATE_AGENT_TOOL_NAME,
 ]);
 
 /**
@@ -110,6 +117,12 @@ function coerceArgsObject(args: unknown): Record<string, unknown> | undefined {
     }
   }
   return undefined;
+}
+
+/** What a call says it is for, or nothing when it does not say. */
+export function readIntent(args: unknown): string | undefined {
+  const intent = coerceArgsObject(args)?.[INTENT_ARG];
+  return typeof intent === 'string' && intent.trim() !== '' ? intent.trim() : undefined;
 }
 
 /** Whether tool-call args carry the `intent` key at all (any value). */
@@ -206,6 +219,12 @@ function isIntentLabelProperty(property: JsonSchemaType | undefined): boolean {
     typeof property.description === 'string' &&
     property.description.startsWith(INTENT_LABEL_MARKER)
   );
+}
+
+/** Whether the tool itself takes an `intent` argument, which is not the label of a call. */
+export function ownsIntentParam({ parameters }: Pick<LCTool, 'parameters'>): boolean {
+  const property = parameters?.properties?.[INTENT_ARG];
+  return property != null && !isIntentLabelProperty(property);
 }
 
 /** Returns a copy of the def without the intent LABEL property (marker-guarded). */
@@ -459,6 +478,26 @@ export function sanitizeIntentLabels(params: {
     semanticIntentToolNames: Array.from(semanticIntentToolNames),
     semanticIntentBlockedToolNames: Array.from(semanticIntentBlockedToolNames),
   };
+}
+
+/**
+ * The tools whose stated intents may guide a summary: those of any agent of the run, except names
+ * that another agent has with a schema of its own.
+ */
+export function collectSemanticIntentToolNames(
+  agents: Iterable<{
+    semanticIntentToolNames?: readonly string[];
+    semanticIntentBlockedToolNames?: readonly string[];
+  }>,
+): Set<string> {
+  const names = new Set<string>();
+  const blocked = new Set<string>();
+  for (const agent of agents) {
+    for (const name of agent.semanticIntentToolNames ?? []) names.add(name);
+    for (const name of agent.semanticIntentBlockedToolNames ?? []) blocked.add(name);
+  }
+  for (const name of blocked) names.delete(name);
+  return names;
 }
 
 /**

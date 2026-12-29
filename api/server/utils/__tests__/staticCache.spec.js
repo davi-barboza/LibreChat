@@ -3,6 +3,7 @@ const path = require('path');
 const express = require('express');
 const request = require('supertest');
 const zlib = require('zlib');
+const { setUploadedImageSecurityHeaders } = require('@librechat/api');
 const staticCache = require('../staticCache');
 
 const binaryParser = (res, callback) => {
@@ -125,6 +126,18 @@ describe('staticCache', () => {
       expect(response.headers['cache-control']).toBe('public, max-age=0');
     });
 
+    it('should not set cache headers for Windows backslash dist\\images paths', () => {
+      const expressStaticSpy = jest.spyOn(express, 'static');
+      staticCache(testDir, { skipGzipScan: true });
+      const { setHeaders } = expressStaticSpy.mock.calls[0][1];
+      expressStaticSpy.mockRestore();
+
+      const res = { locals: {}, setHeader: jest.fn() };
+      setHeaders(res, 'C:\\project\\client\\dist\\images\\logo.png');
+
+      expect(res.setHeader).not.toHaveBeenCalled();
+    });
+
     it('should set no-cache headers when noCache option is true', async () => {
       app.use(staticCache(testDir, { noCache: true }));
 
@@ -212,6 +225,19 @@ describe('staticCache', () => {
       expect(response.headers['cache-control']).toBe('public, max-age=3600, s-maxage=1800');
     });
   });
+
+  it.each([true, false])(
+    'sandboxes uploaded documents with skipGzipScan=%s',
+    async (skipGzipScan) => {
+      app.use(
+        staticCache(testDir, { skipGzipScan, setResponseHeaders: setUploadedImageSecurityHeaders }),
+      );
+
+      const response = await request(app).get('/index.html').expect(200);
+      expect(response.headers['content-security-policy']).toContain('sandbox');
+      expect(response.headers['x-content-type-options']).toBe('nosniff');
+    },
+  );
 
   describe('express-static-gzip behavior', () => {
     beforeEach(() => {

@@ -38,6 +38,12 @@ import { violationFile } from './keyvFiles';
 const inMemoryCacheMap = new Map<string, Keyv>();
 
 /**
+ * In-memory namespaces whose keys are not revisited, so a plain Map would keep expired entries:
+ * a size-bounded store that also sweeps expired entries without a read.
+ */
+const bounded = new Set<string>([CacheKeys.APP_CONFIG, CacheKeys.DISCORD_METADATA]);
+
+/**
  * Each Redis adapter attaches listeners to the process-wide client. Reuse it for
  * identical inputs so request-time lookups do not retain a new adapter forever.
  * TTL remains part of the identity: Redis callers can share keys while using
@@ -97,7 +103,14 @@ export const standardCache = (
   fallbackStore?: object,
   options: { throwOnErrors?: boolean } = {},
 ): Keyv => {
-  if (keyvRedisClient && !cacheConfig.FORCED_IN_MEMORY_CACHE_NAMESPACES?.includes(namespace)) {
+  // Author orders are disposable pagination hints. A per-process budget keeps user-shaped
+  // keys from consuming shared Redis memory. A cache miss already falls back to the database.
+  const authorOrder = namespace === CacheKeys.AGENT_AUTHOR_ORDER;
+  if (
+    !authorOrder &&
+    keyvRedisClient &&
+    !cacheConfig.FORCED_IN_MEMORY_CACHE_NAMESPACES?.includes(namespace)
+  ) {
     const byTtl = redisCacheMap.get(namespace);
     const existing = byTtl?.get(ttl);
     if (existing) {
@@ -145,7 +158,7 @@ export const standardCache = (
   const cache = new Keyv({
     namespace,
     ttl,
-    store: namespace === CacheKeys.APP_CONFIG ? new ConfigMemoryStore() : new Map(),
+    store: bounded.has(namespace) || authorOrder ? new ConfigMemoryStore() : new Map(),
     serialize: JSON.stringify,
     deserialize: JSON.parse,
   });
@@ -196,6 +209,14 @@ export const sessionCache = (namespace: string, ttl?: number): MemoryStore | Con
   return store;
 };
 
+/** Takes back one request, but only from a count that still exists and is above zero. */
+const TAKE_BACK_SCRIPT = `
+if (tonumber(redis.call('GET', KEYS[1])) or 0) > 0 then
+  return redis.call('DECR', KEYS[1])
+end
+return 0
+`.trim();
+
 /**
  * Creates a rate limiter cache using Redis.
  * @param prefix - The key prefix for rate limiting.
@@ -237,7 +258,13 @@ export const limiterCache = (prefix: string): RedisStore | undefined => {
         throw err;
       }
     };
-    return new RedisStore({ sendCommand, prefix: limiterPrefix });
+    const store = new RedisStore({ sendCommand, prefix: limiterPrefix });
+    /* The store's own `DECR` would create the key again, below zero and without an expiry, when a
+     * request ends after its window. */
+    store.decrement = async (key) => {
+      await sendCommand('EVAL', TAKE_BACK_SCRIPT, '1', store.prefixKey(key));
+    };
+    return store;
   } catch (err) {
     logger.error(`Failed to create Redis rate limiter for prefix ${prefix}:`, err);
     return undefined;

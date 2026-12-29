@@ -1,4 +1,5 @@
 import path from 'path';
+import { inspect } from 'util';
 import { logger } from '@librechat/data-schemas';
 import { setPiiRegexProgramSizer } from 'librechat-data-provider';
 import type { TCustomConfig } from 'librechat-data-provider';
@@ -18,6 +19,174 @@ const createLoader = () =>
 
 const warnings = (spy: jest.SpyInstance): string =>
   spy.mock.calls.map(([message]) => String(message)).join('\n');
+
+it('normalizes explicit management bindings and SearXNG engines without adding defaults @scenario:yaml-serves-normalized-explicit-values', async () => {
+  const client = {
+    clientId: ' billing ',
+    subject: ' machine ',
+    tenantId: ' tenant ',
+    userId: ' 507F1F77BCF86CD799439011 ',
+  };
+  const input = {
+    version: '1.0',
+    endpoints: {
+      agents: {
+        managementApi: {
+          auth: { oidc: { enabled: false, requiredScopes: [' billing.read '] }, clients: [client] },
+        },
+      },
+    },
+    webSearch: { searxngSearchOptions: { engines: [' google ', ' bing'] } },
+  };
+  const config = await createCustomConfigLoader({
+    defaultConfigPath: 'librechat.yaml',
+    loadLocal: () => input,
+  })(false, { mode: 'reload' });
+  expect(config).toEqual({
+    version: '1.0',
+    endpoints: {
+      agents: {
+        managementApi: {
+          auth: {
+            oidc: { enabled: false, requiredScopes: ['billing.read'] },
+            clients: [
+              {
+                clientId: 'billing',
+                subject: 'machine',
+                tenantId: 'tenant',
+                userId: '507f1f77bcf86cd799439011',
+              },
+            ],
+          },
+        },
+      },
+    },
+    webSearch: { searxngSearchOptions: { engines: 'google,bing' } },
+  });
+  expect(client.clientId).toBe(' billing ');
+});
+
+describe('explicit configuration transforms', () => {
+  const github = {
+    appId: '${APP_ID}',
+    privateKey: '${APP_KEY}',
+    webhookSecret: '${WEBHOOK}',
+    clientId: '${CLIENT_ID}',
+    clientSecret: '${CLIENT_SECRET}',
+    host: 'github.com',
+  };
+  const oauth = { clientId: '${CLIENT_ID}', clientSecret: '${CLIENT_SECRET}', scope: 'repo' };
+  const pad = (fields: Record<string, string>) =>
+    Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, ` ${value} `]));
+  const environment = {
+    id: 'managed',
+    name: 'Managed',
+    default: true,
+    type: 'managed',
+    baseURL: 'https://code.example.com/v1',
+  };
+  it.each([
+    [{ interface: { theme: ' librechat ' } }, { interface: { theme: 'librechat' } }],
+    [
+      { interface: { theme: { version: 1, name: ' acme ', modes: {} } } },
+      { interface: { theme: { version: 1, name: 'acme', modes: {} } } },
+    ],
+    [
+      { interface: { schedules: { projectId: ' project ' } } },
+      { interface: { schedules: { projectId: 'project' } } },
+    ],
+    [
+      { mcpAppSandbox: { url: ' https://sandbox.example.com ' } },
+      { mcpAppSandbox: { url: 'https://sandbox.example.com' } },
+    ],
+    [
+      { endpoints: { agents: { events: { github: pad(github) } } } },
+      { endpoints: { agents: { events: { github } } } },
+    ],
+    [
+      {
+        endpoints: {
+          agents: {
+            pullRequests: {
+              host: ' github.com ',
+              token: ' ${TOKEN} ',
+              oauth: pad(oauth),
+              allowedRepositories: [' acme/project '],
+            },
+          },
+        },
+      },
+      {
+        endpoints: {
+          agents: {
+            pullRequests: {
+              host: 'github.com',
+              token: '${TOKEN}',
+              oauth,
+              allowedRepositories: ['acme/project'],
+            },
+          },
+        },
+      },
+    ],
+    [
+      {
+        endpoints: {
+          agents: {
+            statefulCodeSessions: {
+              allowedEnvironments: ['user'],
+              environments: [{ ...environment, baseURL: ` ${environment.baseURL} ` }],
+            },
+          },
+        },
+      },
+      {
+        endpoints: {
+          agents: {
+            statefulCodeSessions: { allowedEnvironments: ['user'], environments: [environment] },
+          },
+        },
+      },
+    ],
+  ])(
+    'returns the normalized explicit fields for %j @scenario:yaml-serves-normalized-explicit-values',
+    async (input, expected) => {
+      const load = createCustomConfigLoader({
+        defaultConfigPath: 'librechat.yaml',
+        loadLocal: () => ({ version: '1.0', ...input }),
+      });
+      await expect(load(false, { mode: 'reload' })).resolves.toEqual({
+        version: '1.0',
+        ...expected,
+      });
+    },
+  );
+});
+
+it('keeps MCP environment references and skill root paths for their runtime parsers @scenario:yaml-serves-normalized-explicit-values', async () => {
+  const input = {
+    version: '1.0',
+    mcpServers: { tools: { command: 'tools', args: [], env: { TOOL_PATH: '${PATH}' } } },
+    skillSync: {
+      github: {
+        sources: [
+          {
+            id: 'docs',
+            owner: 'example',
+            repo: 'skills',
+            paths: ['.'],
+            credentialKey: 'skills',
+          },
+        ],
+      },
+    },
+  };
+  const load = createCustomConfigLoader({
+    defaultConfigPath: 'librechat.yaml',
+    loadLocal: () => input,
+  });
+  await expect(load(false, { mode: 'reload' })).resolves.toEqual(input);
+});
 
 describe('createCustomConfigLoader interface.theme', () => {
   const originalConfigPath = process.env.CONFIG_PATH;
@@ -240,6 +409,81 @@ describe('createCustomConfigLoader policy links', () => {
   });
 });
 
+describe('createCustomConfigLoader retired schedule tool policy', () => {
+  const originalConfigPath = process.env.CONFIG_PATH;
+  let warn: jest.SpyInstance;
+
+  beforeEach(() => {
+    warn = jest.spyOn(logger, 'warn');
+    jest.spyOn(logger, 'error').mockImplementation(() => logger);
+    jest.spyOn(logger, 'info').mockImplementation(() => logger);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (originalConfigPath === undefined) {
+      delete process.env.CONFIG_PATH;
+    } else {
+      process.env.CONFIG_PATH = originalConfigPath;
+    }
+  });
+
+  it('still loads a config that carries the retired read-only list and says it no longer applies', async () => {
+    process.env.CONFIG_PATH = path.join(__dirname, '__fixtures__', 'schedules', 'retired.yaml');
+    const config = await createLoader()(false);
+
+    expect(config?.interface?.schedules).toMatchObject({
+      use: true,
+      mcpConsent: { enabled: true },
+    });
+    expect(warnings(warn)).toContain('interface.schedules.mcpConsent.readOnlyPolicy');
+    expect(warnings(warn)).toContain('schedule owner now chooses');
+  });
+
+  it('says nothing when the key is absent', async () => {
+    process.env.CONFIG_PATH = fixture('valid');
+    await createLoader()(false);
+
+    expect(warnings(warn)).not.toContain('readOnlyPolicy');
+  });
+
+  it('tells an operator who limits key runs to grants that there is no MCP server to be granted', async () => {
+    process.env.CONFIG_PATH = path.join(__dirname, '__fixtures__', 'remote', 'ungrantable.yaml');
+    const config = await createLoader()(false);
+
+    expect(config?.interface?.remoteAgents).toMatchObject({ use: true });
+    expect(warnings(warn)).toContain('Agent API key runs cannot use MCP tools');
+    expect(warnings(warn)).toContain('endpoints.agents.remoteApi.integrations.resources');
+    expect(warnings(warn)).toContain('"delegated"');
+  });
+
+  // `unset` uses the remote API and leaves the mode alone: key runs are not limited there.
+  it.each(['declared', 'owner', 'unset'])(
+    'says nothing about key runs when the %s configuration leaves nothing ungrantable',
+    async (name) => {
+      process.env.CONFIG_PATH = path.join(__dirname, '__fixtures__', 'remote', `${name}.yaml`);
+      await createLoader()(false);
+
+      expect(warnings(warn)).not.toContain('Agent API key runs');
+    },
+  );
+
+  it('tells an operator that A2A also needs background responses', async () => {
+    process.env.CONFIG_PATH = path.join(__dirname, '__fixtures__', 'remote', 'a2a.yaml');
+    const config = await createLoader()(false);
+
+    expect(config?.endpoints?.agents?.remoteApi?.a2a).toEqual({ enabled: true });
+    expect(warnings(warn)).toContain('endpoints.agents.remoteApi.background.enabled');
+  });
+
+  it('says nothing about key runs to a deployment that does not mention the remote API', async () => {
+    process.env.CONFIG_PATH = fixture('valid');
+    await createLoader()(false);
+
+    expect(warnings(warn)).not.toContain('Agent API key runs');
+  });
+});
+
 describe('createCustomConfigLoader remote fetch failures', () => {
   const originalConfigPath = process.env.CONFIG_PATH;
 
@@ -278,6 +522,122 @@ describe('createCustomConfigLoader remote fetch failures', () => {
     const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
     await expect(loaderFor(refused)()).resolves.toBeNull();
   });
+});
+
+describe('createCustomConfigLoader source errors', () => {
+  const originalConfigPath = process.env.CONFIG_PATH;
+  const secret = 'opaque-config-credential-canary';
+  const address = 'https://config.example/librechat.yaml';
+
+  beforeEach(() => {
+    process.env.CONFIG_PATH = address;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (originalConfigPath === undefined) delete process.env.CONFIG_PATH;
+    else process.env.CONFIG_PATH = originalConfigPath;
+  });
+
+  it.each([
+    [
+      'a line that does not parse',
+      async () => `cache: true\napiKey: '${secret}' x\nversion: 1.3.0\n`,
+      `Failed to parse the YAML config from ${address}, line 2, column 43: bad indentation of a mapping entry`,
+    ],
+    [
+      'a reason that names part of a value',
+      async () => `cache: true\napiKey: *${secret}\n`,
+      `Failed to parse the YAML config from ${address}, line 2, column 41: unidentified alias`,
+    ],
+    [
+      'a reason that spans lines',
+      async () => `cache: true\napiKey: !a%0A${secret} x\n`,
+      `Failed to parse the YAML config from ${address}, line 2, column 47: unknown tag`,
+    ],
+    [
+      'an HTTP error that returns the file',
+      async () => {
+        throw Object.assign(new Error('Request failed with status code 500'), {
+          response: { status: 500, data: `apiKey: ${secret}` },
+        });
+      },
+      `Failed to fetch the remote config file from ${address}, HTTP 500`,
+    ],
+  ])('says where and why without the content for %s', async (_case, fetchRemote, expected) => {
+    const error = jest.spyOn(logger, 'error').mockImplementation(() => logger);
+    const load = createCustomConfigLoader({
+      loadLocal: loadYaml,
+      defaultConfigPath: fixture('valid'),
+      fetchRemote,
+    });
+
+    const failure = await load(true, { mode: 'reload' }).catch((cause: unknown) => cause);
+
+    expect(failure).toBeInstanceOf(ConfigReloadError);
+    expect(failure).toMatchObject({ message: expected });
+    expect(error).toHaveBeenCalledWith(expected);
+    expect(inspect([failure, error.mock.calls], { depth: Infinity })).not.toContain(secret);
+  });
+
+  it.each([
+    [`HTTPS://config.example/librechat.yaml?private_token=${secret}`, address],
+    [`ftp://user:${secret}@config.example/librechat.yaml`, 'ftp://config.example/librechat.yaml'],
+    [`config.example/librechat.yaml?token=${secret}`, 'the CONFIG_PATH value'],
+    [`config.example/librechat.yaml#private_token=${secret}`, 'the CONFIG_PATH value'],
+    [`/srv/librechat.yaml#private_token=${secret}`, 'the CONFIG_PATH value'],
+    [`user:${secret}@config.example/librechat.yaml`, 'the CONFIG_PATH value'],
+    [`//user:${secret}@config.example/librechat.yaml`, 'the CONFIG_PATH value'],
+    [`u:${secret}@config.example/librechat.yaml`, 'the CONFIG_PATH value'],
+    [`${secret}@config.example/librechat.yaml`, 'the CONFIG_PATH value'],
+    ['/home/admin@corp/librechat.yaml', '/home/admin@corp/librechat.yaml'],
+    ['C:\\librechat\\librechat.yaml', 'C:\\librechat\\librechat.yaml'],
+  ])('names %s safely when it is read as a file', async (configPath, name) => {
+    process.env.CONFIG_PATH = configPath;
+    const load = createCustomConfigLoader({
+      loadLocal: () => Object.assign(new Error(`open '${configPath}'`), { code: 'ENOENT' }),
+      defaultConfigPath: fixture('valid'),
+    });
+
+    const failure = await load(false, { storageSelection: true }).catch((cause: unknown) => cause);
+
+    expect(failure).toMatchObject({
+      message: `Deployment config unavailable for storage selection. Config file YAML format is invalid: ${name}, ENOENT`,
+    });
+    expect(inspect(failure, { depth: Infinity })).not.toContain(secret);
+  });
+
+  it.each([
+    [
+      'refused',
+      { response: { status: 404 } },
+      `Deployment config unavailable for storage selection. Failed to fetch the remote config file from ${address}, HTTP 404`,
+    ],
+    [
+      'timed out',
+      { code: 'ECONNABORTED' },
+      `Timed out fetching the remote config file from ${address}`,
+    ],
+  ])(
+    'names a remote file without its credentials when the fetch is %s',
+    async (_case, fields, expected) => {
+      process.env.CONFIG_PATH = `https://user:${secret}@config.example/librechat.yaml?private_token=${secret}#${secret}`;
+      const load = createCustomConfigLoader({
+        loadLocal: loadYaml,
+        defaultConfigPath: fixture('valid'),
+        fetchRemote: async (url) => {
+          throw Object.assign(new Error('Request failed'), fields, { config: { url } });
+        },
+      });
+
+      const failure = await load(false, { storageSelection: true }).catch(
+        (cause: unknown) => cause,
+      );
+
+      expect(failure).toMatchObject({ message: expected });
+      expect(inspect(failure, { depth: Infinity })).not.toContain(secret);
+    },
+  );
 });
 
 describe('createCustomConfigLoader onLoad', () => {
@@ -371,6 +731,97 @@ describe('createCustomConfigLoader onLoad', () => {
   });
 });
 
+describe('createCustomConfigLoader safe success logging', () => {
+  const originalConfigPath = process.env.CONFIG_PATH;
+  const secret = 'opaque-config-credential-canary';
+  const text = `
+version: 1.3.19
+endpoints:
+  custom:
+    - name: Gateway
+      apiKey: ${secret}-provider
+      baseURL: https://provider.example/v1
+      headers:
+        X-Custom-Credential: ${secret}-header
+      models:
+        default: [permitted]
+        fetch: false
+mcpServers:
+  local:
+    command: node
+    args: [server.js, --api-token, ${secret}-argument]
+    env:
+      CUSTOM_CREDENTIAL: ${secret}-environment
+`;
+
+  beforeEach(() => {
+    process.env.CONFIG_PATH = '/virtual/librechat.yaml';
+    jest.spyOn(logger, 'info').mockImplementation(() => logger);
+    jest.spyOn(logger, 'debug').mockImplementation(() => logger);
+    jest.spyOn(logger, 'warn').mockImplementation(() => logger);
+    jest.spyOn(logger, 'error').mockImplementation(() => logger);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (originalConfigPath === undefined) delete process.env.CONFIG_PATH;
+    else process.env.CONFIG_PATH = originalConfigPath;
+  });
+
+  it.each(['startup', 'reload'] as const)(
+    'logs only the digest on %s without changing runtime secrets',
+    async (mode) => {
+      const onLoad = jest.fn();
+      const redactConfig = jest.fn((value: TCustomConfig) => value);
+      const load = createCustomConfigLoader({
+        defaultConfigPath: '/virtual/librechat.yaml',
+        loadLocal: () => text,
+        redactConfig,
+        onLoad,
+      });
+
+      const config = await load(true, { mode });
+
+      expect(config?.endpoints?.custom?.[0]).toMatchObject({
+        apiKey: `${secret}-provider`,
+        headers: { 'X-Custom-Credential': `${secret}-header` },
+      });
+      expect(config?.mcpServers?.local).toMatchObject({
+        args: ['server.js', '--api-token', `${secret}-argument`],
+        env: { CUSTOM_CREDENTIAL: `${secret}-environment` },
+      });
+      expect(onLoad).toHaveBeenCalledWith({
+        config,
+        digest: expect.stringMatching(/^[a-f0-9]{12}$/),
+      });
+      expect(logger.info).toHaveBeenCalledTimes(1);
+      expect(logger.info).toHaveBeenCalledWith(
+        `Custom config file loaded (digest: ${onLoad.mock.calls[0][0].digest})`,
+      );
+      expect(logger.debug).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(logger.error).not.toHaveBeenCalled();
+      expect(redactConfig).not.toHaveBeenCalled();
+      const logs = [logger.info, logger.debug, logger.warn, logger.error].map(
+        (log) => jest.mocked(log).mock.calls,
+      );
+      expect(JSON.stringify(logs)).not.toContain(secret);
+    },
+  );
+
+  it('keeps explicit quiet loading silent', async () => {
+    const load = createCustomConfigLoader({
+      defaultConfigPath: '/virtual/librechat.yaml',
+      loadLocal: () => text,
+    });
+
+    await load(false);
+
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.debug).not.toHaveBeenCalled();
+  });
+});
+
 describe('hashCustomConfig', () => {
   it('ignores key order and keeps array order', () => {
     expect(hashCustomConfig({ a: 1, b: { c: 2, d: [1, 2] } })).toBe(
@@ -412,4 +863,22 @@ describe('createCustomConfigLoader filters', () => {
     expect(exit).not.toHaveBeenCalled();
     expect(error).not.toHaveBeenCalled();
   });
+});
+
+it('rejects an unsupported output policy even when startup validation is bypassed', async () => {
+  const env = process.env.CONFIG_BYPASS_VALIDATION;
+  const configPath = process.env.CONFIG_PATH;
+  process.env.CONFIG_BYPASS_VALIDATION = 'true';
+  delete process.env.CONFIG_PATH;
+  try {
+    const load = createCustomConfigLoader({
+      defaultConfigPath: fixture('valid'),
+      loadLocal: () => ({ version: '1.3.5', outputProtection: { version: 2 } }),
+    });
+    await expect(load(false)).rejects.toThrow('Invalid configuration containing output protection');
+  } finally {
+    if (env === undefined) delete process.env.CONFIG_BYPASS_VALIDATION;
+    else process.env.CONFIG_BYPASS_VALIDATION = env;
+    if (configPath !== undefined) process.env.CONFIG_PATH = configPath;
+  }
 });

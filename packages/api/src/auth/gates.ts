@@ -1,14 +1,20 @@
 import jwt from 'jsonwebtoken';
-import { runAsSystem } from '@librechat/data-schemas';
+import { logger, runAsSystem } from '@librechat/data-schemas';
 import { TWO_FACTOR_ENROLLMENT_REQUIRED_CODE } from 'librechat-data-provider';
-import type { NextFunction, Request, Response } from 'express';
-import type { TokenIssuance, TokenRetirementSignals, TwoFactorAccount } from './twoFactor';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import type {
+  TwoFactorConfigReader,
+  TokenIssuance,
+  TokenRetirementSignals,
+  TwoFactorAccount,
+} from './twoFactor';
 import type { CloudFrontCookieScope } from '~/cdn/cloudfront-cookies';
 import {
   generateTwoFactorSetupToken,
   isTokenRetired,
   isTwoFactorEnrollmentRequired,
   TOKEN_RETIREMENT_FIELDS,
+  readTwoFactorConfig,
 } from './twoFactor';
 
 type AuthUser = Pick<
@@ -19,6 +25,7 @@ type AuthUser = Pick<
 type AuthRequest = Request & { user?: AuthUser; authStrategy?: string };
 
 export interface TwoFactorGateDependencies {
+  getAppConfig?: TwoFactorConfigReader;
   clearCloudFrontCookies: (res: Response, scope: CloudFrontCookieScope) => void;
   getUserById: (userId: string, projection: string) => Promise<TokenRetirementSignals | null>;
   warn: (message: string) => void;
@@ -57,6 +64,35 @@ function isPolicyAllowlisted(req: Request): boolean {
   );
 }
 
+// Once a bearer resolves to a visitor, a second sign-in by cookie must keep that decision.
+const visitors = new WeakSet<Request>();
+
+function markVisitor(req: AuthRequest): void {
+  delete req.user;
+  delete req.authStrategy;
+  visitors.add(req);
+}
+
+export function isAnonymousViewer(req: Request): boolean {
+  return visitors.has(req);
+}
+
+/** Chat checks after preparing private text, since its denial can save the submitted turn. */
+export function continueAfterAccountCheck(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  checkBan: RequestHandler,
+  onAllowed: RequestHandler,
+  deferBan = false,
+): void {
+  if (deferBan || isPolicyAllowlisted(req)) {
+    onAllowed(req, res, next);
+    return;
+  }
+  checkBan(req, res, (error) => (error ? next(error) : onAllowed(req, res, next)));
+}
+
 /** Dates the bearer that authorized the request; an absent or undecodable one is undated. */
 export function getAuthorizingCredential(req: Request): TokenIssuance {
   const authorization = req.headers.authorization;
@@ -92,6 +128,7 @@ export function createRequiredTwoFactorGate(deps: TwoFactorGateDependencies) {
       const tempToken = (deps.generateSetupToken ?? generateTwoFactorSetupToken)(
         userId,
         process.env.JWT_SECRET as string,
+        await readTwoFactorConfig(deps.getAppConfig),
       );
       /** Tenant context is established only after this gate, as the JWT strategy's own read is. */
       const retirement = await runAsSystem(() => deps.getUserById(userId, TOKEN_RETIREMENT_FIELDS));
@@ -112,16 +149,52 @@ export function createRequiredTwoFactorGate(deps: TwoFactorGateDependencies) {
   };
 }
 
-export function continueAfterOptionalAuth(
+export async function continueAfterOptionalAuth(
   req: AuthRequest,
   res: Response,
   next: NextFunction,
-  user: AuthUser,
+  user: AuthUser | false | undefined,
   strategy: string,
   tenantContextMiddleware: (req: Request, res: Response, next: NextFunction) => void,
-  deps: Pick<TwoFactorGateDependencies, 'clearCloudFrontCookies' | 'enrollmentRequired'>,
-): void {
+  deps: Pick<TwoFactorGateDependencies, 'clearCloudFrontCookies' | 'enrollmentRequired'> & {
+    isBanned: (id: string) => Promise<boolean>;
+  },
+  info?: { code?: string },
+): Promise<void> {
+  if (!user) {
+    if (info?.code === 'ACCOUNT_DELETION_IN_PROGRESS') {
+      markVisitor(req);
+    }
+    next();
+    return;
+  }
   if (clearEnrollmentViewer(req, res, user, deps)) {
+    markVisitor(req);
+    next();
+    return;
+  }
+  const id = user.id?.toString() ?? user._id?.toString();
+  if (!id) {
+    markVisitor(req);
+    next();
+    return;
+  }
+  let blocked: boolean;
+  try {
+    blocked = await deps.isBanned(id);
+  } catch {
+    logger.warn('[optionalJwtAuth] Account check unavailable');
+    markVisitor(req);
+    next();
+    return;
+  }
+  if (blocked) {
+    markVisitor(req);
+    deps.clearCloudFrontCookies(res, {
+      userId: id,
+      tenantId: user.tenantId ?? user.orgId,
+      storageRegion: user.storageRegion,
+    });
     next();
     return;
   }

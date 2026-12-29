@@ -18,6 +18,9 @@ import {
   parkRunEnd,
   batchFileIds,
   pickDrainable,
+  isSentAfterStop,
+  isStopPassed,
+  holdBeforeStop,
   isBoundaryAdmitted,
   insertQueuedOrigin,
   matchesInterruptArm,
@@ -33,6 +36,8 @@ import {
   queuedMessagesByConvoId,
   drainAfterAbortByIndex,
   runEndByIndex,
+  detachedRunByConvoId,
+  requestDetachedResume,
 } from '../steer/queue';
 import { recoveryDispositionsFamily } from '../steer/recovery';
 import { revealedQueuedTurnFamily } from '../steer/atoms';
@@ -44,9 +49,10 @@ import { useSteerHost } from '../steer/host';
  *
  * Consumes the one-shot `runEndByIndex` signal written by the SSE handlers.
  * Rules:
- * - Drains only on a clean completion: a user Stop or an error leaves the
- *   queued chips for manual send, EXCEPT when the one-shot
- *   `drainAfterAbortByIndex` flag was armed by "interrupt & send".
+ * - Drains only on a clean completion: an error leaves the queued chips for
+ *   manual send, and so does a user Stop, EXCEPT for messages sent after that
+ *   Stop (`isSentAfterStop`), or when the one-shot `drainAfterAbortByIndex`
+ *   flag was armed by "interrupt & send".
  * - Waits for `isSubmitting` to be false so `ask()` isn't dropped by its
  *   in-flight guard (`useChatFunctions.ask` early-returns while submitting).
  * - Dequeues ONE message per run end: the new turn's own final event drains
@@ -169,6 +175,7 @@ export default function useQueueDrain(
   const drainNext = useCallback(():
     | {
         kind: 'drain';
+        parentMessageId?: string;
         next: QueuedMessage;
         conversationId: string;
         queuedMessageOrigin: QueuedMessageOrigin;
@@ -210,17 +217,30 @@ export default function useQueueDrain(
     }
 
     const shouldMigrate = end.startedAsNewConvo === true && conversationId !== Constants.NEW_CONVO;
-    const newConvoQueue = shouldMigrate
+    const drainsAll = end.outcome === 'completed' || interruptArmed;
+    const settledReceipts = jotaiStore.get(settledQueuedTurnReceiptsByConvoId(conversationId));
+    if (!drainsAll) {
+      const owners = [
+        queuedMessagesByConvoId(conversationId),
+        ...(shouldMigrate ? [queuedMessagesByConvoId(Constants.NEW_CONVO)] : []),
+      ];
+      const rows = owners.flatMap((owner) => jotaiStore.get(owner));
+      if (isStopPassed(end, rows, settledReceipts)) {
+        owners.forEach((owner) => jotaiStore.set(owner, (queue) => holdBeforeStop(queue, end)));
+      }
+    }
+    const allNewRows = shouldMigrate
       ? jotaiStore.get(queuedMessagesByConvoId(Constants.NEW_CONVO))
       : [];
+    const newConvoQueue = allNewRows.filter((row) => row.heldFirstTurn == null);
+    const recoveredRows = allNewRows.filter((row) => row.heldFirstTurn != null);
     const ownQueue = jotaiStore.get(queuedMessagesByConvoId(conversationId));
     /** Both queues are ordered independently, but migration crosses the
      * key boundary: an interrupt queued under the resolved conversation
      * must still outrank an ordinary follow-up captured under NEW_CONVO. */
     const merged = shouldMigrate ? mergeQueuedMessages(newConvoQueue, ownQueue) : ownQueue;
 
-    const shouldDrain = end.outcome === 'completed' || interruptArmed;
-    const settledReceipts = jotaiStore.get(settledQueuedTurnReceiptsByConvoId(conversationId));
+    const shouldDrain = drainsAll || merged.some((item) => isSentAfterStop(item, end));
     const pendingEnqueueIds = jotaiStore.get(pendingQueuedTurnEnqueueIdsByConvoId(conversationId));
     const consumedByServerAdmission = isBoundaryAdmitted(settledReceipts, end.generationCreatedAt);
     const consumeEnd = () => {
@@ -237,12 +257,28 @@ export default function useQueueDrain(
       /** Admission consumed this terminal boundary on the server. A late
        * client terminal observation cannot authorize a second successor. */
       if (shouldMigrate && newConvoQueue.length > 0) {
-        jotaiStore.set(queuedMessagesByConvoId(Constants.NEW_CONVO), []);
+        jotaiStore.set(queuedMessagesByConvoId(Constants.NEW_CONVO), recoveredRows);
         jotaiStore.set(queuedMessagesByConvoId(conversationId), merged);
       }
       jotaiStore.set(settledQueuedTurnReceiptsByConvoId(conversationId), (previous) =>
         consumeAdmittedBoundary(previous, end.generationCreatedAt, pendingEnqueueIds),
       );
+      if (end.detached && !jotaiStore.get(detachedRunByConvoId(conversationId))) {
+        const successor = settledReceipts.find(
+          (receipt) =>
+            receipt.status === 'admitted' &&
+            !receipt.boundaryConsumed &&
+            receipt.effectivePredecessorCreatedAt === end.generationCreatedAt,
+        );
+        if (successor?.userMessageId && successor.generationCreatedAt != null) {
+          jotaiStore.set(detachedRunByConvoId(conversationId), {
+            userMessageId: successor.userMessageId,
+            responseMessageId: successor.responseMessageId,
+            generationCreatedAt: successor.generationCreatedAt,
+          });
+          requestDetachedResume(jotaiStore, conversationId);
+        }
+      }
       consumeEnd();
       return null;
     }
@@ -271,14 +307,11 @@ export default function useQueueDrain(
       // The first row still owns this boundary. Keep it until dismissal, even when
       // a later local row is immediately sendable; a user must choose its fate.
       if (shouldMigrate && newConvoQueue.length > 0) {
-        jotaiStore.set(queuedMessagesByConvoId(Constants.NEW_CONVO), []);
+        jotaiStore.set(queuedMessagesByConvoId(Constants.NEW_CONVO), recoveredRows);
         jotaiStore.set(queuedMessagesByConvoId(conversationId), merged);
       }
       return null;
     }
-    // Intent-held and explicitly refused rows are skipped by the redesigned rail.
-    consumeEnd();
-
     /** A row the rail is mid-edit or mid-remove on is spoken for: its words
      * are already on their way to the composer, and sending them from here
      * would deliver the message the user is in the middle of taking back.
@@ -291,6 +324,7 @@ export default function useQueueDrain(
       ? pickDrainable(
           merged,
           (item) =>
+            (!drainsAll && !isSentAfterStop(item, end)) ||
             hasQueuedIntent(item.id) ||
             item.needsExplicitSend === true ||
             recoveryDisposition(jotaiStore.get(recoveryDispositionsFamily(conversationId)), item) !=
@@ -298,8 +332,15 @@ export default function useQueueDrain(
         )
       : { next: null, remainder: merged, origin: undefined };
 
+    // The receipt can leave the queue before the reveal releases `ask`.
+    // Read the live guard: reveal settlement may already have run in this commit.
+    if (next != null && jotaiStore.get(revealedQueuedTurnFamily(conversationId)) != null) {
+      return null;
+    }
+    consumeEnd();
+
     if (shouldMigrate && newConvoQueue.length > 0) {
-      jotaiStore.set(queuedMessagesByConvoId(Constants.NEW_CONVO), []);
+      jotaiStore.set(queuedMessagesByConvoId(Constants.NEW_CONVO), recoveredRows);
     }
     if (remainder.length !== ownQueue.length || shouldMigrate || next != null) {
       jotaiStore.set(queuedMessagesByConvoId(conversationId), remainder);
@@ -307,6 +348,7 @@ export default function useQueueDrain(
     return next != null && origin != null
       ? {
           kind: 'drain',
+          parentMessageId: end.detached ? end.responseMessageId : undefined,
           next,
           conversationId,
           queuedMessageOrigin: origin,
@@ -391,6 +433,7 @@ export default function useQueueDrain(
     const accepted = ask(
       {
         text: next.text,
+        ...(drained.parentMessageId && { parentMessageId: drained.parentMessageId }),
         // Recovery can fail after the user-row save but before the parked
         // source commit. Every attempt upserts the same source-derived row
         // while its generation idempotency key rotates independently.
@@ -407,6 +450,7 @@ export default function useQueueDrain(
         overrideRecoverySteerId: next.recoverySteerId,
         overrideExpectedPredecessorCreatedAt: expectedPredecessorCreatedAt,
         overrideQueuedMessageOrigin: queuedMessageOrigin,
+        ...(next.sendUnchecked === true && { sendUnchecked: true }),
       },
     );
     if (accepted === false) {

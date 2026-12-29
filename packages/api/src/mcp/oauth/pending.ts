@@ -1,10 +1,12 @@
 import { logger, getTenantId } from '@librechat/data-schemas';
 import type { MCPOAuthFlowMetadata, MCPOAuthTokens } from './types';
+import type { OAuthPromptUnattendedError } from './unattended';
 import type { FlowStateManager } from '~/flow/manager';
 import type { FlowState } from '~/flow/types';
 import type * as t from '~/mcp/types';
+import { registerOAuthRefusal, refuseUnattendedOAuth } from './unattended';
+import { PENDING_STALE_MS, isFlowCancelled } from '~/flow/manager';
 import { getSafeErrorMetadata } from '~/utils/errors';
-import { PENDING_STALE_MS } from '~/flow/manager';
 import { invokeOAuthStart } from './publication';
 import { getMCPOAuthLeaseId } from './tokens';
 import { MCPOAuthHandler } from './handler';
@@ -13,7 +15,7 @@ const MCP_OAUTH_FLOW_TYPE = 'mcp_oauth';
 
 type PendingOAuthFlowState = Pick<
   FlowState<MCPOAuthTokens | null>,
-  'createdAt' | 'metadata' | 'status'
+  'createdAt' | 'metadata' | 'status' | 'cancel' | 'callbackClaimed'
 >;
 
 type PendingOAuthFlowManager = Pick<FlowStateManager<MCPOAuthTokens | null>, 'getFlowState'> &
@@ -34,7 +36,7 @@ export function getReplayablePendingMCPOAuthStartFromFlow(
   flow: PendingOAuthFlowState | null | undefined,
   now: number = Date.now(),
 ): PendingOAuthStart | undefined {
-  if (flow?.status !== 'PENDING') {
+  if (flow?.status !== 'PENDING' || isFlowCancelled(flow)) {
     return undefined;
   }
 
@@ -124,6 +126,7 @@ export class OAuthLifecycleRelay {
     if (oauthStart) {
       this.oauthStarts.add(oauthStart);
     }
+    registerOAuthRefusal(this.start, () => this.refuse());
     if (oauthEnd) {
       this.oauthEnds.add(oauthEnd);
     }
@@ -171,6 +174,21 @@ export class OAuthLifecycleRelay {
     );
     if (completed.length > 0 && errors.length === completed.length) throw errors[0].reason;
   };
+
+  /**
+   * A sign-in is required: every caller behind this relay that nobody can sign in for leaves.
+   * The refusal is the relay's own only when no caller behind it could follow a prompt.
+   */
+  private refuse(): OAuthPromptUnattendedError | undefined {
+    let refusal: OAuthPromptUnattendedError | undefined;
+    let attended = this.oauthStarts.size === 0;
+    for (const handler of Array.from(this.oauthStarts)) {
+      const error = refuseUnattendedOAuth(handler);
+      if (error) refusal ??= error;
+      else attended = true;
+    }
+    return attended ? undefined : refusal;
+  }
 
   /** Completion notifications are best effort and cannot invalidate received OAuth tokens. */
   public readonly end: OAuthEndHandler = async () => {

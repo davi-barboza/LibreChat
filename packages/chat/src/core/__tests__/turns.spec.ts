@@ -1,8 +1,15 @@
-import { Constants, ContentTypes, EModelEndpoint } from 'librechat-data-provider';
+import { Constants, ContentTypes, createPayload, EModelEndpoint } from 'librechat-data-provider';
 import type { TMessage, TConversation } from 'librechat-data-provider';
-import type { BuildTurnInput } from '../turns';
+import type { SubmittedTurn, BuildTurnInput } from '../turns';
 import type { ExtendedFile } from '../files';
-import { buildTurn, createRegenerate } from '../turns';
+import {
+  buildTurn,
+  createRegenerate,
+  describeSubmittedTurn,
+  failedTurnMessages,
+  prepareSubmittedTurn,
+  resolvePayloadPromptPrefix,
+} from '../turns';
 import { formatPastedText } from '../files';
 
 const conversationId = 'conversation-1';
@@ -67,6 +74,35 @@ const input = (overrides: Partial<BuildTurnInput> = {}): BuildTurnInput => ({
   ...overrides,
 });
 
+describe('resolvePayloadPromptPrefix', () => {
+  it.each([
+    [true, 'Hello {{current_user}}'],
+    [false, 'Hello Ada'],
+    [undefined, 'Hello Ada'],
+  ] as const)(
+    'uses stableContext=%s to choose where the template resolves',
+    (stableContext, expected) => {
+      expect(
+        resolvePayloadPromptPrefix({
+          promptPrefix: 'Hello {{current_user}}',
+          user: {
+            id: 'ada',
+            username: 'ada',
+            email: 'ada@example.test',
+            name: 'Ada',
+            avatar: '',
+            role: 'USER',
+            provider: 'local',
+            createdAt: '',
+            updatedAt: '',
+          },
+          stableContext,
+        }),
+      ).toBe(expected);
+    },
+  );
+});
+
 describe('buildTurn', () => {
   it.each(['response-1', 'response-1_', 'response-1__', 'a'.repeat(256)])(
     'keeps the compaction placeholder distinct from the saved leaf %s',
@@ -95,6 +131,19 @@ describe('buildTurn', () => {
       expect(turn.submission.userMessage.messageId).toBe(messageId);
     },
   );
+
+  it('keeps the client user message id the queue anchors on for a model-only endpoint', () => {
+    const turn = buildTurn(
+      input({
+        conversation: conversation({ endpoint: EModelEndpoint.openAI, agent_id: undefined }),
+      }),
+    );
+
+    expect(turn.submission.endpointOption.overrideUserMessageId).toBe(
+      `${turn.currentMsg.messageId}${Constants.COMMON_DIVIDER}0`,
+    );
+    expect(turn.initialResponse.clientQueueParentMessageId).toBe(turn.currentMsg.messageId);
+  });
 
   it('appends a user message and a response placeholder to the branch tail', () => {
     const turn = buildTurn(input());
@@ -277,6 +326,16 @@ describe('buildTurn', () => {
     expect(turn.fileEffects).toBeUndefined();
   });
 
+  it('sends the files of an edited message without their places in the old one', () => {
+    const files = [{ file_id: 'file-1', filename: 'a.pdf', parts: [1] }];
+    const edited = buildTurn(input({ options: { overrideFiles: files } }));
+    expect(edited.currentMsg.files).toEqual([{ file_id: 'file-1', filename: 'a.pdf' }]);
+
+    const options = { overrideFiles: files, isRegenerate: true };
+    const params = { text: user.text, messageId: user.messageId };
+    expect(buildTurn(input({ params, options })).currentMsg.files).toEqual(files);
+  });
+
   it('regenerates under the user message and replays its files', () => {
     const turn = buildTurn(
       input({
@@ -329,6 +388,44 @@ describe('buildTurn', () => {
     },
   );
 
+  const imageEdit = {
+    file_id: 'picture',
+    shapes: [{ type: 'rect' as const, x: 0, y: 0, width: 0.5, height: 0.5 }],
+  };
+
+  /* Sent again by regenerate, Rerun, Continue or an edit of the reply: a prompt whose first send
+   * failed is stored nowhere else, so a turn without its area would edit the whole image. */
+  it.each([
+    ['a regeneration', { isRegenerate: true }],
+    ['a continued reply', { isRegenerate: true, isContinued: true, isEdited: true }],
+    [
+      'an edited reply',
+      {
+        isRegenerate: true,
+        isEdited: true,
+        editedMessageId: response.messageId,
+        editedContent: { index: 1, type: ContentTypes.TEXT as const, text: 'edited' },
+      },
+    ],
+  ])('takes the area of its prompt into %s', (_name, options) => {
+    const turn = buildTurn(
+      input({
+        text: user.text,
+        params: { text: user.text, messageId: user.messageId, parentMessageId: user.messageId },
+        options,
+        cachedMessages: [{ ...user, imageEdit }, response],
+      }),
+    );
+
+    expect(createPayload(turn.submission).payload).toMatchObject({ imageEdit });
+  });
+
+  it('gives a new message no area of an earlier one', () => {
+    const turn = buildTurn(input({ cachedMessages: [{ ...user, imageEdit }, response] }));
+
+    expect(turn.currentMsg).not.toHaveProperty('imageEdit');
+  });
+
   it('edits a content part on a copy, leaving the cached response untouched', () => {
     const turn = buildTurn(
       input({
@@ -352,26 +449,6 @@ describe('buildTurn', () => {
       [ContentTypes.TEXT]: 'answer',
     });
     expect(response.content?.[0]).toHaveProperty('streamedIndex', 0);
-  });
-
-  it('seeds an Assistants response with a text part and leaves submitting to the stream', () => {
-    const turn = buildTurn(
-      input({
-        conversation: conversation({
-          endpoint: EModelEndpoint.assistants,
-          assistant_id: 'asst-1',
-          agent_id: undefined,
-        }),
-        userKey: 'never',
-      }),
-    );
-
-    expect(turn.initialResponse.model).toBe('asst-1');
-    expect(turn.initialResponse.content).toEqual([
-      { type: ContentTypes.TEXT, [ContentTypes.TEXT]: { value: '' } },
-    ]);
-    expect(turn.submission.endpointOption.key).toBe('never');
-    expect(turn.startsSubmitting).toBe(false);
   });
 });
 
@@ -408,5 +485,104 @@ describe('createRegenerate', () => {
 
     expect(ask).not.toHaveBeenCalled();
     expect(error).toHaveBeenCalled();
+  });
+});
+
+describe('a turn ask built, as a Chat takes it', () => {
+  /** The rows `ask` writes before its stream starts, as `useTurns` assembles them. */
+  const submitted = (turn: ReturnType<typeof buildTurn>): SubmittedTurn => ({
+    submission: turn.submission,
+    messages: turn.regenerateShaped
+      ? [...turn.submissionMessages, turn.initialResponse]
+      : [...turn.submissionMessages, turn.currentMsg, turn.initialResponse],
+  });
+
+  it('posts the body main chat posts for the submission, and shows the rows ask would have', () => {
+    const turn = submitted(buildTurn(input()));
+
+    const prepared = prepareSubmittedTurn(turn);
+
+    expect(prepared.payload).toEqual(createPayload(turn.submission).payload);
+    expect(prepared.payload).toMatchObject({
+      endpoint: EModelEndpoint.agents,
+      text: 'Next question',
+    });
+    expect(prepared.messages).toBe(turn.messages);
+    /** The reply the chat reports if the turn ends before the server names one. */
+    expect(prepared.responseMessageId).toBe(turn.submission.initialResponse?.messageId);
+    expect(turn.messages[turn.messages.length - 1].messageId).toBe(prepared.responseMessageId);
+  });
+
+  it('is a submitted message with its text and the parent it answers', () => {
+    const turn = submitted(buildTurn(input()));
+
+    expect(describeSubmittedTurn(turn)).toEqual({
+      trigger: 'submit-message',
+      input: {
+        parts: [{ type: 'text', text: 'Next question' }],
+        metadata: { parentMessageId: 'response-1' },
+      },
+    });
+  });
+
+  it('takes the unanswered question and approval off the reply a failure ends', () => {
+    const turn = submitted(buildTurn(input()));
+    const approval = { actionId: 'a2', allowed_decisions: ['approve'] };
+    const asking = {
+      ...turn.messages[turn.messages.length - 1],
+      conversationId,
+      content: [
+        { type: ContentTypes.TEXT, [ContentTypes.TEXT]: 'Let me ask.' },
+        { type: ContentTypes.TOOL_CALL, tool_call: { id: 'run', name: 'run', approval } },
+        { type: 'ask_user_question', ask_user_question: { actionId: 'a1', question: {} } },
+      ],
+    } as unknown as TMessage;
+
+    const failed = failedTurnMessages(
+      turn,
+      [...turn.messages.slice(0, -1), asking],
+      new Error('Approval expired before a decision was made'),
+    );
+
+    const content = failed?.[failed.length - 1].content;
+    expect(content?.map((part) => part?.type)).toEqual([
+      ContentTypes.TEXT,
+      ContentTypes.TOOL_CALL,
+      ContentTypes.ERROR,
+    ]);
+    expect(content?.[1]).toEqual({
+      type: ContentTypes.TOOL_CALL,
+      tool_call: { id: 'run', name: 'run' },
+    });
+  });
+
+  it('is a regeneration, or a continuation, of the reply the turn produces', () => {
+    const regenerated = submitted(
+      buildTurn(
+        input({
+          params: { ...user },
+          options: { isRegenerate: true, targetResponseMessageId: 'response-1' },
+        }),
+      ),
+    );
+    expect(describeSubmittedTurn(regenerated)).toEqual({
+      trigger: 'regenerate-message',
+      messageId: regenerated.submission.initialResponse?.messageId,
+    });
+
+    /** A continuation is regenerate-shaped too; what it is called is decided first. */
+    const continued = submitted(
+      buildTurn(
+        input({
+          params: { ...user },
+          options: { isContinued: true, isRegenerate: true, isEdited: true },
+          latestMessage: response,
+        }),
+      ),
+    );
+    expect(describeSubmittedTurn(continued)).toEqual({
+      trigger: 'continue-message',
+      messageId: continued.submission.initialResponse?.messageId,
+    });
   });
 });

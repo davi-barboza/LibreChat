@@ -95,7 +95,7 @@ it('keeps a deleting parent until admitted work drains and rejects delayed admis
     await expect(runs.admit(event(), 102)).rejects.toMatchObject({ code: 'invalid_transition' });
   }));
 
-it('waits for an inserting admission before deciding whether deletion can finish', () =>
+it('finishes a deletion beside an inserting admission, which is then refused', () =>
   scope(async () => {
     await methods.createAgentChannel(channel());
     let entered!: () => void;
@@ -115,23 +115,14 @@ it('waits for an inserting admission before deciding whether deletion can finish
     });
     const admission = runs.admit(event(), 100);
     await waitForPause(started, admission);
-    let finished = false;
-    const deletion = methods.deleteAgentChannel('channel', 'owner').then((result) => {
-      finished = true;
-      return result;
-    });
-    const drained = Promise.allSettled([admission, deletion]);
     try {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(finished).toBe(false);
+      expect(await methods.deleteAgentChannel('channel', 'owner')).toEqual({ status: 'deleted' });
     } finally {
       release();
       paused.mockRestore();
-      await drained;
     }
-    expect(await admission).toMatchObject({ duplicate: false });
-    expect(await deletion).toEqual({ status: 'pending_drain' });
-    expect(await methods.getAgentChannel('channel')).toMatchObject({ status: 'deleting' });
+    await expect(admission).rejects.toMatchObject({ code: 'invalid_transition' });
+    expect(await mongoose.models.ChannelRun.countDocuments({})).toBe(0);
   }));
 
 it('leaves deletion retryable after dependent erasure fails', () =>
@@ -157,7 +148,7 @@ it('does not close admission when a different owner requests deletion', () =>
     expect(await runs.admit(event(), 100)).toMatchObject({ duplicate: false });
   }));
 
-it('erases a credential creation already admitted before account deletion', () =>
+it('refuses a credential creation that account deletion overtakes', () =>
   scope(async () => {
     const user = await mongoose.models.User.create({
       email: 'connection-owner@example.com',
@@ -187,24 +178,17 @@ it('erases a credential creation already admitted before account deletion', () =
       encryptedSigningSecret: 'private-signing-secret',
     });
     await waitForPause(started, creation);
-    let finished = false;
-    const deletion = createUserMethods(mongoose)
-      .deleteUserById(userId)
-      .then((result) => {
-        finished = true;
-        return result;
-      });
-    const drained = Promise.allSettled([creation, deletion]);
+    const outcome = creation.then(
+      () => 'created',
+      (error: Error) => error.message,
+    );
     try {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      expect(finished).toBe(false);
+      await createUserMethods(mongoose).deleteUserById(userId);
     } finally {
       release();
       paused.mockRestore();
-      await drained;
     }
-    await creation;
-    await deletion;
+    expect(await outcome).toContain('owner unavailable');
     expect(await methods.getAgentChannel('channel')).toBeNull();
     await expect(
       methods.createAgentChannel({
@@ -371,6 +355,51 @@ it('retires every linked identity before completing direct channel deletion', ()
         null,
       ),
     ).toBe(false);
+  }));
+
+it('gives an unanswered Slack app to one caller until its retry time', () =>
+  scope(async () => {
+    await methods.createAgentChannel({ ...channel(), encryptedBotToken: 'token' });
+    const claims = await Promise.all([
+      methods.claimSlackAppCheck(100, 200),
+      methods.claimSlackAppCheck(100, 200),
+    ]);
+    const claimed = claims.filter((claim) => claim !== null);
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]).toMatchObject({ channelId: 'channel', encryptedBotToken: 'token' });
+    expect(await methods.claimSlackAppCheck(199, 300)).toBeNull();
+    expect(await methods.claimSlackAppCheck(200, 300)).toMatchObject({ channelId: 'channel' });
+
+    expect(await methods.settleSlackAppCheck(claimed[0], true)).toBe(true);
+    expect(await methods.settleSlackAppCheck(claimed[0], false)).toBe(false);
+    expect((await methods.getAgentChannel('channel'))?.slack?.appIdVerified).toBe(true);
+    expect(await methods.claimSlackAppCheck(1000, 2000)).toBeNull();
+  }));
+
+it('keeps on workspace links what a deleted channel proved, and only for its own app', () =>
+  scope(async () => {
+    const link = (linkId: string, appId: string, originChannelId: string) => ({
+      ...linkRecord(tenantId, `workspace-${linkId}`, linkId),
+      scope: 'workspace',
+      originChannelId,
+      identity: {
+        ...linkRecord(tenantId, `workspace-${linkId}`, linkId).identity,
+        appId,
+      },
+    });
+    const slack = { teamId: 'T1', appId: 'A1', botUserId: 'B1' };
+    await methods.createAgentChannel({ ...channel(), slack: { ...slack, appIdVerified: true } });
+    await methods.createAgentChannel({ ...channel(), channelId: 'unanswered' });
+    await mongoose.models.ChannelIdentity.create([
+      link('proven', 'A1', 'channel'),
+      link('other-app', 'A2', 'channel'),
+      link('unproven', 'A1', 'unanswered'),
+    ]);
+    await methods.deleteAgentChannel('channel', 'owner');
+    await methods.deleteAgentChannel('unanswered', 'owner');
+    const links = await mongoose.models.ChannelIdentity.find({ originAppVerified: true }).lean();
+    expect(links.map(({ linkId }) => linkId)).toEqual(['proven']);
+    expect(await mongoose.models.ChannelIdentity.countDocuments({ tenantId })).toBe(3);
   }));
 
 it('keeps identity retirement failure retryable without reopening admission', () =>

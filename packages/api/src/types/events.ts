@@ -1,4 +1,10 @@
-import type { TPendingSteer, TPromotedSteer } from 'librechat-data-provider';
+import type {
+  ChatCreatedTurn,
+  TPromotedSteer,
+  TPendingSteer,
+  PluginNote,
+  TImageEdit,
+} from 'librechat-data-provider';
 
 /** SSE streaming event (on_run_step, on_message_delta, etc.) */
 export type StreamEvent = {
@@ -15,13 +21,20 @@ export type CreatedEvent = {
     conversationId?: string;
     text?: string;
     privacyRevision?: string;
-    sender: string;
+    /** Left out for a compaction, which names a saved message of either author. */
+    sender?: string;
     isCreatedByUser: boolean;
     /** Quoted excerpts referenced on this turn, carried through resumable job
      *  metadata so reconstructed user messages keep their `MessageQuotes`. */
     quotes?: string[];
+    /** What plugins told the model along with the message. */
+    pluginContext?: PluginNote[];
+    /** The image area of the turn, so a paused run applies it again. */
+    imageEdit?: TImageEdit;
   };
   streamId: string;
+  /** The turn's shape, for a client that watches the turn without having started it. */
+  turn?: ChatCreatedTurn;
 };
 
 export type FinalMessageFields = {

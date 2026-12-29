@@ -9,7 +9,7 @@ import { probeStyle } from './style.helpers';
  * the focus on an input nested inside the wrapper the variant styles, so the focused fill has to
  * follow that input: a keyboard user tabbing to the value sees the field fill in
  * `surface-secondary` and the input's own outline, and both leave with the focus. The probe is
- * the playback rate value on the Speech tab of the settings dialog.
+ * the external speech playback rate value on the Speech tab of the settings dialog.
  */
 test.describe.configure({ timeout: 120_000 });
 test.use({ viewport: { width: 1280, height: 800 } });
@@ -22,6 +22,12 @@ type ThemeChoice = 'clickhouse' | 'default';
  * navigation wants ride in its URL and the script stores or clears the definition.
  */
 async function installThemeBridge(page: Page) {
+  await page.route('**/api/files/speech/config/get', (route) =>
+    route.fulfill({
+      json: { textToSpeech: true, engineTTS: 'external', ttsExternal: true },
+    }),
+  );
+  await page.route('**/api/files/speech/tts/voices', (route) => route.fulfill({ json: ['alloy'] }));
   await page.addInitScript((definition) => {
     const params = new URL(location.href).searchParams;
     const theme = params.get('e2eTheme');
@@ -31,6 +37,7 @@ async function installThemeBridge(page: Page) {
     }
     localStorage.setItem('color-theme', mode);
     localStorage.setItem('textToSpeech', 'true');
+    localStorage.setItem('engineTTS', JSON.stringify('external'));
     localStorage.removeItem('theme-colors');
     localStorage.removeItem('theme-name');
     if (theme === 'clickhouse') {
@@ -52,7 +59,7 @@ async function playbackRate(page: Page, theme: ThemeChoice, mode: Mode): Promise
     timeout: 15000,
   });
   await dialog.getByRole('tab', { name: 'Speech' }).click();
-  const input = dialog.getByRole('spinbutton', { name: 'Audio Playback Rate' });
+  const input = dialog.getByRole('spinbutton', { name: 'Audio playback rate' });
   await expect(input).toBeVisible();
   await expect(input).toBeEnabled();
   return input;
@@ -109,7 +116,7 @@ test.describe('InputNumber option variant focus', () => {
       const resting = await backgroundOf(wrapper);
       expect(resting).not.toBe(focusedFill);
 
-      await page.getByRole('slider', { name: 'Audio Playback Rate' }).focus();
+      await page.getByRole('slider', { name: 'Audio playback rate' }).focus();
       await page.keyboard.press('Tab');
       await expect(input).toBeFocused();
       await expect.poll(() => backgroundOf(wrapper)).toBe(focusedFill);

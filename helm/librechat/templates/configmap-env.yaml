@@ -12,6 +12,9 @@ data:
   {{- if and (not (get $configEnv "MEILI_HOST")) .Values.meilisearch.enabled }}
   MEILI_HOST: http://{{ include "meilisearch.fullname" .Subcharts.meilisearch }}.{{ .Release.Namespace | lower }}.svc.cluster.local:7700
   {{- end }}
+  {{- if and .Values.meilisearch.enabled (not (hasKey $configEnv "SEARCH")) (not (include "librechat.userEnvHas" (dict "root" . "name" "SEARCH"))) }}
+  SEARCH: "true"
+  {{- end }}
   {{- if and (not (get $configEnv "MONGO_URI")) .Values.mongodb.enabled (not (include "librechat.bundledMongoAuth" .)) }}
   MONGO_URI: mongodb://{{ include "mongodb.service.nameOverride" .Subcharts.mongodb }}.{{ .Release.Namespace | lower }}.svc.cluster.local:27017/LibreChat
   {{- end }}
@@ -24,13 +27,13 @@ data:
   {{- if and $adminPanelUrl (not $configAdminPanelUrl) }}
   ADMIN_PANEL_URL: {{ $adminPanelUrl | quote }}
   {{- end }}
-  {{- if and .Values.langfuseFanout.enabled (not (hasKey $configEnv "LANGFUSE_FANOUT_ENABLED")) }}
+  {{- if and (.Values.langfuseFanout).enabled (not (hasKey $configEnv "LANGFUSE_FANOUT_ENABLED")) }}
   LANGFUSE_FANOUT_ENABLED: "true"
   {{- end }}
-  {{- if and .Values.langfuseFanout.enabled (not (hasKey $configEnv "LANGFUSE_FANOUT_COLLECTOR_URL")) }}
+  {{- if and (.Values.langfuseFanout).enabled (not (hasKey $configEnv "LANGFUSE_FANOUT_COLLECTOR_URL")) }}
   LANGFUSE_FANOUT_COLLECTOR_URL: http://{{ include "librechat.langfuseFanout.fullname" . }}.{{ .Release.Namespace | lower }}.svc.cluster.local:{{ .Values.langfuseFanout.service.port }}
   {{- end }}
-  {{- if and .Values.langfuseFanout.enabled (not (hasKey $configEnv "LANGFUSE_FANOUT_TENANT_DESTINATIONS")) }}
+  {{- if and (.Values.langfuseFanout).enabled (not (hasKey $configEnv "LANGFUSE_FANOUT_TENANT_DESTINATIONS")) }}
   {{- include "librechat.langfuseFanout.validateDestinationKeys" . }}
   {{- $tenantDestinations := list }}
   {{- range $name, $destination := .Values.langfuseFanout.tenant.destinations }}
@@ -38,7 +41,7 @@ data:
   {{- end }}
   LANGFUSE_FANOUT_TENANT_DESTINATIONS: {{ join "," $tenantDestinations | quote }}
   {{- end }}
-  {{- if and .Values.channelGateway.enabled (eq .Values.channelGateway.mode "shared") }}
+  {{- if and (.Values.channelGateway).enabled (eq .Values.channelGateway.mode "shared") }}
   {{- if not (hasKey $configEnv "SLACK_WORKSPACES_ENABLED") }}
   SLACK_WORKSPACES_ENABLED: "true"
   {{- end }}

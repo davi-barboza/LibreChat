@@ -34,7 +34,7 @@ beforeAll(async () => {
     replSet: { count: 1 },
     instanceOpts: [{ args: ['--nounixsocket'] }],
   });
-  await mongoose.connect(mongo.getUri());
+  await mongoose.connect(mongo.getUri(), { autoIndex: false, autoCreate: false });
   createModels(mongoose);
   db = createMethods(mongoose);
 });
@@ -83,7 +83,7 @@ beforeEach(async () => {
       status: 'active',
       credentialMode: 'per_user',
       revision: 'channel-revision',
-      slack: { teamId: 'T1', appId: 'A1', botUserId: 'UBOT' },
+      slack: { teamId: 'T1', appId: 'A1', botUserId: 'UBOT', appIdVerified: true },
     });
   });
   authority = createChannelAuthority({
@@ -159,4 +159,26 @@ it('uses the canonical channel revision and never accepts a foreign tenant or ac
       channel.revision,
     );
     expect(await authority.resolvePrincipal(channel, actor)).toBeNull();
+  }));
+
+it('rejects another provider despite matching retained Slack metadata', async () =>
+  scope(async () => {
+    const { identity } = await linked();
+    await mongoose.models.AgentChannel.collection.updateOne(
+      { channelId: channel.channelId },
+      { $set: { type: 'discord' } },
+    );
+    const changed = await db.getAgentChannel(channel.channelId);
+    if (!changed) throw new Error('Missing channel fixture');
+    expect(await authority.resolvePrincipal(changed, actor)).toBeNull();
+    expect(await authority.resolvePrincipal(channel, actor)).toBeNull();
+    expect(await authority.identity.resolve(identity)).toMatchObject({ ok: false });
+    expect(() => channelExternalIdentity(changed, actor.externalUserId)).toThrow(TypeError);
+
+    await mongoose.models.AgentChannel.collection.updateOne(
+      { channelId: channel.channelId },
+      { $set: { type: 'slack' } },
+    );
+    expect(await authority.resolvePrincipal(changed, actor)).toBeNull();
+    expect(await authority.resolvePrincipal(channel, actor)).not.toBeNull();
   }));

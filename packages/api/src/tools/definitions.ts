@@ -19,14 +19,17 @@ import type { LCToolRegistry, JsonSchemaType, LCTool, GenericTool } from '@libre
 import type { AgentToolOptions } from 'librechat-data-provider';
 import type { CodeEnvironmentConfig, CodeExecutionContext } from '~/agents/execution';
 import type { CodeCapabilityConfigLoader } from '~/code/capabilities';
+import type { PromptCacheConfig } from '~/agents/promptCache';
 import type { MCPToolAlias, ToolDefinition } from './classification';
+import type { MCPUnloaded } from '~/agents/authority/readiness';
 import { resolveJsonSchemaRefs, normalizeJsonSchema, sanitizeGeminiSchema } from '~/mcp/zod';
 import { DEFAULT_LOOKUP_CONCURRENCY } from '~/utils/concurrency';
 import { mapWithConcurrency } from '~/utils/promise';
 import { buildToolClassification } from './classification';
 import { getToolDefinition } from './registry/definitions';
-import { toolkitExpansion } from './toolkits/mapping';
+import { toolkitExpansion, toolkitParent } from './toolkits/mapping';
 import { isMCPAllPlaceholder } from '~/mcp/utils';
+import { orderNames } from '~/agents/promptCache';
 
 export interface MCPServerTool {
   function?: {
@@ -79,6 +82,8 @@ export interface LoadToolDefinitionsParams {
    * unavailable server's names.
    */
   accessibleServerNames?: readonly string[];
+  /** With `promptCache.stableContext` the tools of an `mcp_all` server are ordered by name. */
+  config?: PromptCacheConfig;
   /**
    * Upper bound on MCP server catalog lookups in flight at once: the deployment's
    * `concurrency.mcpCatalogLookups`. A cold lookup can reconnect a server or spawn its process,
@@ -94,6 +99,8 @@ export interface ActionToolDefinition {
   /** True when the action authenticates via OAuth — its calls may block on an
    *  interactive login prompt, so it must never be dispatched in the background. */
   oauth?: boolean;
+  /** Both names of the tool, of which `name` is the one that the agent lists. */
+  names?: { present: string; older: string };
 }
 
 export interface LoadToolDefinitionsDeps {
@@ -116,11 +123,16 @@ export interface LoadToolDefinitionsResult {
   toolDefinitions: (ToolDefinition | LCTool)[];
   toolRegistry: LCToolRegistry;
   hasDeferredTools: boolean;
-  /** Both-direction identity aliases for MCP tools whose key spelling changed */
+  /** Both-direction identity aliases for MCP tools whose key spelling changed, and for actions */
   mcpToolAliases: MCPToolAlias[];
   mcpResolution: {
     expectedToolCount: number;
     resolvedToolCount: number;
+    /**
+     * Servers none of whose selected tools loaded, by raw name: `listed` when the server
+     * listed tools but none of the selected ones, otherwise it gave no catalog (or an empty one).
+     */
+    unloaded: MCPUnloaded[];
   };
   /** Action tool names backed by OAuth; excluded from background dispatch. */
   oauthActionToolNames: string[];
@@ -184,6 +196,8 @@ async function resolveServerCatalogs({
   serverKeys: readonly string[];
   concurrency: number;
   accessibleServerNames?: readonly string[];
+  /** With `promptCache.stableContext` the tools of an `mcp_all` server are ordered by name. */
+  config?: PromptCacheConfig;
   serverNameAliases: ReadonlyMap<string, string>;
   getOrFetchMCPServerTools: LoadToolDefinitionsDeps['getOrFetchMCPServerTools'];
 }): Promise<ServerCatalog[]> {
@@ -242,6 +256,7 @@ export async function loadToolDefinitions(
     rawServerNames,
     accessibleServerNames,
     mcpCatalogLookups = DEFAULT_LOOKUP_CONCURRENCY.mcpCatalogLookups,
+    config,
   } = params;
   const {
     getOrFetchMCPServerTools,
@@ -262,12 +277,16 @@ export async function loadToolDefinitions(
     return isGoogle ? sanitizeGeminiSchema(normalized) : normalized;
   };
 
+  /** Sanitizes built-in and toolkit schemas for Gemini/Vertex without touching other providers. */
+  const buildBuiltInParameters = (schema?: JsonSchemaType): JsonSchemaType | undefined =>
+    isGoogle && schema ? sanitizeGeminiSchema(schema) : schema;
+
   const emptyResult: LoadToolDefinitionsResult = {
     toolDefinitions: [],
     toolRegistry: new Map(),
     hasDeferredTools: false,
     mcpToolAliases: [],
-    mcpResolution: { expectedToolCount: 0, resolvedToolCount: 0 },
+    mcpResolution: { expectedToolCount: 0, resolvedToolCount: 0, unloaded: [] },
     oauthActionToolNames: [],
     mcpServerLookupOrder: [],
   };
@@ -289,6 +308,10 @@ export async function loadToolDefinitions(
   const serverKeys = new Set<string>();
   let expectedMCPToolCount = 0;
   let resolvedMCPToolCount = 0;
+  /** Servers a selected tool was expected from, and whether their catalog loaded. */
+  const expectedServers = new Map<string, boolean>();
+  /** Servers at least one selected tool loaded from. */
+  const loadedServers = new Set<string>();
 
   for (const toolName of tools) {
     if (toolName === GitHubCompareToolName && params.githubCompareEnabled !== true) {
@@ -357,31 +380,40 @@ export async function loadToolDefinitions(
   const mcpServerLookupOrder = Array.from(new Set(catalogs.flatMap((catalog) => catalog.lookups)));
   /** Keys whose first tool has been handled: their catalog is settled for the rest of the load. */
   const builtKeys = new Set<string>();
+  const seenBuiltInNames = new Set<string>();
 
   for (const { toolName, serverKey: parsed } of selectedTools) {
     if (parsed == null) {
-      if (!isBuiltInTool(toolName)) {
+      const parentTool = toolkitParent[toolName];
+      if (!isBuiltInTool(toolName) && !(parentTool && isBuiltInTool(parentTool))) {
         continue;
       }
       const registryDef = getToolDefinition(toolName);
       if (!registryDef) {
         continue;
       }
-      builtInToolDefs.push({
-        name: toolName,
-        description: registryDef.description,
-        parameters: registryDef.schema as JsonSchemaType | undefined,
-      });
+      if (!seenBuiltInNames.has(toolName)) {
+        seenBuiltInNames.add(toolName);
+        builtInToolDefs.push({
+          name: toolName,
+          description: registryDef.description,
+          parameters: buildBuiltInParameters(registryDef.schema as JsonSchemaType | undefined),
+        });
+      }
 
       const extraTools = toolkitExpansion[toolName as keyof typeof toolkitExpansion];
       if (extraTools) {
         for (const extra of extraTools) {
+          if (seenBuiltInNames.has(extra)) {
+            continue;
+          }
           const extraDef = getToolDefinition(extra);
           if (extraDef) {
+            seenBuiltInNames.add(extra);
             builtInToolDefs.push({
               name: extra,
               description: extraDef.description,
-              parameters: extraDef.schema as JsonSchemaType | undefined,
+              parameters: buildBuiltInParameters(extraDef.schema as JsonSchemaType | undefined),
             });
           }
         }
@@ -394,7 +426,12 @@ export async function loadToolDefinitions(
 
     const serverName = resolvedServerNames.get(parsed) ?? parsed;
     let serverTools = mcpServerToolsCache.get(parsed);
+    /** A server that did not load is named by the last spelling looked up: an alias tried
+     *  after the parsed name found nothing is the configured server, whose cause was noted. */
+    const lookups = lookedUp.get(parsed) ?? [serverName];
+    const unloadedAs = lookups[lookups.length - 1] ?? serverName;
     if (!serverTools) {
+      if (!expectedServers.has(unloadedAs)) expectedServers.set(unloadedAs, false);
       continue;
     }
 
@@ -446,9 +483,14 @@ export async function loadToolDefinitions(
         }
       }
     }
+    // A server that gave no catalog leaves an empty one here: only one that lists tools was reached.
+    if (Object.keys(serverTools).length > 0) expectedServers.set(serverName, true);
+    else if (!expectedServers.has(unloadedAs)) expectedServers.set(unloadedAs, false);
 
     if (isMCPAllPlaceholder(toolName)) {
-      for (const [actualToolName, toolDef] of Object.entries(serverTools)) {
+      const toolNames = Object.keys(serverTools);
+      for (const actualToolName of orderNames(config, toolNames)) {
+        const toolDef = serverTools[actualToolName];
         if (toolDef?.function) {
           mcpToolDefs.push(
             bindToolApprovalIdentity(
@@ -473,6 +515,7 @@ export async function loadToolDefinitions(
             ),
           );
           resolvedMCPToolCount++;
+          loadedServers.add(serverName);
         }
       }
       continue;
@@ -504,18 +547,29 @@ export async function loadToolDefinitions(
         ),
       );
       resolvedMCPToolCount++;
+      loadedServers.add(serverName);
     }
   }
 
   const oauthActionToolNames: string[] = [];
+  const actionAliases: MCPToolAlias[] = [];
   const actionToolDefs: ToolDefinition[] = fetchedActionDefs.map((def) => {
     if (def.oauth === true) {
       oauthActionToolNames.push(def.name);
     }
+    if (def.names != null && def.names.present !== def.names.older) {
+      const { present, older } = def.names;
+      const aliasName = def.name === present ? older : present;
+      actionAliases.push({ name: def.name, aliasName, present });
+    }
     return {
       name: def.name,
       description: def.description,
-      parameters: def.parameters,
+      /** OpenAPI-derived schemas can carry refs, `x-*` vendor extensions, and keywords Gemini/Vertex rejects. */
+      parameters:
+        isGoogle && def.parameters
+          ? sanitizeGeminiSchema(normalizeJsonSchema(resolveJsonSchemaRefs(def.parameters)))
+          : def.parameters,
     };
   });
 
@@ -572,6 +626,7 @@ export async function loadToolDefinitions(
         description: builtInDef.description,
         parameters: builtInDef.parameters,
         allowed_callers: ['direct'],
+        toolType: 'builtin',
       });
     }
   }
@@ -586,10 +641,13 @@ export async function loadToolDefinitions(
     toolDefinitions: allDefinitions,
     toolRegistry,
     hasDeferredTools,
-    mcpToolAliases: classificationResult.mcpToolAliases,
+    mcpToolAliases: [...classificationResult.mcpToolAliases, ...actionAliases],
     mcpResolution: {
       expectedToolCount: expectedMCPToolCount,
       resolvedToolCount: resolvedMCPToolCount,
+      unloaded: [...expectedServers]
+        .filter(([server]) => !loadedServers.has(server))
+        .map(([server, listed]) => ({ server, listed })),
     },
     oauthActionToolNames,
     mcpServerLookupOrder,

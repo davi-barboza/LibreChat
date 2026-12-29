@@ -7,6 +7,7 @@ import { InMemoryJobStore } from '~/stream/implementations/InMemoryJobStore';
 import { isSteeringSupported, isSteerPreemptSupported } from '../runtime';
 import { STEER_QUEUE_MAX_DEPTH } from '~/stream/interfaces/IJobStore';
 import { GenerationJobManager } from '~/stream/GenerationJobManager';
+import { setPluginHookSource } from '~/agents/hooks/source';
 import { buildPendingAction } from '~/agents/hitl/policy';
 
 jest.mock('../runtime', () => ({
@@ -107,6 +108,44 @@ describe('handleSteerRequest (real in-memory job manager)', () => {
     await expect(GenerationJobManager.steering.peek(streamId)).resolves.toEqual([]);
   });
 
+  it('queues nothing that a plugin refuses, and keeps apart what one adds', async () => {
+    const streamId = 'steer-plugin';
+    await GenerationJobManager.createJob(streamId, user.id);
+    const canAsk: boolean[] = [];
+    setPluginHookSource({
+      hasHooks: () => true,
+      register: () => 0,
+      submissionPlugins: () => ({ limitMs: 5_000, unanswered: [], onGuardFailure: undefined }),
+      checkSubmission: async (check) => {
+        canAsk.push(check.canAsk);
+        return check.prompt === 'fine'
+          ? { ok: true, context: [{ plugin: 'Guard', text: 'It ships on Friday.' }] }
+          : { ok: false, code: 'prompt_refused', plugin: 'Guard', reason: 'No.' };
+      },
+    });
+    try {
+      const refused = await handleSteerRequest(user, { conversationId: streamId, text: 'bad' });
+      expect(refused).toMatchObject({ status: 400, body: { code: 'plugin_refused' } });
+      await handleSteerRequest(
+        user,
+        { conversationId: streamId, text: 'bad', clientSteerId: 'steer-1' },
+        { requireIdempotentDelivery: true },
+      );
+      await expect(GenerationJobManager.steering.peek(streamId)).resolves.toEqual([]);
+      await handleSteerRequest(user, { conversationId: streamId, text: 'fine' });
+      await expect(GenerationJobManager.steering.peek(streamId)).resolves.toEqual([
+        expect.objectContaining({
+          text: 'fine',
+          pluginsAsked: true,
+          pluginContext: [{ plugin: 'Guard', text: 'It ships on Friday.' }],
+        }),
+      ]);
+      expect(canAsk).toEqual([true, false, true]);
+    } finally {
+      setPluginHookSource(undefined);
+    }
+  });
+
   it('413s past the length cap', async () => {
     const result = await handleSteerRequest(user, {
       conversationId: 'c1',
@@ -141,6 +180,19 @@ describe('handleSteerRequest (real in-memory job manager)', () => {
     const result = await handleSteerRequest(user, { conversationId: streamId, text: 'hello' });
     expect(result.status).toBe(501);
     expect(result.body.code).toBe('STEER_UNSUPPORTED');
+  });
+
+  it('refuses a protected generation even without current request policy', async () => {
+    const streamId = 'steer-protected-generation';
+    const job = await GenerationJobManager.createJob(streamId, user.id, undefined, {
+      initialMetadata: { assistantProtected: true, preemptCapable: true },
+    });
+    const target = { conversationId: streamId, generationCreatedAt: job.createdAt };
+    const result = await handleSteerRequest(user, { ...target, text: 'keep this queued' });
+    expect(result).toMatchObject({ status: 501, body: { code: 'STEER_UNSUPPORTED' } });
+    const arm = await handleSteerArm(user, { ...target, steerId: 'old-steer' });
+    expect(arm).toMatchObject({ status: 501, body: { code: 'STEER_UNSUPPORTED' } });
+    await expect(GenerationJobManager.steering.peek(streamId)).resolves.toEqual([]);
   });
 
   it('404s before the capability gate when the run already finished', async () => {

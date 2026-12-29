@@ -5,11 +5,12 @@ import { useRecoilState } from 'recoil';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
 import type { MCPServerDefinition } from './useMCPServerManager';
 import { ephemeralAgentByConvoId, mcpValuesAtomFamily, mcpPinnedAtom } from '~/store';
+import { canWriteAccountStorage } from '~/utils/storageOwner';
 import { useGetStartupConfig } from '~/data-provider';
 import { setTimestamp } from '~/utils/timestamps';
 import { getModelSpec } from '~/utils';
 
-/** Sentinel in `interface.defaultPinnedTools` that pins the MCP dropdown to the prompt bar. */
+/** Sentinel in `interface.defaultPinnedTools` that pins the MCP Servers chip to the prompt bar. */
 const MCP_PIN_KEYWORD = 'mcp';
 
 export function useMCPSelect({
@@ -87,10 +88,10 @@ export function useMCPSelect({
   const hasAppliedDefaultPin = useRef(false);
 
   /**
-   * Seed the MCP dropdown's pinned state from the admin-configured `defaultPinnedTools`:
+   * Seed the MCP Servers chip's pinned state from the admin-configured `defaultPinnedTools`:
    * pin when the array includes the `'mcp'` keyword or any configured server name.
    * Only applies on first load when the user has no stored preference; when the option
-   * is absent entirely, the legacy default (pinned) is kept.
+   * is absent entirely, the default (unpinned) is kept.
    */
   useEffect(() => {
     if (hasAppliedDefaultPin.current || !startupConfig) {
@@ -172,7 +173,7 @@ export function useMCPSelect({
   // Write timestamp when MCP values change
   useEffect(() => {
     const mcpStorageKey = `${LocalStorageKeys.LAST_MCP_}${mcpAtomKey}`;
-    if (mcpValues.length > 0) {
+    if (mcpValues.length > 0 && canWriteAccountStorage()) {
       setTimestamp(mcpStorageKey);
     }
   }, [mcpValues, mcpAtomKey]);
@@ -191,7 +192,7 @@ export function useMCPSelect({
         return prev;
       });
       // Dual-write to environment key for new conversation defaults
-      if (storageContextKey) {
+      if (storageContextKey && canWriteAccountStorage()) {
         const envKey = `${LocalStorageKeys.LAST_MCP_}${storageContextKey}`;
         localStorage.setItem(envKey, JSON.stringify(value));
         setTimestamp(envKey);

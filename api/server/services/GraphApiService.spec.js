@@ -24,39 +24,50 @@ jest.mock('~/server/services/Files/strategies', () => ({
   getStrategyFunctions: jest.fn(),
 }));
 
-const mongoose = require('mongoose');
 const client = require('openid-client');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { getOpenIdProxyDispatcher } = require('@librechat/api');
 const { Client } = require('@microsoft/microsoft-graph-client');
 const { getOpenIdConfig } = require('~/strategies/openidStrategy');
 const getLogStores = require('~/cache/getLogStores');
 const GraphApiService = require('./GraphApiService');
 
+const PROXY_ENV_KEYS = [
+  'PROXY',
+  'proxy',
+  'HTTP_PROXY',
+  'http_proxy',
+  'HTTPS_PROXY',
+  'https_proxy',
+  'NO_PROXY',
+  'no_proxy',
+];
+
 describe('GraphApiService', () => {
-  let mongoServer;
   let mockGraphClient;
   let mockTokensCache;
   let mockOpenIdConfig;
-
-  beforeAll(async () => {
-    mongoServer = await MongoMemoryServer.create();
-    const mongoUri = mongoServer.getUri();
-    await mongoose.connect(mongoUri);
-  });
-
-  afterAll(async () => {
-    await mongoose.disconnect();
-    await mongoServer?.stop();
-  });
+  let savedProxyEnv;
 
   afterEach(() => {
     // Clean up environment variables
     delete process.env.OPENID_GRAPH_SCOPES;
+    for (const key of PROXY_ENV_KEYS) {
+      if (savedProxyEnv?.[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedProxyEnv[key];
+      }
+    }
   });
 
-  beforeEach(async () => {
+  beforeEach(() => {
     jest.clearAllMocks();
-    await mongoose.connection.dropDatabase();
+
+    savedProxyEnv = {};
+    for (const key of PROXY_ENV_KEYS) {
+      savedProxyEnv[key] = process.env[key];
+      delete process.env[key];
+    }
 
     // Set up environment variable for People.Read scope
     process.env.OPENID_GRAPH_SCOPES = 'User.Read,People.Read,Group.Read.All';
@@ -154,7 +165,32 @@ describe('GraphApiService', () => {
       expect(Client.init).toHaveBeenCalledWith({
         authProvider: expect.any(Function),
       });
+      const done = jest.fn();
+      Client.init.mock.calls[0][0].authProvider(done);
+      expect(done).toHaveBeenCalledWith(null, 'mocked-graph-token');
       expect(result).toBe(mockGraphClient);
+    });
+
+    it('should pass the OpenID proxy dispatcher to the Graph client when PROXY is set', async () => {
+      process.env.PROXY = 'http://proxy.internal:8080';
+
+      await GraphApiService.createGraphClient('test-access-token', 'test-user-id');
+
+      expect(Client.init).toHaveBeenCalledWith({
+        authProvider: expect.any(Function),
+        fetchOptions: { dispatcher: getOpenIdProxyDispatcher() },
+      });
+    });
+
+    it('should pass the OpenID proxy dispatcher to the Graph client when HTTPS_PROXY is set', async () => {
+      process.env.HTTPS_PROXY = 'http://https-proxy.internal:8443';
+
+      await GraphApiService.createGraphClient('test-access-token', 'test-user-id');
+
+      expect(Client.init).toHaveBeenCalledWith({
+        authProvider: expect.any(Function),
+        fetchOptions: { dispatcher: getOpenIdProxyDispatcher() },
+      });
     });
 
     it('does not exchange or cache a token after a cancelled cache read resolves late', async () => {
@@ -589,12 +625,12 @@ describe('GraphApiService', () => {
       expect(result).toEqual(['group-1', 'group-2']);
     });
 
-    it('should return empty array on error', async () => {
+    it('should reject when the lookup fails', async () => {
       mockGraphClient.post.mockRejectedValue(new Error('API error'));
 
-      const result = await GraphApiService.getUserEntraGroups('token', 'user');
-
-      expect(result).toEqual([]);
+      await expect(GraphApiService.getUserEntraGroups('token', 'user')).rejects.toThrow(
+        'API error',
+      );
     });
 
     it('should handle empty response', async () => {
@@ -609,12 +645,12 @@ describe('GraphApiService', () => {
       expect(result).toEqual([]);
     });
 
-    it('should handle missing value property', async () => {
+    it('should reject a reply without a value list', async () => {
       mockGraphClient.post.mockResolvedValue({});
 
-      const result = await GraphApiService.getUserEntraGroups('token', 'user');
-
-      expect(result).toEqual([]);
+      await expect(GraphApiService.getUserEntraGroups('token', 'user')).rejects.toThrow(
+        'no value list',
+      );
     });
   });
 
@@ -656,12 +692,26 @@ describe('GraphApiService', () => {
       expect(result).toEqual(['owned-group-1', 'owned-group-2']);
     });
 
-    it('should return empty array on error', async () => {
+    it('should reject when the lookup fails', async () => {
       mockGraphClient.get.mockRejectedValue(new Error('API error'));
 
-      const result = await GraphApiService.getUserOwnedEntraGroups('token', 'user');
+      await expect(GraphApiService.getUserOwnedEntraGroups('token', 'user')).rejects.toThrow(
+        'API error',
+      );
+    });
 
-      expect(result).toEqual([]);
+    it('should reject when a later page has no value list', async () => {
+      mockGraphClient.get
+        .mockResolvedValueOnce({
+          value: [{ id: 'owned-group-1' }],
+          '@odata.nextLink':
+            'https://graph.microsoft.com/v1.0/me/ownedObjects/microsoft.graph.group?$skiptoken=xyz',
+        })
+        .mockResolvedValueOnce({});
+
+      await expect(GraphApiService.getUserOwnedEntraGroups('token', 'user')).rejects.toThrow(
+        'no value list',
+      );
     });
   });
 

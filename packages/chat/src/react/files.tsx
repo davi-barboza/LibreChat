@@ -6,7 +6,6 @@ import type { ExtendedFile } from '../core/files';
 /** The surface a row's files are removed from. */
 export type FileDeleteScope = {
   agent_id?: string;
-  assistant_id?: string;
   tool_resource?: EToolResources;
   index?: number;
 };
@@ -21,6 +20,8 @@ export type AttachmentDownloadTarget = {
   fileId?: string;
   user?: string;
   source?: string;
+  /** The format that is stored, which can differ from the one the name ends in. */
+  type?: string;
 };
 
 /** Deferred preview state for a code-execution file. */

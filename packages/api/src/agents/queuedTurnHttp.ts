@@ -6,11 +6,19 @@ import {
   AgentQueuedTurnLaneRetiredError,
 } from '@librechat/data-schemas';
 import {
+  Constants,
   enqueueAgentQueuedTurnSchema,
   MAX_AGENT_QUEUED_TURN_TEXT_LENGTH,
+  isRetiredEndpoint,
   isAgentsEndpoint,
   isEphemeralAgentId,
 } from 'librechat-data-provider';
+import type {
+  AgentQueuedTurnEphemeralRun,
+  AgentQueuedTurnActiveRecord,
+  AgentQueuedTurnMethods,
+  AgentQueuedTurnRecord,
+} from '@librechat/data-schemas';
 import type {
   CodeApprovalMode,
   TAgentQueuedTurnFileRef,
@@ -18,12 +26,6 @@ import type {
   TFile,
   TReasoningOverride,
 } from 'librechat-data-provider';
-import type {
-  AgentQueuedTurnActiveRecord,
-  AgentQueuedTurnMethods,
-  AgentQueuedTurnRecord,
-  IMongoFile,
-} from '@librechat/data-schemas';
 import type { Request, RequestHandler } from 'express';
 import type { AgentQueuedTurnLifecycle } from './queuedTurns';
 import type { SteerFileFetcher } from './steering/request';
@@ -31,6 +33,8 @@ import type { SteerRequestUser } from './steering/refs';
 import { buildOwnerFilter, collectFileIds, toSteerFileRef } from './steering/refs';
 import { createQueuedTurnDeliveryReservation } from './queuedTurns';
 import { sanitizeFileForTransmit } from '../utils/message';
+import { admitSubmission } from './hooks/submission';
+import { sealQueuedSession } from './queuedSession';
 import { getReferencedQuotes } from '~/utils';
 
 const MAX_QUEUED_TURN_LENGTH = MAX_AGENT_QUEUED_TURN_TEXT_LENGTH;
@@ -40,6 +44,7 @@ const CAPABILITY = { supported: true, durability: 'durable', protocolVersion: 2 
 interface QueuedTurnConversation {
   agent_id?: string;
   endpoint?: string;
+  endpointType?: string;
   tenantId?: string;
 }
 
@@ -48,6 +53,12 @@ interface QueuedTurnHttpMethods extends AgentQueuedTurnMethods {
 }
 
 export interface AgentQueuedTurnHttpDeps {
+  /** The content rules, for text that plugins add. */
+  config?: Parameters<typeof admitSubmission>[1];
+  /** Internal-only exact target captured by the session approval. */
+  sessionTarget?: Parameters<AgentQueuedTurnMethods['enqueueAgentQueuedTurn']>[0]['sessionTarget'];
+  getKey?: () => string | undefined;
+  sealSession?: (conversationId: string, clientRequestId: string) => string | undefined;
   protocolVersion?: 2;
   methods: QueuedTurnHttpMethods;
   lifecycle: Pick<AgentQueuedTurnLifecycle, 'schedule' | 'cancel'>;
@@ -59,6 +70,14 @@ export interface AgentQueuedTurnHttpDeps {
   ) => Promise<unknown[]>;
   checkAgentAccess?: (run: { agentId?: string; endpoint?: string }) => Promise<boolean>;
   isPrincipalActive?: (userId: string) => boolean | Promise<boolean>;
+  /** The conversation's generation, whose settings a model-only chat's turn
+   * queued behind it replays. */
+  getGenerationJob?: (conversationId: string) => Promise<QueuedTurnGeneration | null | undefined>;
+}
+
+interface QueuedTurnGeneration {
+  createdAt: number;
+  metadata?: { userId?: string; ephemeralRun?: AgentQueuedTurnEphemeralRun };
 }
 
 export interface AgentQueuedTurnHttpResult {
@@ -101,6 +120,12 @@ export function toQueuedTurnReceipt(
     ...(turn.expectedPredecessorCreatedAt != null && {
       expectedPredecessorCreatedAt: turn.expectedPredecessorCreatedAt,
     }),
+    ...(turn.afterStop === true && { afterStop: true }),
+    ...(turn.terminalReceipt?.outcome === 'admitted' && {
+      generationCreatedAt: turn.terminalReceipt.generationCreatedAt,
+      userMessageId: turn.terminalReceipt.userMessageId,
+      responseMessageId: turn.terminalReceipt.responseMessageId,
+    }),
     ...(turn.terminalReceipt?.outcome === 'admitted' &&
       turn.terminalReceipt.effectivePredecessorCreatedAt != null && {
         effectivePredecessorCreatedAt: turn.terminalReceipt.effectivePredecessorCreatedAt,
@@ -108,6 +133,8 @@ export function toQueuedTurnReceipt(
     ...(turn.terminalReceipt?.outcome === 'admitted' &&
       turn.terminalReceipt.rootPredecessor === true && { rootPredecessor: true as const }),
     status: turn.status,
+    /** A claimed turn is being tried, and that try may have started its run. */
+    ...(turn.waiting === true && turn.status === 'queued' && { waiting: true as const }),
     ...(position != null && { position }),
     ...(turn.steerSource != null && {
       steer: {
@@ -187,6 +214,22 @@ function matchesReplayIntent(
   );
 }
 
+/** The agent a conversation's queued turns run: its saved agent, or, for a
+ * model-only chat, the ephemeral target whose turns replay the run's settings. */
+function queueTarget(conversation: QueuedTurnConversation): string | undefined {
+  const { endpoint, endpointType, agent_id: agentId } = conversation;
+  if (isRetiredEndpoint(endpoint) || isRetiredEndpoint(endpointType)) {
+    return undefined;
+  }
+  if (isAgentsEndpoint(endpoint)) {
+    return typeof agentId === 'string' && !isEphemeralAgentId(agentId) ? agentId : undefined;
+  }
+  if (endpoint == null) {
+    return undefined;
+  }
+  return Constants.EPHEMERAL_AGENT_ID;
+}
+
 async function authorizeConversation(
   user: SteerRequestUser,
   conversationId: string,
@@ -202,12 +245,8 @@ async function authorizeConversation(
   if (conversation == null || !sameTenant(conversation.tenantId, user.tenantId)) {
     return { status: 404, body: { code: 'CONVERSATION_NOT_FOUND' } };
   }
-  const agentId = conversation.agent_id;
-  if (
-    !isAgentsEndpoint(conversation.endpoint) ||
-    typeof agentId !== 'string' ||
-    isEphemeralAgentId(agentId)
-  ) {
+  const agentId = queueTarget(conversation);
+  if (agentId == null) {
     return { status: 501, body: { code: 'QUEUED_TURNS_UNSUPPORTED' } };
   }
   if (
@@ -249,7 +288,7 @@ async function resolveFiles(
     return { error: { status: 400, body: { code: 'INVALID_FILES' } } };
   }
   const docs = (await deps.getFiles(filter, {}, {})) ?? [];
-  const byId = new Map(docs.map((doc: IMongoFile) => [doc.file_id, doc]));
+  const byId = new Map(docs.map((doc) => [doc.file_id, doc]));
   const resolved = ids.flatMap((id): TAgentQueuedTurnFileRef[] => {
     const doc = byId.get(id);
     const ref = doc == null ? null : toSteerFileRef(sanitizeFileForTransmit(doc));
@@ -285,6 +324,20 @@ export async function handleAgentQueuedTurnEnqueue(
   body: unknown,
   deps: AgentQueuedTurnHttpDeps,
 ): Promise<AgentQueuedTurnHttpResult> {
+  /** The settings of this user's own run the turn is queued behind, frozen now. */
+  const queuedBehind = async (
+    conversationId: string,
+    createdAt: number | undefined,
+  ): Promise<AgentQueuedTurnEphemeralRun | undefined> => {
+    if (createdAt == null || deps.getGenerationJob == null) {
+      return undefined;
+    }
+    const job = await deps.getGenerationJob(conversationId);
+    if (job == null || job.createdAt !== createdAt || job.metadata?.userId !== user.id) {
+      return undefined;
+    }
+    return job.metadata?.ephemeralRun;
+  };
   const parsed = enqueueAgentQueuedTurnSchema.safeParse(body);
   if (!parsed.success) {
     return { status: 400, body: { code: 'INVALID_QUEUED_TURN' } };
@@ -356,9 +409,32 @@ export async function handleAgentQueuedTurnEnqueue(
   if ('body' in authorized) {
     return authorized;
   }
+  let ephemeralRun: AgentQueuedTurnEphemeralRun | undefined;
+  if (authorized.conversation.agent_id === Constants.EPHEMERAL_AGENT_ID) {
+    ephemeralRun = await queuedBehind(input.conversationId, input.expectedPredecessorCreatedAt);
+    if (ephemeralRun == null) {
+      return { status: 501, body: { code: 'QUEUED_TURNS_UNSUPPORTED' } };
+    }
+  }
   const resolvedFiles = await resolveFiles(input.files, user, deps);
   if (resolvedFiles.error != null) {
     return resolvedFiles.error;
+  }
+  /** An agent that sends a message into another chat cannot be asked. */
+  const canAsk = deps.sessionTarget == null;
+  const admission = await admitSubmission(
+    {
+      text,
+      quotes,
+      canAsk,
+      userId: user.id,
+      sessionId: input.conversationId,
+      sendUnchecked: canAsk && input.sendUnchecked === true,
+    },
+    deps.config,
+  );
+  if (!admission.ok) {
+    return { status: admission.status, body: { ...admission.body } };
   }
   try {
     const enqueueInput = {
@@ -374,13 +450,20 @@ export async function handleAgentQueuedTurnEnqueue(
       ...(input.codeApprovalMode != null && { codeApprovalMode: input.codeApprovalMode }),
       ...(input.reasoningOverride != null && { reasoningOverride: input.reasoningOverride }),
       priority: false,
+      ...(deps.sessionTarget && { sessionTarget: deps.sessionTarget }),
       ...(input.expectedPredecessorCreatedAt != null && {
         expectedPredecessorCreatedAt: input.expectedPredecessorCreatedAt,
       }),
+      ...(ephemeralRun != null && { ephemeralRun }),
     };
     const queued = await deps.methods.enqueueAgentQueuedTurn({
       ...enqueueInput,
-      ...(input.codeApprovalMode != null && {
+      ...(input.afterStop === true && { afterStop: true }),
+      ...(admission.pluginContext && { pluginContext: admission.pluginContext }),
+      openidSession: deps.sealSession?.(input.conversationId, input.clientRequestId),
+      ...((input.codeApprovalMode != null ||
+        ephemeralRun != null ||
+        deps.sessionTarget != null) && {
         deliveryReservation: createQueuedTurnDeliveryReservation(enqueueInput),
       }),
     });
@@ -506,8 +589,11 @@ export function createAgentQueuedTurnEnqueueHandlers(
     (protocolVersion?: 2): RequestHandler =>
     async (req, res) => {
       try {
+        const deps = getDependencies(req);
         const result = await handleAgentQueuedTurnEnqueue(req.user ?? {}, req.body ?? {}, {
-          ...getDependencies(req),
+          ...deps,
+          sealSession: (conversationId, clientRequestId) =>
+            sealQueuedSession(req, deps.getKey?.(), conversationId, clientRequestId),
           protocolVersion,
         });
         res.status(result.status).json(result.body);
